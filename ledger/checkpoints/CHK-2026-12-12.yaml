@@ -1,20 +1,20 @@
 id: CHK-2026-12-12
 kind: checkpoint
 started_utc: "2026-12-12T18:26:00Z"
-ended_utc: "2026-12-12T18:36:00Z"
+ended_utc: "2026-12-12T20:33:00Z"
 agent: orchestrator
-gate: G0
-completed_ids: [ACT-000001, ACT-000002, REV-000001, ACT-000003]
-failed_or_blocked_ids: [ISS-003, ISS-006, ISS-007]
-open_questions: [Q-G0-001, Q-G0-002, Q-G0-003, Q-G0-004, Q-G0-005, Q-G0-006, Q-G0-007, Q-G0-008, Q-G0-009]
+gate: G1
+completed_ids: [ACT-000001, ACT-000002, REV-000001, ACT-000003, ACT-000004, ACT-000005, EXP-000001]
+failed_or_blocked_ids: [EXP-000002]
+open_questions: []
 next_actions:
-  - "Await owner answers on Q-G0-001..Q-G0-009 to close G0"
-  - "Provision approved NAS toolchain/VM (ISS-003) and run full dtc DTB diff + Anki rslib build spike"
+  - "Request explicit owner permission to run scripts/anki_inventory_readonly.py on laptop Anki profile & AnKing V12"
+  - "Resolve ftl/repo for EXP-000002 and complete aarch64-unknown-linux-gnu cross-build of Anki rslib"
+  - "Build ARM64 QEMU TCG VM (ISS-003) and Rust workspace scaffold (ISS-008)"
 artifacts:
-  - "docs/reviews/HANDOFF_CRITICAL_REVIEW.md"
-  - "docs/hardware/UPSTREAM_R36ULTRAX_PRELIMINARY.md"
-  - "docs/requirements/TRACEABILITY.tsv"
-  - "docs/requirements/WORKSTREAMS.md"
-  - "manifests/nas_inventory_2026-12-12.yaml"
-  - "manifests/upstream_pins.yaml"
+  - "docs/requirements/REQUIREMENTS_SUPPLEMENT_G0.md"
+  - "docs/hardware/DTB_ANALYSIS_4.4_VS_5.10.md"
+  - "docs/hardware/ANKI_RSLIB_BUILD_SPIKE.md"
+  - "manifests/dev_container_versions.yaml"
+  - "scripts/anki_inventory_readonly.py"
 status: passed

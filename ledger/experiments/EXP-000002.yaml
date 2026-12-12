@@ -1,0 +1,42 @@
+id: EXP-000002
+kind: experiment
+started_utc: "2026-12-12T20:29:30Z"
+ended_utc: "2026-12-12T20:31:30Z"
+agent: anki
+issue: ISS-005
+requirements: [R02, R04, R10]
+gate: G1
+hypothesis: "Anki 26.11 rslib can be checked natively inside ultrax-dev:g1 (4c/8g) using --features rustls without mutating upstream/anki."
+prior_entries: [ACT-000003, ACT-000005]
+source_refs: [S04, S12]
+commit_before: "007dc153d7a600fc3120bb6e718fb6f27dd15435"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, protoc 3.21.12)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "cargo check -p anki --no-default-features --features rustls"
+  - "RUSTUP_TOOLCHAIN=1.99.0 PROTOC=/usr/bin/protoc cargo check -p anki --no-default-features --features rustls"
+expected: "Identify exact build prerequisites and blockers for direct Rust linkage to Anki 26.11 rslib."
+actual: "All 3 concrete build requirements uncovered: (1) RUSTUP_TOOLCHAIN=1.99.0 bypasses read-only rust-analyzer check; (2) PROTOC=/usr/bin/protoc allows anki_proto to succeed; (3) anki_i18n requires ftl/repo translations directory (gather.rs:78 NotFound)."
+metrics:
+  - {name: attempt2_elapsed_s, value: 66.1, unit: s}
+  - {name: attempt3_elapsed_s, value: 26.5, unit: s}
+artifacts:
+  - {path: "docs/hardware/ANKI_RSLIB_BUILD_SPIKE.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: failed
+failure_analysis: "Expected spike outcome: shallow clone of ankitects/anki omits ftl/repo translations required by rslib/i18n/gather.rs:78."
+alternatives: ["Fetch pinned anki-core-i18n into ftl/repo", "Provide minimal English-only ftl/repo for headless appliance"]
+decision_and_rationale: "Record failure honestly per ledger rules; resolve ftl/repo in next G1 step before running aarch64 cross-check."
+owner_approval_ref: "Owner G0 response 2026-12-12 (Section 16, 18)"
+rollback: "Delete ../artifacts/cache/anki_target."
+next_actions: ["Populate pinned ftl/repo and complete x86_64 + aarch64 cargo check"]
+reviewer: null
+review_status: pending

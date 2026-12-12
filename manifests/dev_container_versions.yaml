@@ -1,0 +1,26 @@
+recorded_utc: "2026-12-12T20:28:25Z"
+image_tag: "ultrax-dev:g1"
+image_id: "c4bf3b040d90"
+image_size: "3.27GB"
+base_image: "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+resource_caps:
+  cpus: 4
+  memory: "8g"
+  memory_swap: "8g"
+  user_mode: "unprivileged host UID:GID"
+tools:
+  rustc: "1.99.0 (b940084d7 2026-09-28)"
+  cargo: "1.99.0 (5f94df478 2026-08-27)"
+  rust_targets: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+  aarch64_gcc: "aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  qemu_system_aarch64: "8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)"
+  qemu_aarch64_static: "8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)"
+  dtc: "1.7.0"
+  protoc: "libprotoc 3.21.12"
+  sqlite3: "3.45.1"
+  p7zip: "23.01"
+  f3: "installed (f3read/f3write)"
+host_telemetry:
+  pre_build_avail_mem: "34Gi"
+  post_build_avail_mem: "34Gi"
+  existing_containers_impacted: 0

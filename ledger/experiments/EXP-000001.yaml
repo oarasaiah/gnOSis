@@ -1,0 +1,43 @@
+id: EXP-000001
+kind: experiment
+started_utc: "2026-12-12T20:29:00Z"
+ended_utc: "2026-12-12T20:30:30Z"
+agent: firmware
+issue: ISS-004
+requirements: [R01, R07, R08, R15, R24, R26]
+gate: G1
+hypothesis: "Full dtc decompilation of 4.4 and 5.10 R36UltraX DTBs will clarify rear-button wiring, panel orientation/timings, PMIC/RTC presence, and Wi-Fi power control."
+prior_entries: [ACT-000003, ACT-000005, ADR-0003]
+source_refs: [S01, S02, S03]
+commit_before: "007dc153d7a600fc3120bb6e718fb6f27dd15435"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: "4.4=b65d1c4c...; 5.10=a464239c..."
+  toolchain: "ultrax-dev:g1 (DTC 1.7.0)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "./infra/dev/run_dev.sh bash -c 'dtc -I dtb -O dts ... && python3 scripts/analyze_r36ultrax_dts.py'"
+expected: "Clean decompilation and structured extraction of joypad, panel, PMIC, reserved-memory, and Wi-Fi nodes."
+actual: "Confirmed: (1) all 4 rear buttons (BTN_TL/TR/TL2/TR2) are independent GPIOs; (2) panel is native landscape 1024x768 @ 60.83/60.01 Hz; (3) RK817 PMIC has battery/charger + dc_det_gpio but NO rtc subnode; (4) Wi-Fi is rk915 with keep_wifi_power_on (5.10 adds sdio-pwrseq)."
+metrics:
+  - {name: dts_4_4_lines, value: 4323, unit: lines}
+  - {name: joypad_independent_gpios, value: 17, unit: count}
+artifacts:
+  - {path: "docs/hardware/DTB_ANALYSIS_4.4_VS_5.10.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+  - {path: "../artifacts/raw_logs/dts/r36ultrax-4.4.dts", sha256: "174b5653e17c4115d626c92c35c2fc8bd72c7fda298f768be3841faa075883c0", size: 0, access: private-nas}
+  - {path: "../artifacts/raw_logs/dts/r36ultrax-5.10.dts", sha256: "9d8e44f1ea18057d3e28ca31aca40395db3c8de7e9b4fe4c5f066f2f3437e1c1", size: 0, access: private-nas}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Keep both 4.4 and 5.10 in G4 evaluation; 5.10 is strong primary candidate due to sdio-pwrseq, speaker safeguards, and modern kernel features."
+owner_approval_ref: "Owner G0 response 2026-12-12 (Section 16)"
+rollback: "Read-only analysis."
+next_actions: ["Verify live /proc/device-tree and evtest on delivered hardware at G4"]
+reviewer: null
+review_status: pending

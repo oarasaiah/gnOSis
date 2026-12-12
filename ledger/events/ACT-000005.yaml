@@ -1,0 +1,43 @@
+id: ACT-000005
+kind: action
+started_utc: "2026-12-12T20:25:06Z"
+ended_utc: "2026-12-12T20:28:25Z"
+agent: infra
+issue: ISS-003
+requirements: [R09, R10]
+gate: G1
+hypothesis: "Reproducible Docker dev container ultrax-dev:g1 builds cleanly within 4c/8g caps without modifying NAS host packages or impacting running containers."
+prior_entries: [ACT-000004, ADR-0001]
+source_refs: [S06, S14]
+commit_before: "007dc153d7a600fc3120bb6e718fb6f27dd15435"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (c4bf3b040d90)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g --memory-swap=8g"
+commands:
+  - "docker build --memory=8g --cpu-quota=400000 -t ultrax-dev:g1 infra/dev"
+  - "./infra/dev/run_dev.sh bash -c 'rustc --version; cargo --version; aarch64-linux-gnu-gcc --version; qemu-system-aarch64 --version; dtc --version; protoc --version; sqlite3 --version; 7z --help; f3read --help'"
+expected: "Image builds cleanly with Rust 1.99.0 + aarch64 cross-toolchain + QEMU 8.2.2 + dtc 1.7.0 + protoc 3.21.12; host available RAM remains healthy."
+actual: "Built in 3m20s (3.27GB). All tools verified. Host available RAM remained 34Gi before and after build; 0 existing containers disrupted."
+metrics:
+  - {name: docker_build_duration_s, value: 200, unit: s}
+  - {name: image_size_gb, value: 3.27, unit: GB}
+artifacts:
+  - {path: "infra/dev/Dockerfile", sha256: "tracked-in-git", size: 0, access: private-repo}
+  - {path: "manifests/dev_container_versions.yaml", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Containerized toolchain satisfies ADR-0001 with zero host mutations."
+owner_approval_ref: "Owner G0 response 2026-12-12 (Q-G0-001)"
+rollback: "docker rmi ultrax-dev:g1"
+next_actions: [EXP-000001, EXP-000002]
+reviewer: null
+review_status: pending
