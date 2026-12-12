@@ -1,0 +1,21 @@
+requirement	tests	status	evidence
+R01	T01 T15	planned	
+R02	T02 T03 T05	planned	
+R03	T03 T11	planned	
+R04	T04 T06	planned	
+R05	T05	planned	
+R06	T07 T08	planned	
+R07	T10 T12	planned	
+R08	T09	planned	
+R09	T02	planned	
+R10	T02 T16	planned	
+R11	T01 T15	planned	
+R12	T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T15	planned	
+R13	T13	planned	
+R14	T14	planned	
+R15	T10 T14	planned	
+R16	T13 T15	planned	
+R17	T16	planned	
+R18	T07	planned	
+R19	T03 T05 T10 T12	planned	
+R20	T11	planned	

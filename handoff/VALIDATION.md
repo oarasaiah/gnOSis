@@ -1,0 +1,34 @@
+# Verification, gates and deployment runbook
+## Gates
+G0 scope/permissions: owner answers recorded, requirements approved, unknowns assigned. G1 research: pinned upstream, firmware inventory, risk register, NAS VM reproducible, synthetic fixtures. G2 vertical slice: native and ARM64 review correctness, offline durability, renderer compatibility matrix, sync sandbox, benchmark baseline. G3 preflash: candidate image built, hashes/partition manifest, no secrets, recovery plan, actual unit identified, owner authorizes removable media write. G4 device bring-up: stock backup, known-good firmware boot, input/display/audio/network/charge/suspend checks, rollback proven. G5 tuning: actual device correctness, memory/latency/power/fault tests and regression suite, no critical defects. G6 release: independent clean build/retest, owner signoff, tagged image and field-test plan. Gate failures block dependent work, not unrelated safe tasks. No gate waiver without owner decision and documented residual risk.
+
+## Safe media procedure
+Owner identifies physical card and target using size/model/serial and unplug/replug comparison; never guess `/dev/sdX`. Disable automount, unmount target partitions, confirm source read-only. Backup entire original removable card to NAS using read-only imaging tool (ddrescue preferred for errors), record source size, partition table, SHA256 and read errors; verify image size and independently reread/hash source if healthy. Preserve original card untouched. If internal flash exists, do not write it; read-only backup only if supported and authorized. Do not run destructive capacity tests on stock card. Obtain separate reliable card or ask owner before proceeding. On disposable card, verify actual capacity with F3 or equivalent (destructive tests require explicit authorization); benchmark random/sequential I/O and latency. Candidate image must be smaller than target and verified against manifest. Before flashing, present exact device path, size, model, image hash and owner confirmation; no automated disk guessing. Use trusted imaging tool with verify, flush/eject, read back image-length bytes and compare hash before first boot (partition expansion later changes hash). Never flash NAS system disks or internal handheld flash. Boot with known-good charger if upstream requires, observe external behavior. If black screen, boot loop, abnormal heat, charge anomaly or missing controls: stop, power down safely, restore stock removable media; no repeated blind DTB swapping. Record recovery drill and confirm stock boot. Preserve return eligibility; ask owner before any action that might affect it.
+
+## Test matrix and evidence
+Each test records ID, requirement, commit, image/fixture hash, environment, commands, expected/actual, raw logs, pass/fail/blocked, reviewer. Synthetic fixtures first, disposable account/collection second, owner data only with permission and backup. Use official reference version and fixed clock where possible.
+
+| Test | Coverage / pass condition |
+|---|---|
+| T01 | Firmware fingerprint, exact model, stock backup and verified recovery; no internal writes. |
+| T02 | Clean NAS VM provision and reproducible cross-build; ARM64 binary runs with matching ABI. |
+| T03 | Launcher, deck selection, reveal and four grades, offline restart, due counts and persisted history. |
+| T04 | Differential scheduling against pinned Anki: learning/relearning, FSRS, day rollover, deck options, undo and supported features; no unexplained divergence. |
+| T05 | Representative templates and media: visual comparisons, Unicode, cloze, math, occlusion, audio, malformed/oversized content; approved limitations explicit. |
+| T06 | Sync disposable collection both directions, media, offline edits, interrupted network, conflict/full-sync prompt, clock drift, retry; no lost/duplicate reviews. |
+| T07 | Memory stress with large collections/images; bounded caches, no OOM in supported workload, graceful failure, no leak trend across repeated sessions. |
+| T08 | Compare no swap/zRAM/SD overflow with same trace; latency, faults, write volume, CPU and memory; choose measured best tradeoff. |
+| T09 | Actual button events, repeats/chords, reveal/grade state, navigation, wake and recovery; no accidental double grades. |
+| T10 | Actual display mode, readability, renderer, idle redraw, backlight, safe suspend/resume, audio and Wi-Fi. |
+| T11 | Cold boots, soak, low storage, forced process termination, interrupted writes/sync on disposable data; integrity check and recovery. Never induce unsafe battery failure. |
+| T12 | Power/thermal comparison under controlled workload; no charge/thermal anomalies, report uncertainty. |
+| T13 | Security, secret scan, network permissions, dependency/license audit, malicious media/template handling. |
+| T14 | Future module interfaces and offline/network architecture review; no speculative full apps required. |
+| T15 | Independent clean build, image hash/provenance, rollback and owner walkthrough. |
+| T16 | Ledger, Git traceability, scope approval, known limitations and release evidence completeness. |
+
+## Benchmark protocol
+Baseline stock firmware idle and known-good candidate, then unoptimized native prototype, then each optimization separately. Fixed fixture hashes, same brightness, network state, governor, ambient conditions, SD card, OS version and workload; warm/cold cache separately. Repeat >=5 runs proposed, report median/p95/p99, sample count and variability; don't claim statistical precision from tiny samples. Measure button event to visible frame (instrument timestamps; physical camera if available), boot to interactive, review throughput, PSS/RSS via smaps_rollup if supported, MemAvailable, cgroup stats, vmstat, major faults, PSI if supported, zram stats, disk writes, CPU time, frequency and temperature. Define idle CPU as one-core equivalent; report total system and app separately. Compare 1 GB and stress RAM; avoid host cache confounds. For power use supported battery telemetry or external measurement with owner approval; record method, charge state, brightness, Wi-Fi, workload, duration and uncertainty. If no credible meter, report runtime comparison and limitations, not invented watts. Test static card, active reviews, audio, sync, suspend. Backlight likely significant but measure. Use proposed targets R18–20 only after owner ratification; if missed, investigate and request tradeoff approval rather than silently lowering bar.
+
+## Field-test handoff
+After G6, owner begins extended real use. Provide feedback template: date, build, deck/card type, battery start/end, session duration, perceived latency, errors, reproduction steps, logs with consent. Keep previous image, regular collection backups and clear rollback. Track issues in Git, no automatic experimental updates. Long-term reliability is not proven by short soak; label release candidate accordingly.
