@@ -1,0 +1,49 @@
+pinned_utc: "2026-12-12T18:34:00Z"
+status: provisional_g1_prep
+note: "Read-only upstream mirrors stored outside Git in ../upstream/. Multi-GB firmware archives not yet downloaded pending G0 storage/toolchain approval."
+
+upstreams:
+  arkos4clone:
+    source_id: S01
+    url: "https://github.com/lcdyk0517/arkos4clone"
+    license: MIT
+    clone_mode: "depth=1, filter=blob:none, sparse"
+    commit: "e00ef42012899c7dccd3b481cf4d47cfca05a332"
+    latest_release_tag: "20261126"
+    latest_release_published_utc: "2026-11-26T06:34:50Z"
+    release_assets_catalog:
+      - {name: "ArkOS4Clone-20261126.img.xz.7z.001", size_bytes: 1992294400, downloaded: false}
+      - {name: "ArkOS4Clone-20261126.img.xz.7z.002", size_bytes: 711974422, downloaded: false}
+      - {name: "dArkOS4Clone-20261126.img.xz.7z.001", size_bytes: 1992294400, downloaded: false}
+      - {name: "dArkOS4Clone-20261126.img.xz.7z.002", size_bytes: 1200898650, downloaded: false}
+    inspected_files:
+      - path: "boot/dArkOS/consoles/r36ultrax/boot.ini"
+        size_bytes: 996
+        sha256: "d4cdc301e7ee3c92483f0817235980d336d2e471c0eb6fdf433dc9d645c0ff4c"
+      - path: "boot/dArkOS/consoles/r36ultrax/rk3326-r36ultrax-linux.dtb"
+        kernel_line: "4.4"
+        size_bytes: 95441
+        sha256: "b65d1c4cdcac89c8044dee1a2e72ca8f995c0ee9380731d4f0dcf63eb7a4e072"
+      - path: "boot/dArkOS/consoles/r36ultrax/5.10/rk3326-r36ultrax-linux.dtb"
+        kernel_line: "5.10.252"
+        size_bytes: 109441
+        sha256: "a464239c41d219ab75b35dc005caf6d90907d5416f4f0d8da993b99ce0f688b7"
+
+  anki:
+    source_id: S12
+    url: "https://github.com/ankitects/anki"
+    license: "AGPL-3.0-or-later"
+    clone_mode: "depth=1, tag=26.11"
+    tag: "26.11"
+    commit: "3bd448040c3dd432134fa2e0284dd9a703b0b726"
+    rust_toolchain_channel: "1.99.0"
+    rust_msrv: "1.80"
+    inspected_files:
+      - path: "Cargo.toml"
+        sha256: "60007accdaba3b0877154f2e8923ecf9336fb617aac1c9c54dd0559be9dadc12"
+      - path: "Cargo.lock"
+        sha256: "d37b79bd146f765817eecf6dd140923313fe0ef9edde20e1d0a45e0c6774e30e"
+      - path: "rust-toolchain.toml"
+        sha256: "418a89d147a42690322d443a78af63982e54da9fc6530787ef3ffaa0986c97d1"
+      - path: "LICENSE"
+        sha256: "bde7d05790a05f1d1776b77a93ac32765310c8e6e578136183c2560475c500ef"

@@ -1,0 +1,44 @@
+id: ACT-000003
+kind: action
+started_utc: "2026-12-12T18:33:00Z"
+ended_utc: "2026-12-12T18:36:00Z"
+agent: firmware
+issue: ISS-004
+requirements: [R01, R04, R10]
+gate: G1
+hypothesis: "Upstream arkos4clone (sparse) and anki 26.11 can be pinned read-only on NAS SSD with minimal disk usage and inspected statically without modifying NAS host packages."
+prior_entries: [ACT-000002]
+source_refs: [S01, S02, S03, S04, S12]
+commit_before: "761a5977e2be7327738291f5620b5c5bec70a0d7"
+commit_after: "pending-commit-3"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: "4.4=b65d1c4c...; 5.10=a464239c..."
+  toolchain: "git, python3 (stdlib-only FDT parser)"
+  fixture_hash: null
+  resource_limits: "read-only mirrors in ../upstream/ (3.2M + 26M)"
+commands:
+  - "git clone --depth 1 --filter=blob:none --sparse https://github.com/lcdyk0517/arkos4clone.git ../upstream/arkos4clone"
+  - "git clone --depth 1 --branch 26.11 https://github.com/ankitects/anki.git ../upstream/anki"
+  - "python3 scripts/inspect_dtb_header.py ../upstream/arkos4clone/boot/dArkOS/consoles/r36ultrax/rk3326-r36ultrax-linux.dtb ../upstream/arkos4clone/boot/dArkOS/consoles/r36ultrax/5.10/rk3326-r36ultrax-linux.dtb"
+expected: "Exact commit SHAs, file SHA-256s, valid FDT headers for both 4.4 and 5.10 DTBs, and Anki rslib build dependency map."
+actual: "arkos4clone pinned at e00ef420 (3.2M sparse); both 4.4 and 5.10 DTBs valid FDT v17 for 'UDT R36UltraX' with RK817 PMIC, DSI panel, odroidgo3-joypad, and SDIO Wi-Fi. Anki 26.11 pinned at 3bd44804 (26M), requires Rust 1.99.0, supports rustls feature, uses protoc/anki_proto_gen."
+metrics:
+  - {name: arkos4clone_sparse_size_mib, value: 3.2, unit: MiB}
+  - {name: anki_shallow_size_mib, value: 26, unit: MiB}
+artifacts:
+  - {path: "manifests/upstream_pins.yaml", sha256: "tracked-in-git", size: 0, access: private-repo}
+  - {path: "docs/hardware/UPSTREAM_R36ULTRAX_PRELIMINARY.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: ["Full 3.31 GB clone of arkos4clone (rejected to conserve NVMe SSD and bandwidth)"]
+decision_and_rationale: "Sparse blobless clone keeps upstream mirror compact while preserving exact commit and DTB provenance."
+owner_approval_ref: "Safe, reversible pre-arrival research authorized in user prompt 2026-12-12"
+rollback: "Delete ../upstream/arkos4clone and ../upstream/anki."
+next_actions: ["Full dtc decompile once NAS toolchain is approved at G0"]
+reviewer: null
+review_status: pending
