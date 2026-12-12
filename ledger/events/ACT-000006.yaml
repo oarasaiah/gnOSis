@@ -1,0 +1,43 @@
+id: ACT-000006
+kind: action
+started_utc: "2026-12-12T20:50:00Z"
+ended_utc: "2026-12-12T20:54:00Z"
+agent: ui
+issue: ISS-006
+requirements: [R05, R06, R13]
+gate: G1
+hypothesis: "WAL-safe read-only structural inventory of desktop Anki 26.08.1 and AnKing V12 will reveal real-world template, media, and memory-pressure characteristics without exposing personal study content."
+prior_entries: [ACT-000004]
+source_refs: [S13]
+commit_before: "69c2454"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: laptop-readonly-inventory
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "linux"
+  firmware_hash: null
+  toolchain: "python3 stdlib sqlite3 (unicase collation registered)"
+  fixture_hash: null
+  resource_limits: "read-only WAL snapshot in 0700 temp dir, deleted on exit"
+commands:
+  - "python3 /tmp/anki_inv_ro.py --collection ... --media-dir ... --addons-dir ... --apkg .../AnKingV12.apkg"
+expected: "Anonymized structural JSON with PRAGMA quick_check=ok and zero personal card content."
+actual: "Desktop Anki 26.08.1 (schema v18, 9176 cards, 95% Cloze, 6 Image Occlusion templates, 0 add-ons, WAL present) and AnKing V12 (schema v11, 35890 cards, 3.75 GB media, 45% sampled images >1024x768 up to 8640x5227 px, non-standard media extensions). First attempt failed on missing unicase SQLite collation; fixed by registering read-only unicase collation."
+metrics:
+  - {name: desktop_cards, value: 9176, unit: count}
+  - {name: anking_v12_cards, value: 35890, unit: count}
+  - {name: anking_v12_max_image_width_px, value: 8640, unit: px}
+  - {name: anking_v12_pct_images_over_1024x768, value: 45, unit: percent}
+artifacts:
+  - {path: "docs/hardware/ANKI_COMPATIBILITY_INVENTORY.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: "Initial run failed with sqlite3.OperationalError: no such collation sequence: unicase; resolved by registering a read-only unicase collation in scripts/anki_inventory_readonly.py."
+alternatives: []
+decision_and_rationale: "Prioritize streaming downsample-on-decode, magic-byte sniffing, native Cloze/SVG Image Occlusion/table/collapsible-button support."
+owner_approval_ref: "Owner explicit read-only inventory authorization 2026-12-12"
+rollback: "Read-only; temporary snapshot and /tmp script deleted immediately."
+next_actions: ["Upgrade synthetic fixture generator to cover all discovered structural traits"]
+reviewer: null
+review_status: pending

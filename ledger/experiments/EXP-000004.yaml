@@ -1,0 +1,41 @@
+id: EXP-000004
+kind: experiment
+started_utc: "2026-12-12T20:52:00Z"
+ended_utc: "2026-12-12T20:53:26Z"
+agent: infra
+issue: ISS-003
+requirements: [R09, R10]
+gate: G1
+hypothesis: "Constrained ARM64 QEMU TCG VM (-machine virt -cpu cortex-a53 -smp 4) boots cleanly at both 1024 MiB and 768 MiB inside ultrax-dev:g1 without host virtualization changes."
+prior_entries: [ACT-000005, ADR-0001]
+source_refs: [S06]
+commit_before: "69c2454"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: "alpine-3.21-virt-tcg"
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (qemu-system-aarch64 8.2.2)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "./infra/vm/run_arm64_vm.sh 1024"
+  - "./infra/vm/run_arm64_vm.sh 768"
+expected: "Both 1024 MiB and 768 MiB profiles boot to ARM64 shell under TCG."
+actual: "Initial attempt failed with missing efi-virtio.rom; adding -net none resolved it. Both 1024 MiB and 768 MiB booted cleanly to /bin/sh in <6s."
+metrics: []
+artifacts:
+  - {path: "manifests/vm_pins.yaml", sha256: "tracked-in-git", size: 0, access: private-repo}
+  - {path: "infra/vm/run_arm64_vm.sh", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: "First run without -net none failed due to missing efi-virtio.rom in minimal container; resolved with -net none."
+alternatives: []
+decision_and_rationale: "Reproducible constrained ARM64 TCG VM is operational for G1/G2 tests."
+owner_approval_ref: "Owner G0/G1 authorization 2026-12-12"
+rollback: "Delete ../artifacts/vm/."
+next_actions: ["Attach persistent ext4 rootfs for full G2 integration tests"]
+reviewer: null
+review_status: pending

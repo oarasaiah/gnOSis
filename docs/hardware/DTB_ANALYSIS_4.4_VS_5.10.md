@@ -38,3 +38,12 @@ Both 4.4 and 5.10 DTBs declare 17 independent GPIO switches (active-low) + 4-cha
 
 ### 5. Reserved Memory
 - Only `ramoops` (`0x110000`, size `0xf0000` = 960 KiB) + zero-size `drm-logo` placeholder. Minimal static RAM reservation.
+
+## Physical Verification Caveats (Owner G1 Guidance)
+DTB declarations are upstream firmware assumptions, **not** verified physical unit facts:
+- Do **not** assume the declared `3,587 mAh` battery capacity reflects the actual installed cell.
+- Do **not** treat the absence of an `rtc` DTB subnode as conclusive proof that no RTC exists (e.g., RK817 MFD drivers may expose an internal RTC without a separate subnode); verify `/dev/rtc*` and cold-boot persistence physically.
+- Do **not** infer VRR or unsupported display modes from the two ~60 Hz timings (`60.83 Hz` / `60.01 Hz`); probe actual DRM connector modes via `modetest` at G4.
+- Investigate `rk915` Wi-Fi power management (`keep_wifi_power_on`) without compromising connectivity or suspend/resume reliability.
+- Verify all four rear-button mappings physically via `evtest` at G4.
+- Maintain a 5-year kernel and dependency maintenance strategy (`R21`).

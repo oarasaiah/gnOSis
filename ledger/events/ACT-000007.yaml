@@ -1,0 +1,42 @@
+id: ACT-000007
+kind: action
+started_utc: "2026-12-12T20:51:00Z"
+ended_utc: "2026-12-12T20:53:00Z"
+agent: ui
+issue: ISS-008
+requirements: [R02, R06, R08, R14, R22, R23, R24, R25, R26]
+gate: G1
+hypothesis: "15-crate modular Rust workspace compiles cleanly with zero clippy warnings, passes unit tests, and cross-compiles to aarch64-unknown-linux-gnu runnable under qemu-aarch64-static."
+prior_entries: [ACT-000005, EXP-000001]
+source_refs: [S14]
+commit_before: "69c2454"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, aarch64-linux-gnu-gcc 13.3.0, qemu-aarch64-static 8.2.2)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "./infra/dev/run_dev.sh bash -c 'CARGO_TARGET_DIR=/workspace/artifacts/cache/ws_target cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'"
+  - "./infra/dev/run_dev.sh bash -c 'CARGO_TARGET_DIR=/workspace/artifacts/cache/ws_target cargo build --release --target aarch64-unknown-linux-gnu -p ultrax-launcher && qemu-aarch64-static -L /usr/aarch64-linux-gnu /workspace/artifacts/cache/ws_target/aarch64-unknown-linux-gnu/release/ultrax-launcher'"
+expected: "Zero clippy warnings, all unit tests pass, valid AArch64 ELF binary executes cleanly under qemu-aarch64-static."
+actual: "PASSED. 6/6 unit tests passed (clock_guard, input, ota, platform, shared_study, storage); release AArch64 ELF built in 0.39s (NEEDED: libgcc_s.so.1, libc.so.6) and printed JSON diagnostic under qemu-aarch64-static."
+metrics:
+  - {name: unit_tests_passed, value: 6, unit: count}
+  - {name: aarch64_release_build_s, value: 0.39, unit: s}
+artifacts:
+  - {path: "Cargo.toml", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Core safety & abstraction crates (clock_guard, storage, input, ota, platform, shared_study) are tested and cross-compiled ahead of G2 vertical slice."
+owner_approval_ref: "Owner G1 authorization 2026-12-12"
+rollback: "git revert"
+next_actions: ["Wire anki_adapter to upstream rslib and implement G2 vertical slice"]
+reviewer: null
+review_status: pending

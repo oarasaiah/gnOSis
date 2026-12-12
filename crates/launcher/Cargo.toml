@@ -1,0 +1,13 @@
+[package]
+name = "ultrax-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ultrax-platform = { path = "../platform" }
+ultrax-input = { path = "../input" }
+ultrax-clock-guard = { path = "../clock_guard" }
+ultrax-storage = { path = "../storage" }
+ultrax-ota = { path = "../ota" }
+ultrax-shared-study = { path = "../shared_study" }

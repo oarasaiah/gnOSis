@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/platform",
+    "crates/input",
+    "crates/clock_guard",
+    "crates/storage",
+    "crates/ota",
+    "crates/shared_study",
+    "crates/anki_adapter",
+    "crates/review",
+    "crates/render",
+    "crates/media",
+    "crates/sync",
+    "crates/ui",
+    "crates/telemetry",
+    "crates/test_support",
+    "crates/launcher",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"

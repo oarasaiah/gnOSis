@@ -1,0 +1,43 @@
+id: EXP-000003
+kind: experiment
+started_utc: "2026-12-12T20:50:50Z"
+ended_utc: "2026-12-12T20:51:57Z"
+agent: anki
+issue: ISS-005
+requirements: [R02, R04, R10]
+gate: G1
+hypothesis: "Initializing pinned ftl/core-repo and ftl/qt-repo submodules enables both native x86_64 and aarch64-unknown-linux-gnu cargo check of Anki 26.11 rslib inside ultrax-dev:g1."
+prior_entries: [EXP-000002]
+source_refs: [S04, S12]
+commit_before: "69c2454"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, aarch64-linux-gnu-gcc 13.3.0, protoc 3.21.12)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "git -C ../upstream/anki submodule update --init --depth 1 ftl/core-repo ftl/qt-repo"
+  - "./infra/dev/run_dev.sh bash -c 'cd /workspace/upstream/anki && CARGO_TARGET_DIR=/workspace/artifacts/cache/anki_target cargo check -p anki --no-default-features --features rustls'"
+  - "./infra/dev/run_dev.sh bash -c 'cd /workspace/upstream/anki && CARGO_TARGET_DIR=/workspace/artifacts/cache/anki_target cargo check -p anki --target aarch64-unknown-linux-gnu --no-default-features --features rustls'"
+expected: "Both native x86_64 and aarch64 cross-compile checks pass with zero upstream patches."
+actual: "PASSED. Native x86_64 finished in 19.24s; aarch64-unknown-linux-gnu finished in 43.54s."
+metrics:
+  - {name: native_check_s, value: 19.24, unit: s}
+  - {name: aarch64_cross_check_s, value: 43.54, unit: s}
+artifacts:
+  - {path: "docs/hardware/ANKI_RSLIB_BUILD_SPIKE.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Direct Rust linkage against official Anki 26.11 rslib with rustls is confirmed viable for aarch64-unknown-linux-gnu."
+owner_approval_ref: "Owner G0/G1 authorization 2026-12-12"
+rollback: "Delete ../artifacts/cache/anki_target."
+next_actions: ["Wire anki_adapter crate to pinned upstream rslib in Gate G2"]
+reviewer: null
+review_status: pending
