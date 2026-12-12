@@ -1,0 +1,17 @@
+id: Q-G0-008
+kind: question
+started_utc: "2026-12-12T18:32:00Z"
+ended_utc: null
+agent: orchestrator
+issue: ISS-002
+requirements: [R13, R15]
+gate: G0
+title: "Network, Wi-Fi, Tailscale & Credential Policy"
+exact_question: "Should Wi-Fi default to OFF during offline study and only turn on for explicit manual sync? Do you want Tailscale evaluated only on paper (R15) or tested on device, and how do you want disposable vs production AnkiWeb credentials handled at G2/G5?"
+reason: "Required by R13, R15 and OPERATIONS.md."
+answer: null
+answered_utc: null
+decision_and_rationale: null
+status: blocked
+reviewer: null
+review_status: pending

@@ -1,0 +1,17 @@
+id: Q-G0-005
+kind: question
+started_utc: "2026-12-12T18:32:00Z"
+ended_utc: null
+agent: orchestrator
+issue: ISS-002
+requirements: [R05, R08]
+gate: G0
+title: "Controls, Ergonomics & Renderer Tradeoffs"
+exact_question: "Confirm your preferred button mapping (e.g., 4 rear buttons = Again/Hard/Good/Easy after reveal, front = Reveal/Fn) and fallback preference if rear buttons aren't independent on hardware. Are you okay with blocking arbitrary JS/remote resources and showing an explicit placeholder for unsupported exotic templates?"
+reason: "Required by R05, R08 and CR-09."
+answer: null
+answered_utc: null
+decision_and_rationale: null
+status: blocked
+reviewer: null
+review_status: pending

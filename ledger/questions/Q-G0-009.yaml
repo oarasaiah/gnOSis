@@ -1,0 +1,17 @@
+id: Q-G0-009
+kind: question
+started_utc: "2026-12-12T18:32:00Z"
+ended_utc: null
+agent: orchestrator
+issue: ISS-002
+requirements: [R04, R13]
+gate: G0
+title: "Offline RTC / Clock-Drift Policy"
+exact_question: "If the R36 Ultra X lacks a battery-backed RTC and loses time on cold boot while offline (CR-07), do you approve a software clock guard (persisted last-known timestamp + prompt/block reviews if clock < last review timestamp until NTP or manual time entry)?"
+reason: "Prevents FSRS scheduling and sync corruption on RTC-less RK3326 hardware."
+answer: null
+answered_utc: null
+decision_and_rationale: null
+status: blocked
+reviewer: null
+review_status: pending

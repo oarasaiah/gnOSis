@@ -1,0 +1,18 @@
+id: CHK-2026-12-12
+kind: checkpoint
+started_utc: "2026-12-12T18:26:00Z"
+ended_utc: "2026-12-12T18:35:00Z"
+agent: orchestrator
+gate: G0
+completed_ids: [ACT-000001, ACT-000002, REV-000001]
+failed_or_blocked_ids: [ISS-003, ISS-006, ISS-007]
+open_questions: [Q-G0-001, Q-G0-002, Q-G0-003, Q-G0-004, Q-G0-005, Q-G0-006, Q-G0-007, Q-G0-008, Q-G0-009]
+next_actions:
+  - "Complete ACT-000003 (provisional upstream pinning of arkos4clone & anki 26.11)"
+  - "Await owner answers on Q-G0-001..Q-G0-009 to close G0 and unblock NAS toolchain/VM"
+artifacts:
+  - "docs/reviews/HANDOFF_CRITICAL_REVIEW.md"
+  - "docs/requirements/TRACEABILITY.tsv"
+  - "docs/requirements/WORKSTREAMS.md"
+  - "manifests/nas_inventory_2026-12-12.yaml"
+status: passed

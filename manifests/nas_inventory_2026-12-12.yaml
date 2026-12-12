@@ -1,0 +1,52 @@
+recorded_utc: "2026-12-12T18:27:00Z"
+host_alias: nas
+collection_mode: read_only
+os:
+  pretty_name: "Ubuntu 24.04.4 LTS"
+  codename: noble
+  kernel: "6.8.0-151-generic"
+  architecture: x86_64
+cpu:
+  model: "Intel(R) Core(TM) i5-8500 CPU @ 3.00GHz"
+  cores: 6
+  virtualization: VT-x
+  kvm_device_present: true
+  user_in_kvm_group: false
+memory:
+  total_gib: 38
+  available_gib: 34
+  swap_gib: 4
+storage:
+  ssd_root:
+    device: nvme0n1p3_lvm
+    mountpoint: /
+    size: 466G
+    available: 246G
+    rotational: false
+    project_path: /home/omkar/Development_Projects/r36-ultra-x
+  raid6_bulk:
+    device: /dev/md0
+    mountpoint: /mnt/nas
+    size: 5.5T
+    available: 3.1T
+    rotational: true
+    notes: "Not written yet; candidate cold archive tier for 128 GB SD backups pending owner approval."
+user_context:
+  account: omkar
+  groups: [omkar, sudo, video, users, docker]
+  smb_shares: [mnt, home, DATA]
+  active_docker_containers_count: 24
+tooling:
+  installed: [git, gcc, python3, docker, tmux, screen, unzip, sha256sum, node]
+  missing:
+    - rustc
+    - cargo
+    - aarch64-linux-gnu-gcc
+    - arm-linux-gnueabihf-gcc
+    - qemu-system-aarch64
+    - qemu-aarch64-static
+    - dtc
+    - 7z
+    - sqlite3
+    - f3
+    - gh

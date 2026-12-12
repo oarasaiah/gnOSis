@@ -1,0 +1,17 @@
+id: Q-G0-004
+kind: question
+started_utc: "2026-12-12T18:32:00Z"
+ended_utc: null
+agent: orchestrator
+issue: ISS-002
+requirements: [R03, R05]
+gate: G0
+title: "Editing, Import/Export & Media Codec Scope"
+exact_question: "Is Phase 1 strictly review + sync + basic settings (no card authoring/editing on device), or do you need any on-device editing/import/export? Which media formats (MP3/Opus/WAV/M4A, PNG/JPEG/WebP/SVG/GIF) must be supported?"
+reason: "Required by REQUIREMENTS.md and CR-09."
+answer: null
+answered_utc: null
+decision_and_rationale: null
+status: blocked
+reviewer: null
+review_status: pending

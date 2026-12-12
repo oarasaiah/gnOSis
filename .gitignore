@@ -1,0 +1,39 @@
+# Build artifacts
+target/
+build/
+*.o
+*.a
+*.so
+
+# Large images, VM disks, and firmware archives (store in ../artifacts/ or approved archive tier)
+*.img
+*.img.xz
+*.7z
+*.7z.*
+*.qcow2
+*.raw
+*.iso
+*.tar.zst
+
+# Private study data & Anki collections (NEVER commit)
+*.apkg
+*.colpkg
+*.anki2
+*.anki21
+*.anki21b
+collection.media/
+
+# Secrets, keys, credentials
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*token*
+*credential*
+
+# Raw private logs and temporary files
+*.log
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,43 @@
+id: ACT-000001
+kind: action
+started_utc: "2026-12-12T18:26:00Z"
+ended_utc: "2026-12-12T18:29:00Z"
+agent: orchestrator
+issue: ISS-001
+requirements: [R09, R10, R17]
+gate: G0
+hypothesis: "NAS is reachable via SSH alias 'nas' with sufficient CPU, RAM, and NVMe SSD space for Phase 1 development, and handoff ZIP matches internal SHA256SUMS."
+prior_entries: []
+source_refs: [S01, S04, S12]
+commit_before: null
+commit_after: null
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "host-default (no rustc/qemu/dtc installed)"
+  fixture_hash: null
+  resource_limits: "read-only inspection"
+commands:
+  - "unzip -l R36_Ultra_X_Phase1_Handoff.zip"
+  - "ssh nas 'uname -a; lscpu; free -h; df -h; lsblk; testparm -s; which ...'"
+expected: "Reachable NAS inventory and 10/10 handoff files matching SHA256SUMS."
+actual: "NAS reachable (i5-8500 6c VT-x, 38 GiB RAM / 34 GiB avail, 246 GiB free NVMe SSD, 3.1 TiB free RAID6 /mnt/nas, Docker installed, missing rustc/cargo/qemu-system-aarch64/aarch64-linux-gnu-gcc/dtc/7z/sqlite3/f3). All 10 handoff files match SHA256SUMS."
+metrics:
+  - {name: nas_ram_available_gib, value: 34, unit: GiB}
+  - {name: nas_ssd_available_gib, value: 246, unit: GiB}
+  - {name: nas_raid6_available_tib, value: 3.1, unit: TiB}
+artifacts:
+  - {path: "manifests/nas_inventory_2026-12-12.yaml", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Proceed with NAS NVMe workspace creation under /home/omkar/Development_Projects/r36-ultra-x without modifying host packages until G0 approval."
+owner_approval_ref: "User prompt 2026-12-12 (move handoff zip to NAS and initialize project)"
+rollback: "Read-only action; no rollback required."
+next_actions: [ACT-000002, REV-000001]
+reviewer: null
+review_status: pending

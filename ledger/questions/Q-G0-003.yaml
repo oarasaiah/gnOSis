@@ -1,0 +1,17 @@
+id: Q-G0-003
+kind: question
+started_utc: "2026-12-12T18:32:00Z"
+ended_utc: null
+agent: orchestrator
+issue: ISS-002
+requirements: [R04, R05]
+gate: G0
+title: "Anki Version, Collection Profile, Card Templates & Math"
+exact_question: "What Anki desktop/mobile version and sync workflow (AnkiWeb vs self-hosted) do you use? Roughly how large is your collection/media, which card types/add-ons do you rely on (especially MathJax/LaTeX, Image Occlusion, Cloze, audio, custom JS), and can you share an anonymized sample deck (.apkg) for our renderer compatibility matrix (CR-06)?"
+reason: "Determines pinned Anki revision and whether MathJax/JS requires pre-rendering or waiver."
+answer: null
+answered_utc: null
+decision_and_rationale: null
+status: blocked
+reviewer: null
+review_status: pending

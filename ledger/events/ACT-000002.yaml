@@ -1,0 +1,42 @@
+id: ACT-000002
+kind: action
+started_utc: "2026-12-12T18:30:00Z"
+ended_utc: "2026-12-12T18:32:00Z"
+agent: orchestrator
+issue: ISS-001
+requirements: [R09, R10, R17]
+gate: G0
+hypothesis: "Handoff ZIP transfers cleanly to NAS with identical SHA-256 and private Git repository initializes with verbatim baseline and full governance scaffold."
+prior_entries: [ACT-000001]
+source_refs: []
+commit_before: "b42549c3364a50e2ea3c8213a6566e57f25757df"
+commit_after: "pending-commit-2"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "git, python3, unzip, sha256sum"
+  fixture_hash: null
+  resource_limits: "unprivileged user omkar, zero host config changes"
+commands:
+  - "mkdir -p /home/omkar/Development_Projects/r36-ultra-x/{incoming,repo,upstream,artifacts/{raw_logs,images,vm,backups,benchmarks}}"
+  - "ln -sfn /home/omkar/Development_Projects/r36-ultra-x /home/omkar/r36-ultra-x"
+  - "scp R36_Ultra_X_Phase1_Handoff.zip nas:/home/omkar/Development_Projects/r36-ultra-x/incoming/"
+  - "git init -b main && sha256sum -c SHA256SUMS && git commit"
+expected: "Verified ZIP move (SHA-256 match), 10/10 handoff checksums OK, clean scaffold and validator scripts."
+actual: "ZIP moved and verified (sha256=88e9eda91abf50467c6f8ae13d6a590d320c1d65fe9e961f72cee415c98620da). Baseline commit b42549c created. Repo scaffold, traceability, workstreams, critical review, and G0 questions created."
+metrics: []
+artifacts:
+  - {path: "../incoming/R36_Ultra_X_Phase1_Handoff.zip", sha256: "88e9eda91abf50467c6f8ae13d6a590d320c1d65fe9e961f72cee415c98620da", size: 21806, access: private-nas}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Placed active project on NVMe SSD inside Development_Projects with top-level ~/r36-ultra-x symlink for easy SMB/SSH access."
+owner_approval_ref: "User prompt 2026-12-12"
+rollback: "Remove /home/omkar/r36-ultra-x symlink and /home/omkar/Development_Projects/r36-ultra-x after copying incoming ZIP back."
+next_actions: [ACT-000003]
+reviewer: null
+review_status: pending
