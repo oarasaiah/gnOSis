@@ -1,0 +1,41 @@
+id: ACT-000004
+kind: action
+started_utc: "2026-12-12T20:22:00Z"
+ended_utc: "2026-12-12T20:25:00Z"
+agent: orchestrator
+issue: ISS-002
+requirements: [R09, R10, R15, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27]
+gate: G0
+hypothesis: "Recording all G0 owner answers, supplemental requirements R21-R27, ADRs 0001-0003, and creating the RAID6 archive tier closes Gate G0 cleanly."
+prior_entries: [ACT-000002, REV-000001]
+source_refs: []
+commit_before: "6f11b8650c202d5863488b0e4609b1219ab834dd"
+commit_after: "pending-commit-4"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "git, python3"
+  fixture_hash: null
+  resource_limits: "unprivileged user omkar"
+commands:
+  - "mkdir -p /mnt/nas/r36-ultra-x-archive/{stock_backups,release_images,benchmarks,long_term} && chmod 700 /mnt/nas/r36-ultra-x-archive"
+  - "./scripts/verify_handoff.sh && python3 scripts/validate_ledger.py"
+expected: "Gate G0 closed, handoff verbatim intact, R01-R27 & ADRs validated, annotated tag phase1-g0 created."
+actual: "All 9 G0 questions answered, REQUIREMENTS_SUPPLEMENT_G0.md & ADR-0001..0003 added, CR-08 traceability fixed, RAID6 archive tier created."
+metrics: []
+artifacts:
+  - {path: "docs/requirements/REQUIREMENTS_SUPPLEMENT_G0.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+  - {path: "/mnt/nas/r36-ultra-x-archive", sha256: "directory", size: 0, access: private-nas-raid6}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Preserved handoff/ verbatim while layering G0 supplemental/superseding requirements cleanly."
+owner_approval_ref: "Owner G0 response 2026-12-12"
+rollback: "Revert commit and remove tag phase1-g0."
+next_actions: ["Create private GitHub repo oarasaiah/r36-ultra-x-study-os", "Build ultrax-dev:g1 Docker container"]
+reviewer: null
+review_status: pending

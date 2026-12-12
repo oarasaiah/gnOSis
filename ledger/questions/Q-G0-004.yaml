@@ -1,7 +1,7 @@
 id: Q-G0-004
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R03, R05]
@@ -9,9 +9,9 @@ gate: G0
 title: "Editing, Import/Export & Media Codec Scope"
 exact_question: "Is Phase 1 strictly review + sync + basic settings (no card authoring/editing on device), or do you need any on-device editing/import/export? Which media formats (MP3/Opus/WAV/M4A, PNG/JPEG/WebP/SVG/GIF) must be supported?"
 reason: "Required by REQUIREMENTS.md and CR-09."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Approved Phase 1 scope: deck selection/nav, reviewing, reveal, 4 grades, official scheduling + FSRS, sync, study statistics, undo, flagging, suspending/burying, basic settings, offline op, reliable media rendering/playback, collection integrity check/recovery. Full authoring/editing/general add-ons deferred. Evaluate PNG, JPEG, WebP, GIF, SVG and MP3, Opus, Ogg Vorbis, WAV, AAC lazily with bounded memory and predictable audio playback/interrupt behavior."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Expanded R03 and media evaluation scope in REQUIREMENTS_SUPPLEMENT_G0.md."
+status: passed
 reviewer: null
 review_status: pending

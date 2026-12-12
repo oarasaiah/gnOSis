@@ -1,21 +1,24 @@
 issue_id	title	role	gate	requirements	depends_on	status
 ISS-001	NAS read-only inventory, workspace setup, and baseline Git repo	orchestrator	G0	R09 R10	-	done
-ISS-002	Critical review of handoff Rev 1.0 and G0 owner question batch	orchestrator	G0	R17	ISS-001	in_progress
-ISS-003	NAS toolchain provisioning (Rust, cross-gcc, QEMU, dtc) & isolated ARM64 VM	infra	G1	R09 R10	ISS-002	blocked_g0
-ISS-004	Pin upstream arkos4clone & analyze R36UltraX 4.4 vs 5.10 DTBs/boot chain	firmware	G1	R01 R10	ISS-001	in_progress
-ISS-005	Pin upstream Anki 26.11 rslib & evaluate direct linkage vs bridge	anki	G1	R02 R04 R10	ISS-001	in_progress
-ISS-006	Owner card-template inventory & math/media compatibility matrix	ui	G1	R05	ISS-002	blocked_g0
-ISS-007	Define exact R18/R19 benchmark formulas & telemetry harness	perf	G1	R06 R18 R19	ISS-002	blocked_g0
-ISS-008	Rust workspace scaffold & platform trait abstractions	ui	G2	R02 R14	ISS-003 ISS-005	blocked_g0
-ISS-009	Anki adapter & differential scheduling oracle (FSRS, rollover, undo)	anki	G2	R03 R04	ISS-005 ISS-008	blocked_g0
-ISS-010	Native renderer, bounded media cache, and input remapping engine	ui	G2	R02 R05 R06 R08	ISS-006 ISS-008	blocked_g0
-ISS-011	Offline RTC/clock-drift guard & durable SQLite/backup persistence	anki	G2	R03 R04 R13	ISS-009	blocked_g0
-ISS-012	AnkiWeb sandbox sync & offline conflict/retry test suite (T06)	anki	G2	R03 R04 R13	ISS-009	blocked_g0
-ISS-013	Security threat model, AGPL-3.0 license audit, and secret/SBOM checks	secrel	G3	R13 R15 R16	ISS-005	blocked_g0
+ISS-002	Critical review of handoff Rev 1.0 and G0 owner question batch	orchestrator	G0	R17	ISS-001	done
+ISS-003	Dockerized NAS dev container (4c/8g) & isolated ARM64 QEMU TCG VM	infra	G1	R09 R10	ISS-002	in_progress
+ISS-004	Pin upstream arkos4clone & full dtc 4.4 vs 5.10 R36UltraX DTB audit	firmware	G1	R01 R10 R24	ISS-001	in_progress
+ISS-005	Pin upstream Anki 26.11 rslib & native/ARM64 cross-build spike	anki	G1	R02 R04 R10	ISS-001	in_progress
+ISS-006	Read-only Anki inventory script & synthetic card compatibility fixtures	ui	G1	R05	ISS-002	in_progress
+ISS-007	Formalize R18/R19 benchmark harness & telemetry collectors	perf	G1	R06 R18 R19	ISS-002	open
+ISS-008	Rust workspace scaffold, hardware profile & platform trait abstractions	ui	G2	R02 R14 R24 R25	ISS-003 ISS-005	open
+ISS-009	Anki adapter (review/stats/undo/flag/suspend/bury) & differential oracle	anki	G2	R03 R04	ISS-005 ISS-008	open
+ISS-010	Native renderer, lazy media/audio engine, and configurable input layer	ui	G2	R02 R05 R06 R08	ISS-006 ISS-008	open
+ISS-011	Offline clock protection (R26) & power-loss durable SQLite persistence (R23)	anki	G2	R03 R04 R13 R23 R26	ISS-009	open
+ISS-012	AnkiWeb sandbox sync & offline conflict/retry test suite (T06)	anki	G2	R03 R04 R13	ISS-009	open
+ISS-013	Security threat model, AGPL-3.0/dependency audit, and secret/SBOM checks	secrel	G3	R13 R16 R21	ISS-005	open
 ISS-014	Removable-media image recipe, partition manifest, and rollback kit	firmware	G3	R01 R11	ISS-003 ISS-004 ISS-010	blocked_hw
-ISS-015	Physical R36 Ultra X read-only inventory & verified stock SD backup (T01)	firmware	G4	R01 R11	ISS-002	blocked_hw
-ISS-016	Device bring-up: display, rear/front inputs, audio, Wi-Fi, suspend (T09, T10)	firmware	G4	R07 R08 R12	ISS-014 ISS-015	blocked_hw
+ISS-015	Physical R36 Ultra X read-only inventory & verified 128 GB stock backup (T01)	firmware	G4	R01 R11	ISS-002	blocked_hw
+ISS-016	Device bring-up: display, rear/front inputs, audio, Wi-Fi, PMIC, suspend (T09, T10)	firmware	G4	R07 R08 R12	ISS-014 ISS-015	blocked_hw
 ISS-017	Memory, zRAM vs SD swap overflow, and cache pressure experiments (T07, T08)	perf	G5	R06 R18	ISS-016	blocked_hw
-ISS-018	Latency, cold boot, power/thermal, and 1000-review soak testing (T11, T12)	perf	G5	R07 R19 R20	ISS-016	blocked_hw
-ISS-019	Independent validator clean rebuild, image verify, and audit (T15, T16)	validator	G6	R10 R12 R16	ISS-017 ISS-018	blocked_hw
-ISS-020	Release candidate packaging, owner walkthrough, and field-test handoff	secrel	G6	R11 R12 R16	ISS-019	blocked_hw
+ISS-018	Latency, cold boot, power/thermal, and soak/fault testing (T11, T12)	perf	G5	R07 R19 R20	ISS-016	blocked_hw
+ISS-019	Independent validator clean rebuild, image verify, and audit (T15, T16)	validator	G6	R10 R12 R16 R21	ISS-017 ISS-018	blocked_hw
+ISS-020	Release candidate packaging, owner walkthrough, and field-test handoff	secrel	G6	R11 R12 R16 R21	ISS-019	blocked_hw
+ISS-021	Phase 1 Tailscale integration, authenticated NAS access & power profiles (T17)	firmware	G4	R07 R15	ISS-004 ISS-016	blocked_hw
+ISS-022	OTA update architecture (signed manifests, NAS server, atomic rollback, T18)	firmware	G3	R11 R21 R22	ISS-004	open
+ISS-023	Extended 10,000+ synthetic review soak, leak & fault-injection suite (T20)	perf	G2	R20 R23 R27	ISS-009	open

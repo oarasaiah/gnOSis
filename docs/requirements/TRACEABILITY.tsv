@@ -1,21 +1,28 @@
 requirement	class	gate	tests	status	evidence	audit_notes
-R01	M	G4	T01 T15	planned		Unmodified hardware, preserve stock boot/media and return eligibility
-R02	M	G2	T02 T03 T05	planned		Native Rust launcher & Anki frontend; no browser baseline
-R03	M	G2	T03 T11	planned		Offline deck selection, due counts, 4 grades, durable history, local media
+R01	M	G4	T01 T15	planned		Unmodified R36 Ultra X; preserve stock 128 GB card & 90-day return window
+R02	M	G2	T02 T03 T05	planned		Native Rust launcher & Anki frontend; no heavyweight browser baseline
+R03	M	G2	T03 T11	planned		Expanded G0: deck nav, review, 4 grades, stats, undo, flag, suspend/bury, local media, integrity check
 R04	M	G2	T04 T06	planned		Upstream-compatible scheduling, FSRS, schema, and AnkiWeb sync
-R05	M	G2	T05	planned		Owner card-template inventory; math/MathJax gap flagged in CR-06
-R06	M	G5	T07 T08	planned		Bounded caches, decode limits, measured RAM/swap, pressure handling
-R07	M	G5	T10 T12	planned		Event-driven UI, idle CPU, safe backlight/suspend, power tuning
-R08	M	G4	T09	planned		Remappable physical inputs; verify rear-button topology on hardware
-R09	M	G1	T02	in_progress	ACT-000001 ACT-000002	NAS workspace created; VM/cross-build awaiting G0 toolchain approval
-R10	M	G0	T02 T16	in_progress	ACT-000001 ACT-000002 REV-000001	Baseline repo, ledger, traceability, and critical review established
-R11	M	G3	T01 T15	planned		Bootable removable-media image, manifest, rollback and recovery drill
-R12	M	G5	T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T15	planned		Actual-device tests, fault injection, tuning, owner signoff
-R13	M	G3	T13	planned		Security, no embedded secrets, TLS, least privilege, offline RTC guard (CR-07)
+R05	M	G2	T05	planned		Broad real-world card compatibility; read-only owner inventory pending permission
+R06	M	G5	T07 T08	planned		Bounded caches, lazy decode, measured RAM/zRAM/swap, pressure handling
+R07	M	G5	T10 T12	planned		Event-driven UI, idle CPU, safe backlight/suspend, configurable power profiles
+R08	M	G4	T09	planned		Configurable input abstraction layer; evaluate 4 rear buttons + front Reveal/Fn on HW
+R09	M	G1	T02	in_progress	ACT-000001 ACT-000002 ADR-0001	Dockerized NAS dev container (4c/8g) + two-tier NVMe/RAID6 storage
+R10	M	G0	T02 T16	in_progress	ACT-000001..000004 ADR-0002	Private GitHub r36-ultra-x-study-os, ledger, traceability, upstream pins
+R11	M	G3	T01 T15	planned		Safe bootable removable-media image, manifest, rollback & recovery drill
+R12	M	G5	T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T15 T17 T18 T19 T20	planned		Actual-device tests, fault injection, tuning, owner signoff
+R13	M	G3	T13	planned		Security, no embedded secrets, TLS, least privilege, private data excluded
 R14	M	G2	T14	planned		Architecture permits future study modules without implementing now
-R15	M	G3	T10 T14	planned		Document Wi-Fi/Tailscale feasibility and offline behavior
-R16	M	G6	T13 T15	planned		Licensing (AGPL-3.0-or-later review CR-10) and private-first distribution
-R17	M	G0	T16	in_progress	REV-000001 Q-G0-001..Q-G0-009	Owner G0 questions logged; no silent scope resolution
-R18	P	G5	T07	planned		CR-08: propose also linking T08 & T10 and formalizing memory formula
-R19	P	G5	T03 T05 T10 T12	planned		CR-08: propose also linking T11 (20 cold boots) and formalizing timestamps
-R20	P	G5	T11	planned		Provisional soak/reliability targets pending owner ratification
+R15	M	G4	T10 T14 T17	planned		Superseded G0: Phase 1 Tailscale + NAS connectivity + configurable power profiles + on-demand Wi-Fi
+R16	M	G6	T13 T15	planned		AGPL-3.0-or-later & full dependency/redistribution audit; private until authorized
+R17	M	G0	T16	passed	REV-000001 Q-G0-001..Q-G0-009	Gate G0 owner decisions recorded; CR-01..CR-10 accepted
+R18	M	G5	T07 T08 T10	planned		Ratified G0 initial benchmark (<=350 MiB total, <=150 MiB PSS/idle OS); CR-08 fixed
+R19	M	G5	T03 T05 T10 T11 T12	planned		Ratified G0 initial benchmark (<=100/300 ms p95, <2% idle CPU, <=20 s boot); CR-08 fixed
+R20	M	G5	T11	planned		Ratified G0 baseline soak (1000 reviews, 100 suspend, 20 boots, 8h idle, 4h soak)
+R21	M	G6	T14 T15 T16	planned		Supplemental G0: minimum 5-year useful lifespan design & migration strategy
+R22	M	G4	T18	planned		Supplemental G0: Phase 1 OTA updates (signed manifests, NAS server, atomic rollback)
+R23	M	G5	T11 T19	planned		Supplemental G0: unexpected power-loss protection & defined durable-commit boundary
+R24	M	G2	T14	planned		Supplemental G0: hardware abstraction & future R36 portability via device profiles
+R25	M	G2	T14	planned		Supplemental G0: shared future study app infrastructure with zero idle allocation
+R26	M	G2	T19	planned		Supplemental G0: offline clock protection (RTC check, monotonic guard, block invalid reviews)
+R27	M	G5	T20	planned		Supplemental G0: >=10,000 synthetic reviews, leak/growth, fault injection & regression suite

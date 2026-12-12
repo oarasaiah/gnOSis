@@ -1,7 +1,7 @@
 id: Q-G0-001
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R09, R10, R11]
@@ -9,9 +9,9 @@ gate: G0
 title: "NAS Toolchain, Isolation & Storage Tiering"
 exact_question: "NAS lacks rustc/cargo, aarch64-linux-gnu-gcc, qemu-system-aarch64, dtc, 7z, sqlite3, f3, and omkar is not in kvm group. Also NVMe SSD has 246 GiB free while RAID6 /mnt/nas has 3.1 TiB free. (a) Do you approve installing build/VM tools via apt + rustup on NAS, or prefer an unprivileged Docker build container? (b) Stay under user 'omkar' with CPU/RAM quotas, or create a dedicated Linux user? (c) Approve two-tier storage (NVMe SSD for repo/builds/thin VM; /mnt/nas/r36-ultra-x-archive for 128 GB SD backups)? (d) What CPU/RAM ceiling should we enforce so we don't impact your 24 running Docker containers?"
 reason: "Blocked on G1 VM/cross-build and safe backup storage (CR-03, CR-04)."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Approved containerized Docker dev environment on NAS; avoid unnecessary host packages/config changes. Continue under user 'omkar' with initial caps of max 4 CPU cores and max 8 GiB RAM aggregate; monitor host/containers. Approved two-tier storage: NVMe SSD for active work/caches/thin VMs, /mnt/nas/r36-ultra-x-archive/ (RAID6) for large backups/archives."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Recorded in ADR-0001; unblocks ISS-003 (Docker dev container & ARM64 TCG VM)."
+status: passed
 reviewer: null
 review_status: pending

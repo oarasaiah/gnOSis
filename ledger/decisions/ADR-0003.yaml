@@ -1,0 +1,21 @@
+id: ADR-0003
+kind: decision
+started_utc: "2026-12-12T20:21:00Z"
+ended_utc: "2026-12-12T20:21:00Z"
+agent: firmware
+requirements: [R01, R07, R21, R24]
+gate: G0
+title: "Dual-Kernel (4.4 vs 5.10.252) G1 Evaluation and Hardware Profile Abstraction"
+context: "Upstream arkos4clone ships both 4.4 and 5.10.252 DTBs for UDT R36UltraX (CR-01, CR-02). Owner requires 5-year maintainability (R21) and future R36 portability (R24)."
+constraints: "Do not select kernel by assumption; verify actual hardware compatibility, audio safety, DRM, Wi-Fi, PMIC, cgroup v2/PSI, and OTA compatibility."
+alternatives:
+  - "Lock to 4.4 kernel immediately (rejected: lacks cgroup v2/PSI and 5.10 speaker safeguards)"
+  - "Lock to 5.10 kernel without physical verification (rejected: unverified on delivered hardware)"
+evidence_ids: [ACT-000003, REV-000001]
+decision: "Evaluate both 4.4 and 5.10.252 DTBs/kernels in G1 and G4 using a hardware-profile abstraction layer separating board-specific boot/firmware/input/display/power configs from application logic."
+rationale: "Evidence-driven kernel selection while preserving portability and 5-year upgradeability."
+consequences: "G1 DTB analysis covers both 4.4 and 5.10 DTBs side-by-side."
+rollback: "N/A (evaluation & abstraction design)."
+owner_approval_ref: "Owner G0 response 2026-12-12 (Sections 14, 16)"
+supersedes: null
+status: passed

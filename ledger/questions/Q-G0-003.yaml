@@ -1,7 +1,7 @@
 id: Q-G0-003
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R04, R05]
@@ -9,9 +9,9 @@ gate: G0
 title: "Anki Version, Collection Profile, Card Templates & Math"
 exact_question: "What Anki desktop/mobile version and sync workflow (AnkiWeb vs self-hosted) do you use? Roughly how large is your collection/media, which card types/add-ons do you rely on (especially MathJax/LaTeX, Image Occlusion, Cloze, audio, custom JS), and can you share an anonymized sample deck (.apkg) for our renderer compatibility matrix (CR-06)?"
 reason: "Determines pinned Anki revision and whether MathJax/JS requires pre-rendering or waiver."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Uses conventional desktop Anki on laptop with typical AnkiWeb and occasional generated decks; also has AnKing V12 in laptop Downloads. Requested read-only inventory process with explicit permission before accessing/copying personal collection data. Long-term goal: support essentially any typical/advanced Anki card natively without heavyweight browser; generate synthetic test fixtures for version-controlled testing."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Build read-only inventory script first and test on synthetic fixtures; request explicit permission before running on personal Anki profile or AnKing V12."
+status: passed
 reviewer: null
 review_status: pending

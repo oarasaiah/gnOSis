@@ -1,7 +1,7 @@
 id: Q-G0-008
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R13, R15]
@@ -9,9 +9,9 @@ gate: G0
 title: "Network, Wi-Fi, Tailscale & Credential Policy"
 exact_question: "Should Wi-Fi default to OFF during offline study and only turn on for explicit manual sync? Do you want Tailscale evaluated only on paper (R15) or tested on device, and how do you want disposable vs production AnkiWeb credentials handled at G2/G5?"
 reason: "Required by R13, R15 and OPERATIONS.md."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Tailscale MUST be implemented and validated on physical device during Phase 1 (supersedes paper-only deferral), including authenticated NAS connectivity, file download/streaming tests, reconnect, credential protection, on-demand lifecycle, overhead, and suspend/resume. Implement configurable power profiles (battery-saving, balanced, external-power, optional performance, user-defined). Wi-Fi inactive by default on battery, on-demand activation. Investigate PMIC power-path/bypass/charge limits on hardware without unsafe hacks."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Superseded R15 in REQUIREMENTS_SUPPLEMENT_G0.md and added test T17."
+status: passed
 reviewer: null
 review_status: pending

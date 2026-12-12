@@ -1,0 +1,22 @@
+id: ADR-0001
+kind: decision
+started_utc: "2026-12-12T20:21:00Z"
+ended_utc: "2026-12-12T20:21:00Z"
+agent: orchestrator
+requirements: [R09, R10, R11]
+gate: G0
+title: "Containerized NAS Dev Environment, Resource Caps, and Two-Tier NVMe/RAID6 Storage"
+context: "NAS runs Ubuntu 24.04.4 with 24 active Docker containers, 246 GiB free NVMe SSD, 3.1 TiB free RAID6 /mnt/nas, and lacks host Rust/QEMU/cross-gcc/dtc packages (CR-03, CR-04)."
+constraints: "Zero unnecessary host package/config changes; no disruption to existing NAS services; max 4 CPU cores and 8 GiB RAM initial cap."
+alternatives:
+  - "Install apt packages + rustup directly on NAS host (rejected: mutates host)"
+  - "Create dedicated Linux user with OS quotas (deferred: unnecessary with Docker resource caps under omkar)"
+  - "Store 128 GB SD backups on NVMe SSD (rejected: exhausts 246 GiB free space)"
+evidence_ids: [ACT-000001, REV-000001, Q-G0-001]
+decision: "Use version-controlled unprivileged Docker dev container (infra/dev/Dockerfile) run with --cpus=4 --memory=8g under user omkar; use NVMe SSD for active repo/caches/thin VMs and /mnt/nas/r36-ultra-x-archive/ (RAID6) for compressed 128 GB backups and long-term archives."
+rationale: "Reproducible, isolated, zero host pollution, protects running containers, and solves SSD capacity constraint."
+consequences: "ARM64 emulation uses QEMU TCG software translation inside container; Cargo caches persist on NVMe SSD."
+rollback: "Remove Docker image ultrax-dev:g1 and /mnt/nas/r36-ultra-x-archive/."
+owner_approval_ref: "Owner G0 response 2026-12-12 (Q-G0-001)"
+supersedes: null
+status: passed

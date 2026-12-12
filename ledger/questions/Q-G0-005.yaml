@@ -1,7 +1,7 @@
 id: Q-G0-005
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R05, R08]
@@ -9,9 +9,9 @@ gate: G0
 title: "Controls, Ergonomics & Renderer Tradeoffs"
 exact_question: "Confirm your preferred button mapping (e.g., 4 rear buttons = Again/Hard/Good/Easy after reveal, front = Reveal/Fn) and fallback preference if rear buttons aren't independent on hardware. Are you okay with blocking arbitrary JS/remote resources and showing an explicit placeholder for unsupported exotic templates?"
 reason: "Required by R05, R08 and CR-09."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Do not finalize physical layout before device arrival. Evaluate 4 rear buttons = Again/Hard/Good/Easy and front = Reveal/Fn once hardware arrives. All controls must be configurable via an input abstraction layer; retain fallback mapping; investigate combinations, long presses, debounce, ergonomics, and display rotation."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Confirmed input abstraction layer architecture and hardware-driven finalization at G4."
+status: passed
 reviewer: null
 review_status: pending

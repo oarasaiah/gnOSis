@@ -1,7 +1,7 @@
 id: Q-G0-002
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R10, R16]
@@ -9,9 +9,9 @@ gate: G0
 title: "Private Git Remote & License Intent"
 exact_question: "Do you want a private remote Git mirror (e.g., private GitHub repo — name preference?) in addition to the local NAS repo, and what is your license intent given that linking Anki rslib (AGPL-3.0-or-later) affects any future public distribution (CR-10)?"
 reason: "Required by OPERATIONS.md G0 and R16."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Approved private GitHub remote repository 'r36-ultra-x-study-os'. Structure for eventual public release but keep strictly private until explicit authorization. Accepted AGPL-3.0-or-later where required by Anki rslib integration, subject to comprehensive dependency/redistribution license audit."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Recorded in ADR-0002; repo-scoped deploy key used for least privilege."
+status: passed
 reviewer: null
 review_status: pending

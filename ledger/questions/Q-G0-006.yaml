@@ -1,7 +1,7 @@
 id: Q-G0-006
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R06, R07, R18, R19, R20]
@@ -9,9 +9,9 @@ gate: G0
 title: "Ratification of Provisional Targets (R18–R20) & Metric Definitions"
 exact_question: "Do you ratify the proposed targets: R18 (<=350 MiB total non-reclaimable, <=150 MiB app PSS, <=150 MiB idle OS), R19 (text p95 <=100 ms, image p95 <=300 ms, idle CPU <2% of 1 core, cold boot <=20 s), R20 (1000 reviews, 100 suspend/resume, 20 cold boots, 8h idle, 4h soak), plus formalizing R18 as (MemTotal - MemAvailable) / PSS and adding T08/T10 to R18 and T11 to R19 (CR-08)? Also, do you have a USB power meter or should battery tests use runtime/telemetry?"
 reason: "R18–R20 are Class P (proposed) pending owner ratification."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Accepted R18-R20 as initial benchmarks (not stopping points; aggressively minimize resource consumption following 7-level priority order). Fixed CR-08 traceability gaps (T08/T10 -> R18, T11 -> R19). Added extended reliability suite (>=10,000 synthetic reviews, leak/growth, large/media-heavy, interrupted sync/update, abrupt shutdown, SD I/O failure). No USB power meter currently; use battery telemetry and controlled runtime comparisons."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Updated TRACEABILITY.tsv and added supplemental requirement R27."
+status: passed
 reviewer: null
 review_status: pending

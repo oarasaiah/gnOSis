@@ -1,0 +1,21 @@
+id: ADR-0002
+kind: decision
+started_utc: "2026-12-12T20:21:00Z"
+ended_utc: "2026-12-12T20:21:00Z"
+agent: orchestrator
+requirements: [R10, R13, R16]
+gate: G0
+title: "Private GitHub Remote, Least-Privilege Deploy Key, and AGPL-3.0-or-Later License Audit"
+context: "Owner approved private GitHub remote 'r36-ultra-x-study-os' structured for eventual public release, accepting AGPL-3.0-or-later where required by Anki rslib (CR-10)."
+constraints: "Keep strictly private until explicit authorization; never commit credentials or private study data; do not modify global NAS ~/.ssh config."
+alternatives:
+  - "Local-only NAS Git repo (rejected: owner requested private GitHub remote)"
+  - "Store personal GitHub PAT on NAS (rejected: excessive scope)"
+evidence_ids: [REV-000001, Q-G0-002]
+decision: "Create private repo oarasaiah/r36-ultra-x-study-os; authenticate NAS pushes via a repo-scoped SSH deploy key stored in chmod-700 artifacts/.ssh/ via repo-local core.sshCommand; maintain strict provenance separation across original code, modified upstream, third-party libs, kernel/firmware, proprietary blobs, and private data."
+rationale: "Strict least privilege (R13) and clean auditability for future public release."
+consequences: "Deploy key can only access r36-ultra-x-study-os; full dependency/license audit required before any public release."
+rollback: "Revoke deploy key on GitHub and remove origin remote."
+owner_approval_ref: "Owner G0 response 2026-12-12 (Q-G0-002)"
+supersedes: null
+status: passed

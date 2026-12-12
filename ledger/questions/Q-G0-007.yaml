@@ -1,7 +1,7 @@
 id: Q-G0-007
 kind: question
 started_utc: "2026-12-12T18:32:00Z"
-ended_utc: null
+ended_utc: "2026-12-12T20:21:00Z"
 agent: orchestrator
 issue: ISS-002
 requirements: [R01, R11]
@@ -9,9 +9,9 @@ gate: G0
 title: "Spare SD Card, Reader & Return Window"
 exact_question: "Do you have a separate reputable microSD card (e.g., 32–128 GB SanDisk/Samsung) and USB card reader ready so the stock card stays untouched, and what is your return deadline/condition for the R36 Ultra X?"
 reason: "Required for G3/G4 safe media procedure and return eligibility."
-answer: null
-answered_utc: null
-decision_and_rationale: null
-status: blocked
+answer: "Has 64 GB microSD (contains existing files — DO NOT touch/format without explicit authorization), laptop built-in reader, and incoming R36 Ultra X with 128 GB stock card (~days to 1 week away, 90-day return window from receipt). Preserve stock 128 GB card with verified recovery image first; verify actual card capacity/integrity."
+answered_utc: "2026-12-12T20:21:00Z"
+decision_and_rationale: "Logged hardware arrival constraints and strict no-format guard on 64 GB card."
+status: passed
 reviewer: null
 review_status: pending
