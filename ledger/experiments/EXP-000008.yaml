@@ -1,0 +1,41 @@
+id: EXP-000008
+kind: experiment
+started_utc: "2026-12-12T23:45:40Z"
+ended_utc: "2026-12-12T23:46:02Z"
+agent: infra
+issue: ISS-003
+requirements: [R09, R10]
+gate: G2
+hypothesis: "Acquiring Debian 12 bookworm ARM64 (glibc 2.36) resolves the Alpine musl vs GNU glibc ABI mismatch and matches ultrax-launcher's verified GLIBC_2.34 symbol ceiling."
+prior_entries: [EXP-000004, EXP-000005]
+source_refs: [S06]
+commit_before: "8211e65"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: aarch64
+  vm_config_hash: "debian12-bookworm-arm64-nocloud"
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "curl -fsSL -o debian-12-nocloud-arm64.qcow2 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.qcow2"
+  - "readelf --version-info ultrax-launcher | grep -oE 'GLIBC_[0-9.]+' | sort -uV"
+expected: "Debian 12 glibc 2.36 >= ultrax-launcher max GLIBC symbol."
+actual: "PASSED ABI match: ultrax-launcher max symbol is GLIBC_2.34 <= Debian 12 glibc 2.36. 390 MiB qcow2 archived in artifacts/vm/debian12-arm64/ (sha256=56f2aa16...)."
+metrics:
+  - {name: debian12_qcow2_mib, value: 390, unit: MiB}
+artifacts:
+  - {path: "manifests/vm_pins.yaml", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Debian 12 bookworm ARM64 is our GNU glibc guest for integrated G2/G3 testing; target handheld glibc will still be verified at G4."
+owner_approval_ref: "Owner G2 authorization 2026-12-12"
+rollback: "Delete ../artifacts/vm/debian12-arm64/."
+next_actions: ["Extract Debian 12 kernel/initrd and run ultrax-launcher inside full Debian 12 TCG guest"]
+reviewer: null
+review_status: pending

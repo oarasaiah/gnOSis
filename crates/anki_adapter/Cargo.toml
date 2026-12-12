@@ -3,3 +3,8 @@ name = "ultrax-anki-adapter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+anki = { path = "../../../upstream/anki/rslib", default-features = false, features = ["rustls"] }
+anki_proto = { path = "../../../upstream/anki/rslib/proto" }
+ultrax-clock-guard = { path = "../clock_guard" }

@@ -1,0 +1,43 @@
+id: EXP-000006
+kind: experiment
+started_utc: "2026-12-12T21:10:00Z"
+ended_utc: "2026-12-12T23:45:22Z"
+agent: perf
+issue: ISS-023
+requirements: [R06, R19, R20, R21, R23, R27]
+gate: G2
+hypothesis: "10,000 automated synthetic reviews with 9 restarts complete with zero crashes/corruption and expose early latency/memory/IO bottlenecks."
+prior_entries: [EXP-000005]
+source_refs: []
+commit_before: "8211e65"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64 qemu-user"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "ultrax-launcher --soak /tmp/ultrax_soak_x86 10000"
+  - "qemu-aarch64-static -L /usr/aarch64-linux-gnu ultrax-launcher --soak /tmp/ultrax_soak_arm64 500"
+expected: "Zero crashes, zero DB corruption, baseline p50/p95/p99 and IO metrics recorded."
+actual: "PASSED stability (10,000 reviews + 9 restarts on x86_64: 51.5 MiB PSS, 1 thread; 500 reviews on ARM64: 67.2 MiB PSS). Exposed major early optimization finding: p50=903 ms and 136.6 GB total writes caused by (a) default 20/day new-card limit triggering repeated 250-note reseeding and (b) per-review atomic fsync of clock.ckpt."
+metrics:
+  - {name: x86_soak_reviews, value: 10000, unit: count}
+  - {name: x86_soak_pss_kib, value: 52740, unit: KiB}
+  - {name: x86_soak_p95_us, value: 1013727, unit: us}
+artifacts:
+  - {path: "ledger/benchmarks/g2_vertical_slice_baseline.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: ["Batch clock.ckpt persistence every >=60s or on suspend/close while keeping Anki SQLite commits durable per review"]
+decision_and_rationale: "Keep raw unoptimized baseline in ledger; next optimization will fix soak deck daily limit and reduce clock.ckpt fsync frequency to protect SD endurance (R21)."
+owner_approval_ref: "Owner G2 authorization 2026-12-12"
+rollback: "N/A"
+next_actions: ["Re-run 10k soak after removing reseed confound and optimizing clock.ckpt cadence"]
+reviewer: null
+review_status: pending

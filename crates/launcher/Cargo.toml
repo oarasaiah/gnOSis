@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ultrax-platform = { path = "../platform" }
-ultrax-input = { path = "../input" }
+ultrax-anki-adapter = { path = "../anki_adapter" }
 ultrax-clock-guard = { path = "../clock_guard" }
-ultrax-storage = { path = "../storage" }
+ultrax-input = { path = "../input" }
+ultrax-media = { path = "../media" }
 ultrax-ota = { path = "../ota" }
+ultrax-platform = { path = "../platform" }
 ultrax-shared-study = { path = "../shared_study" }
+ultrax-storage = { path = "../storage" }
+ultrax-telemetry = { path = "../telemetry" }

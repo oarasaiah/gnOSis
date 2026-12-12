@@ -1,13 +1,18 @@
-pinned_utc: "2026-12-12T20:52:00Z"
+pinned_utc: "2026-12-12T23:46:02Z"
 machine: "virt"
 cpu: "cortex-a53"
 accel: "tcg"
 smp: 4
 memory_profiles_mib: [1024, 768]
-guest_source: "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/netboot/"
-artifacts:
-  - path: "../artifacts/vm/vmlinuz-virt"
-    sha256: "9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97"
-  - path: "../artifacts/vm/initramfs-virt"
-    sha256: "a42207383e03b28cc32e7856932885c66276c3d4caf633637a03ca1086f16344"
-note: "Generic ARM64 virt VM does not emulate RK3326 peripherals; used for constrained ARM64 userspace/memory tests only."
+guests:
+  alpine_minimal_tcg:
+    source: "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/netboot/"
+    libc: musl
+    artifacts:
+      - {path: "../artifacts/vm/vmlinuz-virt", sha256: "9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97"}
+      - {path: "../artifacts/vm/initramfs-virt", sha256: "a42207383e03b28cc32e7856932885c66276c3d4caf633637a03ca1086f16344"}
+  debian12_bookworm_arm64:
+    source: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.qcow2"
+    libc: "glibc 2.36 (compatible with ultrax-launcher max GLIBC_2.34)"
+    artifacts:
+      - {path: "../artifacts/vm/debian12-arm64/debian-12-nocloud-arm64.qcow2", sha256: "56f2aa16a7768b15f769bd771fbf52d26bcd7f85a2a299747f773aac2c32ed82", size_mib: 390}

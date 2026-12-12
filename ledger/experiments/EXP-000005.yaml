@@ -1,0 +1,45 @@
+id: EXP-000005
+kind: experiment
+started_utc: "2026-12-12T21:02:00Z"
+ended_utc: "2026-12-12T23:38:00Z"
+agent: anki
+issue: ISS-009
+requirements: [R02, R03, R04, R18, R19, R23, R26]
+gate: G2
+hypothesis: "ultrax-launcher linked against official Anki 26.11 rslib compiles and links in release mode for both x86_64 and aarch64-unknown-linux-gnu and executes the full vertical slice cleanly under ARM64 emulation."
+prior_entries: [EXP-000003, ACT-000007]
+source_refs: [S04, S12]
+commit_before: "8211e65"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64-unknown-linux-gnu"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, aarch64-linux-gnu-gcc 13.3.0)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "cargo build --release -p ultrax-launcher && cargo build --release --target aarch64-unknown-linux-gnu -p ultrax-launcher"
+  - "ultrax-launcher --vertical-slice /tmp/ultrax_vs_x86"
+  - "qemu-aarch64-static -L /usr/aarch64-linux-gnu ultrax-launcher --vertical-slice /tmp/ultrax_vs_arm64"
+expected: "Clean release linking, minimal shared library dependencies, full vertical slice pass on both x86_64 and ARM64."
+actual: "PASSED. ARM64 release binary is 16 MiB unstripped, NEEDED=[libgcc_s.so.1, libm.so.6, libc.so.6, ld-linux-aarch64.so.1], max GLIBC_2.34 (compatible with Debian 12 glibc 2.36). Native vertical slice: 112 ms, 10.1 MiB PSS, 1 thread. ARM64 qemu-user vertical slice: 469 ms, 34.6 MiB PSS (incl. QEMU), clock_guard_blocked_backward=true."
+metrics:
+  - {name: arm64_release_binary_mib, value: 16, unit: MiB}
+  - {name: x86_vertical_slice_pss_kib, value: 10336, unit: KiB}
+  - {name: x86_vertical_slice_elapsed_ms, value: 112, unit: ms}
+  - {name: arm64_vertical_slice_elapsed_ms, value: 469, unit: ms}
+artifacts:
+  - {path: "ledger/benchmarks/g2_vertical_slice_baseline.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: "First vertical-slice run failed with 'expected card 1' because seed_synthetic_deck did not call set_current_deck; fixed in crates/anki_adapter/src/lib.rs."
+alternatives: []
+decision_and_rationale: "Official Anki 26.11 rslib links cleanly to a 16 MiB AArch64 binary with GLIBC_2.34 floor and 10.1 MiB runtime PSS."
+owner_approval_ref: "Owner G2 authorization 2026-12-12"
+rollback: "git revert"
+next_actions: ["Optimize clock_guard checkpoint cadence and soak deck daily-limit config"]
+reviewer: null
+review_status: pending

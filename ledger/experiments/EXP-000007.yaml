@@ -1,0 +1,41 @@
+id: EXP-000007
+kind: experiment
+started_utc: "2026-12-12T23:45:25Z"
+ended_utc: "2026-12-12T23:45:40Z"
+agent: perf
+issue: ISS-010
+requirements: [R05, R06, R18]
+gate: G2
+hypothesis: "Measuring actual process VmHWM on AnKing V12 max observed dimensions (8640x5227) quantifies the RAM difference between naive full-resolution RGBA decode and viewport-bounded 1024x619 decode."
+prior_entries: [ACT-000006]
+source_refs: []
+commit_before: "8211e65"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: x86_64
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands:
+  - "Measure /proc/self/status VmHWM delta for 1024x619 vs 8640x5227 RGBA buffers"
+expected: "Naive full-res RGBA exceeds 150 MiB app PSS budget; viewport-bounded stays <5 MiB."
+actual: "Viewport-bounded 1024x619 RGBA delta = +2.43 MiB VmHWM; naive full-res 8640x5227 RGBA delta = +172.28 MiB VmHWM (188,164 KiB total)."
+metrics:
+  - {name: delta_viewport_mib, value: 2.43, unit: MiB}
+  - {name: delta_full_mib, value: 172.28, unit: MiB}
+artifacts:
+  - {path: "ledger/benchmarks/image_decode_memory.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Confirms scaled/viewport-bounded decoding with lossless original retention (for zoom/pan) is mandatory."
+owner_approval_ref: "Owner G2 authorization 2026-12-12"
+rollback: "N/A"
+next_actions: ["Benchmark codec-specific intermediate decode peaks (JPEG libjpeg-turbo scaled IDCT, PNG streaming row decode, WebP, GIF, SVG)"]
+reviewer: null
+review_status: pending
