@@ -542,6 +542,21 @@ fn main() {
             let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_media"));
             run_bench_media(dir)
         }
+        Some("--bench-jpeg-compare") => {
+            match args.get(2).map(PathBuf::from) {
+                Some(path) => run_bench_jpeg_compare(path),
+                None => Err("usage: --bench-jpeg-compare <jpeg_path>".into()),
+            }
+        }
+        Some("--bench-typography") => run_bench_typography(),
+        Some("--audit-threads") => {
+            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_threads"));
+            run_audit_threads(w)
+        }
+        Some("--preview") => {
+            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_preview"));
+            run_desktop_preview(w)
+        }
         Some(other) => Err(format!("unknown argument: {other}")),
     };
 
@@ -549,4 +564,165 @@ fn main() {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
+}
+
+fn run_bench_jpeg_compare(path: PathBuf) -> Result<(), String> {
+    let hwm0 = ultrax_telemetry::sample_proc_metrics().vm_hwm_kib;
+    let djpeg_res = ultrax_media::decode_jpeg_file_djpeg(&path, 1024, 768, 10_000);
+    let hwm1 = ultrax_telemetry::sample_proc_metrics().vm_hwm_kib;
+    let ffi_res = ultrax_media::decode_jpeg_file_turbojpeg_ffi(&path, 1024, 768);
+    let hwm2 = ultrax_telemetry::sample_proc_metrics().vm_hwm_kib;
+
+    let djpeg_str = match djpeg_res {
+        Ok((_, m)) => format!(
+            "\"ok\",\"out_w\":{},\"out_h\":{},\"decode_ms\":{},\"parent_hwm_kib\":{},\"child_maxrss_kib\":{}",
+            m.out_w, m.out_h, m.decode_ms, hwm1, m.child_maxrss_kib
+        ),
+        Err(e) => format!("\"err:{}\"", e.replace('"', "'")),
+    };
+    let ffi_str = match ffi_res {
+        Ok((_, m)) => format!(
+            "\"ok\",\"out_w\":{},\"out_h\":{},\"decode_ms\":{},\"parent_hwm_kib\":{}",
+            m.out_w, m.out_h, m.decode_ms, hwm2
+        ),
+        Err(e) => format!("\"err:{}\"", e.replace('"', "'")),
+    };
+    println!(
+        "{{\"mode\":\"bench-jpeg-compare\",\"file\":\"{}\",\"hwm_before_kib\":{},\"djpeg\":{{\"status\":{}}},\"turbojpeg_ffi\":{{\"status\":{}}}}}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+        hwm0,
+        djpeg_str,
+        ffi_str
+    );
+    Ok(())
+}
+
+fn run_bench_typography() -> Result<(), String> {
+    let mut fb = ultrax_ui::Framebuffer::new();
+    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
+    let samples = [
+        "Cardiology: Na+ / K+ ATPase, Ca2+ influx, H2O, alpha beta mu >= <= +- deg -> Delta",
+        "Unicode & Multilingual: cafe\u{0301}, \u{03b1}-\u{03b2} receptor, \u{0627}\u{0644}\u{0637}\u{0628}, \u{5fc3}\u{81d3}\u{75c5}, H\u{2082}O, Ca\u{00b2}\u{207a}, m\u{00b2}",
+        "Long wrapped paragraph: The sinoatrial (SA) node initiates cardiac depolarization at 60-100 bpm, propagating across Bachmann's bundle and internodal tracts to the AV node.",
+    ];
+    let m0 = ultrax_telemetry::sample_proc_metrics();
+    let t0 = std::time::Instant::now();
+    for i in 0..1024usize {
+        let text = samples[i % samples.len()];
+        let sz = 16.0 + ((i % 4) as f32) * 4.0;
+        tt.draw_text_into(&mut fb, 24, 24, 960.0, sz, text, [235, 240, 245, 255]);
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    let m1 = ultrax_telemetry::sample_proc_metrics();
+    println!(
+        "{{\"mode\":\"bench-typography\",\"iterations\":1024,\"elapsed_ms\":{},\"font_path\":\"{}\",\"pss_before_kib\":{},\"pss_after_kib\":{},\"vm_hwm_after_kib\":{}}}",
+        elapsed_ms,
+        tt.loaded_font_path().unwrap_or("bitmap-fallback"),
+        m0.pss_kib,
+        m1.pss_kib,
+        m1.vm_hwm_kib
+    );
+    Ok(())
+}
+
+fn run_audit_threads(work_dir: PathBuf) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(&work_dir);
+    let shots = work_dir.join("shots");
+    run_integrated_demo(work_dir.clone(), shots)?;
+    let mut names = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+        for ent in rd.flatten() {
+            let comm = std::fs::read_to_string(ent.path().join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            names.push(comm);
+        }
+    }
+    let read_ctxt = || -> (u64, u64) {
+        let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mut v = 0;
+        let mut nv = 0;
+        for line in st.lines() {
+            if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
+                v = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                nv = rest.trim().parse().unwrap_or(0);
+            }
+        }
+        (v, nv)
+    };
+    let (v0, nv0) = read_ctxt();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let (v1, nv1) = read_ctxt();
+    let mem = ultrax_telemetry::sample_proc_metrics();
+    println!(
+        "{{\"mode\":\"audit-threads\",\"thread_count\":{},\"threads\":{:?},\"idle_3s_vol_ctxt_delta\":{},\"idle_3s_nonvol_ctxt_delta\":{},\"pss_kib\":{},\"vm_hwm_kib\":{}}}",
+        names.len(),
+        names,
+        v1.saturating_sub(v0),
+        nv1.saturating_sub(nv0),
+        mem.pss_kib,
+        mem.vm_hwm_kib
+    );
+    Ok(())
+}
+
+fn run_desktop_preview(work_dir: PathBuf) -> Result<(), String> {
+    use std::io::BufRead;
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let frame_path = work_dir.join("preview_frame.png");
+    let mut fb = ultrax_ui::Framebuffer::new();
+    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
+    let mut revealed = false;
+    let mut card_idx: usize = 1;
+    let mut last_action = "READY (keys: enter=reveal, 1-4=rate, q=quit)".to_string();
+
+    let render_frame = |fb: &mut ultrax_ui::Framebuffer,
+                        tt: &mut ultrax_ui::TrueTypeRenderer,
+                        revealed: bool,
+                        card_idx: usize,
+                        last_action: &str,
+                        frame_path: &PathBuf|
+     -> Result<(), String> {
+        fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, [18, 22, 28, 255]);
+        tt.draw_text_into(fb, 28, 24, 960.0, 22.0, &format!("R36 Ultra X Desktop Preview -- Card #{card_idx}"), [130, 210, 255, 255]);
+        tt.draw_text_into(fb, 28, 84, 960.0, 26.0, "Q: Which organelle generates ATP via oxidative phosphorylation?", [240, 244, 248, 255]);
+        if revealed {
+            tt.draw_text_into(fb, 28, 180, 960.0, 26.0, "A: Mitochondria (inner mitochondrial membrane)", [120, 235, 160, 255]);
+            tt.draw_text_into(fb, 28, 700, 960.0, 18.0, "[1] Again   [2] Hard   [3] Good   [4] Easy   [q] Quit", [200, 210, 220, 255]);
+        } else {
+            tt.draw_text_into(fb, 28, 700, 960.0, 18.0, "[Enter] Reveal Answer   [q] Quit", [200, 210, 220, 255]);
+        }
+        tt.draw_text_into(fb, 28, 650, 960.0, 16.0, last_action, [170, 180, 195, 255]);
+        fb.export_png().and_then(|b| std::fs::write(frame_path, b).map_err(|e| e.to_string()))
+    };
+
+    render_frame(&mut fb, &mut tt, revealed, card_idx, &last_action, &frame_path)?;
+    println!("PREVIEW_FRAME={}", frame_path.display());
+
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines().flatten() {
+        match line.trim() {
+            "q" | "Q" => break,
+            "" | " " | "r" => {
+                revealed = true;
+                last_action = "Answer revealed".into();
+            }
+            "1" | "2" | "3" | "4" if revealed => {
+                last_action = format!("Rated card #{card_idx} with button {}", line.trim());
+                card_idx += 1;
+                revealed = false;
+            }
+            "1" | "2" | "3" | "4" => {
+                last_action = "Blocked: reveal answer before grading!".into();
+            }
+            other => {
+                last_action = format!("Unhandled key: {other}");
+            }
+        }
+        render_frame(&mut fb, &mut tt, revealed, card_idx, &last_action, &frame_path)?;
+        println!("PREVIEW_ACTION={last_action}");
+    }
+    Ok(())
 }

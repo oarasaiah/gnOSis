@@ -1,0 +1,13 @@
+id: EXP-000036
+timestamp: "2026-12-13T02:38:00Z"
+started_utc: "2026-12-13T02:29:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R09", "R18", "R21"]
+title: "ARM64 glibc ABI verification in Debian 12 (glibc 2.36) QEMU TCG System VM at 1024 MiB and 768 MiB"
+hypothesis: "Cross-compiling ARM64 release binaries against a Debian 12 Bookworm sysroot eliminates DT_VERNEED GLIBC_2.39 failures and passes full TrueType + thread + subprocess checks on glibc 2.36."
+method: "1) Initially tested Ubuntu-24.04-built ARM64 binary in Debian 12 VM -> FAILED at load time with 'GLIBC_2.39 not found' despite WEAK pidfd_spawnp@GLIBC_2.39 symbols. 2) Built reproducible infra/dev/Dockerfile.bookworm-arm64 (Debian 12 cross-sysroot, max symbol GLIBC_2.35). 3) Re-tested Bookworm-built ARM64 ultrax-launcher in Debian 12 ARM64 VM at both 1024 MiB and 768 MiB."
+expected: "Zero linker errors, --integrated-demo and --audit-threads pass at both 1024 MiB and 768 MiB."
+actual: "PASSED (after Bookworm sysroot fix): Initial Ubuntu-24.04 build caught real DT_VERNEED GLIBC_2.39 incompatibility on glibc 2.36. Rebuilt with ultrax-dev:bookworm-arm64 (max symbol GLIBC_2.35). Verified on Debian 12 (glibc 2.36): 1024 MiB VM: --integrated-demo ok (13.6 MiB PSS, 15.0 MiB VmHWM, 834.8 MiB sys avail, 3 threads; idle PSS 11.7 MiB, 1 vol ctxt switch/3s). 768 MiB VM: --integrated-demo ok (14.0 MiB PSS, 15.4 MiB VmHWM, 579.1 MiB sys avail, 3 threads; idle PSS 9.74 MiB, 1 vol ctxt switch/3s). Minimum verified runtime ABI: glibc >= 2.35 (stock firmware libc still to be checked at Gate G4)."
+status: "passed"

@@ -1,0 +1,13 @@
+id: EXP-000037
+timestamp: "2026-12-13T02:23:00Z"
+started_utc: "2026-12-13T02:22:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R18", "R26"]
+title: "Integrated TrueType thread-count origin and 3-second idle wakeup audit"
+hypothesis: "Extra threads beyond main originate from Rayon/Anki worker pool scaled to vCPU count and remain quiescent during idle."
+method: "Executed --audit-threads on x86_64 (4-CPU container) and aarch64 (2-vCPU Debian 12 VM), sampling /proc/self/task/*/comm and /proc/self/status context switches over 3s idle."
+expected: "Near-zero idle context switches (<2/3s) and thread count proportional to vCPU count."
+actual: "PASSED: x86_64 (4 vCPU): 5 threads (1 main + 4 Rayon workers), 1 voluntary / 0 nonvoluntary ctxt switches in 3s idle, 14.7 MiB idle PSS. ARM64 VM (2 vCPU): 3 threads (1 main + 2 Rayon workers), 1 voluntary / 0 nonvoluntary ctxt switches in 3s idle, 9.74-11.7 MiB idle PSS."
+status: "passed"

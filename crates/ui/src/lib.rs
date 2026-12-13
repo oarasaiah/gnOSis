@@ -217,20 +217,36 @@ pub struct TrueTypeRenderer {
     font_system: cosmic_text::FontSystem,
     swash_cache: cosmic_text::SwashCache,
     has_font: bool,
+    loaded_path: Option<String>,
+    render_ops_since_clear: usize,
+    swash_clear_threshold: usize,
 }
 
 impl TrueTypeRenderer {
     pub fn load_default() -> Self {
         let mut font_system = cosmic_text::FontSystem::new();
         let mut has_font = false;
-        for candidate in [
+        let mut loaded_path = None;
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(env_p) = std::env::var("ULTRAX_FONT_PATH") {
+            if !env_p.is_empty() {
+                candidates.push(env_p);
+            }
+        }
+        for c in [
+            "./assets/fonts/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
         ] {
-            if std::path::Path::new(candidate).exists()
-                && font_system.db_mut().load_font_file(candidate).is_ok()
+            candidates.push(c.to_string());
+        }
+        for candidate in candidates {
+            if std::path::Path::new(&candidate).exists()
+                && font_system.db_mut().load_font_file(&candidate).is_ok()
             {
                 has_font = true;
+                loaded_path = Some(candidate);
                 break;
             }
         }
@@ -238,6 +254,21 @@ impl TrueTypeRenderer {
             font_system,
             swash_cache: cosmic_text::SwashCache::new(),
             has_font,
+            loaded_path,
+            render_ops_since_clear: 0,
+            swash_clear_threshold: 512,
+        }
+    }
+
+    pub fn loaded_font_path(&self) -> Option<&str> {
+        self.loaded_path.as_deref()
+    }
+
+    pub fn maybe_evict_swash_cache(&mut self) {
+        self.render_ops_since_clear += 1;
+        if self.render_ops_since_clear >= self.swash_clear_threshold {
+            self.swash_cache = cosmic_text::SwashCache::new();
+            self.render_ops_since_clear = 0;
         }
     }
 
@@ -251,6 +282,7 @@ impl TrueTypeRenderer {
         text: &str,
         rgba: [u8; 4],
     ) {
+        self.maybe_evict_swash_cache();
         if !self.has_font {
             fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
             return;

@@ -1,0 +1,13 @@
+id: EXP-000035
+timestamp: "2026-12-13T02:23:00Z"
+started_utc: "2026-12-13T02:22:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R05", "R07", "R18", "R23"]
+title: "1,024-iteration Unicode/multilingual/medical typography stress and bounded SwashCache eviction"
+hypothesis: "Periodic SwashCache eviction bounds glyph-cache memory growth across prolonged multi-script and multi-size rendering."
+method: "Executed ultrax-launcher --bench-typography (1,024 iterations across medical symbols, combining accents, Greek, Arabic RTL, CJK fallback, superscripts/subscripts, and long wrapped paragraphs at 4 font sizes) with portable font discovery."
+expected: "PSS growth <5 MiB across 1,024 renders and sub-millisecond average render time."
+actual: "PASSED: 1,024 iterations in 240 ms (0.23 ms/render), font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf, pss_before=4.50 MiB -> pss_after=6.87 MiB (+2.37 MiB delta), vm_hwm_after=7.70 MiB."
+status: "passed"

@@ -418,7 +418,7 @@ pub fn decode_jpeg_scaled_idct(
     for px in rgb[..(w as usize) * (h as usize) * 3].chunks_exact(3) {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
-    Ok((w, h, rgba))
+    Ok(clamp_rgba_to_viewport(w, h, rgba, max_w, max_h))
 }
 
 /// Bounded on-disk derivative cache strictly separate from Anki's original `collection.media/` (R06).
@@ -460,4 +460,388 @@ impl DerivativeCache {
         std::fs::write(&target, data).map_err(|e| e.to_string())?;
         Ok(target)
     }
+}
+
+/// Resamples an RGBA buffer down to fit strictly within `(max_w, max_h)` while preserving aspect ratio.
+pub fn clamp_rgba_to_viewport(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    if w <= max_w && h <= max_h {
+        return (w, h, rgba);
+    }
+    let scale = (max_w as f32 / w.max(1) as f32).min(max_h as f32 / h.max(1) as f32);
+    let nw = ((w as f32 * scale).round() as u32).clamp(1, max_w);
+    let nh = ((h as f32 * scale).round() as u32).clamp(1, max_h);
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for ny in 0..nh {
+        let sy = ((ny as u64 * h as u64) / nh as u64).min(h as u64 - 1) as usize;
+        for nx in 0..nw {
+            let sx = ((nx as u64 * w as u64) / nw as u64).min(w as u64 - 1) as usize;
+            let src_i = (sy * w as usize + sx) * 4;
+            let dst_i = (ny as usize * nw as usize + nx as usize) * 4;
+            out[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
+        }
+    }
+    (nw, nh, out)
+}
+
+#[derive(Debug, Clone)]
+pub struct JpegDecodeMetrics {
+    pub backend: String,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub rgba_bytes: usize,
+    pub decode_ms: u128,
+    pub child_maxrss_kib: u64,
+}
+
+#[repr(C)]
+struct Rusage {
+    ru_utime: [i64; 2],
+    ru_stime: [i64; 2],
+    ru_maxrss: i64,
+    _pad: [i64; 13],
+}
+
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn dlclose(handle: *mut std::ffi::c_void) -> i32;
+}
+
+pub fn children_maxrss_kib() -> u64 {
+    let mut ru = Rusage {
+        ru_utime: [0, 0],
+        ru_stime: [0, 0],
+        ru_maxrss: 0,
+        _pad: [0; 13],
+    };
+    let rc = unsafe { getrusage(-1 /* RUSAGE_CHILDREN */, &mut ru) };
+    if rc == 0 && ru.ru_maxrss > 0 {
+        ru.ru_maxrss as u64
+    } else {
+        0
+    }
+}
+
+/// Hardened file-backed `djpeg` scaled-IDCT decoder:
+/// - Zero full-file compressed buffer allocation in parent RAM.
+/// - Bounded stdout (`16 MiB` cap) + explicit timeout with `kill()` + `wait()`.
+/// - Clamped strictly to `<= (max_w, max_h)` and reports child `ru_maxrss`.
+pub fn decode_jpeg_file_djpeg(
+    path: &std::path::Path,
+    max_w: u32,
+    max_h: u32,
+    timeout_ms: u64,
+) -> Result<((u32, u32, Vec<u8>), JpegDecodeMetrics), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    // Read only header bytes (64 KiB) to sniff dimensions without loading full file
+    let mut hdr = vec![0u8; 65536];
+    let n = {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("open jpeg: {e}"))?;
+        f.read(&mut hdr).map_err(|e| format!("read jpeg hdr: {e}"))?
+    };
+    hdr.truncate(n);
+    let (src_w, src_h) = sniff_jpeg_dimensions(&hdr).unwrap_or((max_w * 8, max_h * 8));
+    let ratio = (src_w as f32 / max_w.max(1) as f32).max(src_h as f32 / max_h.max(1) as f32);
+    let scale_arg = if ratio >= 7.0 {
+        "1/8"
+    } else if ratio >= 3.5 {
+        "1/4"
+    } else if ratio >= 1.8 {
+        "1/2"
+    } else {
+        "1/1"
+    };
+
+    let mut child = Command::new("djpeg")
+        .args(["-scale", scale_arg, "-pnm"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("djpeg spawn: {e}"))?;
+
+    let stdout = child.stdout.take().ok_or("djpeg stdout missing")?;
+    const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+
+    let read_res = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut limited = stdout.take(MAX_STDOUT_BYTES);
+            let mut out = Vec::new();
+            limited.read_to_end(&mut out).map(|_| out)
+        });
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let data = reader
+                        .join()
+                        .map_err(|_| "djpeg reader panicked".to_string())?
+                        .map_err(|e| format!("djpeg read: {e}"))?;
+                    if !status.success() {
+                        return Err(format!("djpeg exited with {status}"));
+                    }
+                    return Ok(data);
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("djpeg timed out after {timeout_ms} ms"));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(format!("djpeg try_wait: {e}")),
+            }
+        }
+    })?;
+    let buf = read_res;
+
+    if buf.len() < 12 || &buf[..2] != b"P6" {
+        return Err("unexpected djpeg output (not P6 PPM)".into());
+    }
+    let mut i = 2usize;
+    let mut tokens: Vec<&str> = Vec::new();
+    while tokens.len() < 3 && i < buf.len() {
+        while i < buf.len() && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < buf.len() && buf[i] == b'#' {
+            while i < buf.len() && buf[i] != b'\n'
+ {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < buf.len() && !buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        tokens.push(std::str::from_utf8(&buf[start..i]).unwrap_or(""));
+    }
+    if i < buf.len() {
+        i += 1;
+    }
+    let w: u32 = tokens.first().and_then(|s| s.parse().ok()).ok_or("bad ppm w")?;
+    let h: u32 = tokens.get(1).and_then(|s| s.parse().ok()).ok_or("bad ppm h")?;
+    let rgb = &buf[i..];
+    if rgb.len() < (w as usize) * (h as usize) * 3 {
+        return Err("truncated ppm".into());
+    }
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgb[..(w as usize) * (h as usize) * 3].chunks_exact(3) {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    let (cw, ch, crgba) = clamp_rgba_to_viewport(w, h, rgba, max_w, max_h);
+    let metrics = JpegDecodeMetrics {
+        backend: format!("djpeg-file({scale_arg})"),
+        out_w: cw,
+        out_h: ch,
+        rgba_bytes: crgba.len(),
+        decode_ms: t0.elapsed().as_millis(),
+        child_maxrss_kib: children_maxrss_kib(),
+    };
+    Ok(((cw, ch, crgba), metrics))
+}
+
+fn sniff_jpeg_dimensions(hdr: &[u8]) -> Option<(u32, u32)> {
+    if hdr.len() < 4 || hdr[0] != 0xFF || hdr[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 9 < hdr.len() {
+        if hdr[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < hdr.len() && hdr[i] == 0xFF {
+            i += 1;
+        }
+        if i >= hdr.len() {
+            break;
+        }
+        let m = hdr[i];
+        i += 1;
+        if m == 0xD8 || m == 0xD9 || m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            continue;
+        }
+        if i + 2 > hdr.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([hdr[i], hdr[i + 1]]) as usize;
+        if matches!(m, 0xC0 | 0xC1 | 0xC2) && i + 7 <= hdr.len() {
+            let h = u16::from_be_bytes([hdr[i + 3], hdr[i + 4]]) as u32;
+            let w = u16::from_be_bytes([hdr[i + 5], hdr[i + 6]]) as u32;
+            return Some((w, h));
+        }
+        i = i.saturating_add(seg_len);
+    }
+    None
+}
+
+/// Direct `libturbojpeg.so.0` runtime-loaded FFI decoder (`TJPF_RGBA = 7`, zero PPM, zero RGB->RGBA copy).
+/// Gracefully returns `Err` when `libturbojpeg.so.0` is absent on the target system.
+pub fn decode_jpeg_file_turbojpeg_ffi(
+    path: &std::path::Path,
+    max_w: u32,
+    max_h: u32,
+) -> Result<((u32, u32, Vec<u8>), JpegDecodeMetrics), String> {
+    use std::ffi::CString;
+    use std::time::Instant;
+
+    let t0 = Instant::now();
+    let lib_name = CString::new("libturbojpeg.so.0").unwrap();
+    let handle = unsafe { dlopen(lib_name.as_ptr(), 1 /* RTLD_LAZY */) };
+    if handle.is_null() {
+        return Err("libturbojpeg.so.0 unavailable".into());
+    }
+    struct DlGuard(*mut std::ffi::c_void);
+    impl Drop for DlGuard {
+        fn drop(&mut self) {
+            unsafe {
+                dlclose(self.0);
+            }
+        }
+    }
+    let _guard = DlGuard(handle);
+
+    type TjInitDecompress = unsafe extern "C" fn() -> *mut std::ffi::c_void;
+    type TjDestroy = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+    type TjDecompressHeader3 = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const u8,
+        u64,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+    ) -> i32;
+    type TjDecompress2 = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const u8,
+        u64,
+        *mut u8,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+    ) -> i32;
+
+    macro_rules! load_sym {
+        ($name:literal, $ty:ty) => {{
+            let cname = CString::new($name).unwrap();
+            let ptr = unsafe { dlsym(handle, cname.as_ptr()) };
+            if ptr.is_null() {
+                return Err(format!("missing symbol {}", $name));
+            }
+            unsafe { std::mem::transmute::<*mut std::ffi::c_void, $ty>(ptr) }
+        }};
+    }
+
+    let tj_init = load_sym!("tjInitDecompress", TjInitDecompress);
+    let tj_destroy = load_sym!("tjDestroy", TjDestroy);
+    let tj_hdr = load_sym!("tjDecompressHeader3", TjDecompressHeader3);
+    let tj_dec = load_sym!("tjDecompress2", TjDecompress2);
+
+    let data = std::fs::read(path).map_err(|e| format!("read jpeg: {e}"))?;
+    let tj = unsafe { tj_init() };
+    if tj.is_null() {
+        return Err("tjInitDecompress returned null".into());
+    }
+    let mut src_w: i32 = 0;
+    let mut src_h: i32 = 0;
+    let mut subsamp: i32 = 0;
+    let mut colorspace: i32 = 0;
+    let rc = unsafe {
+        tj_hdr(
+            tj,
+            data.as_ptr(),
+            data.len() as u64,
+            &mut src_w,
+            &mut src_h,
+            &mut subsamp,
+            &mut colorspace,
+        )
+    };
+    if rc != 0 || src_w <= 0 || src_h <= 0 {
+        unsafe { tj_destroy(tj) };
+        return Err("tjDecompressHeader3 failed".into());
+    }
+    let ratio = (src_w as f32 / max_w.max(1) as f32).max(src_h as f32 / max_h.max(1) as f32);
+    let den: i32 = if ratio >= 7.0 {
+        8
+    } else if ratio >= 3.5 {
+        4
+    } else if ratio >= 1.8 {
+        2
+    } else {
+        1
+    };
+    let target_w = (src_w + den - 1) / den;
+    let target_h = (src_h + den - 1) / den;
+    let mut rgba = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
+    let rc2 = unsafe {
+        tj_dec(
+            tj,
+            data.as_ptr(),
+            data.len() as u64,
+            rgba.as_mut_ptr(),
+            target_w,
+            target_w * 4,
+            target_h,
+            7, /* TJPF_RGBA */
+            0,
+        )
+    };
+    unsafe { tj_destroy(tj) };
+    if rc2 != 0 {
+        return Err("tjDecompress2 failed".into());
+    }
+    let (cw, ch, crgba) = clamp_rgba_to_viewport(target_w as u32, target_h as u32, rgba, max_w, max_h);
+    let metrics = JpegDecodeMetrics {
+        backend: "libturbojpeg-ffi(TJPF_RGBA)".into(),
+        out_w: cw,
+        out_h: ch,
+        rgba_bytes: crgba.len(),
+        decode_ms: t0.elapsed().as_millis(),
+        child_maxrss_kib: 0,
+    };
+    Ok(((cw, ch, crgba), metrics))
+}
+
+/// Lossless coefficient-domain conversion of a progressive JPEG to baseline JPEG using `jpegtran`.
+/// Original source file is NEVER modified.
+pub fn convert_progressive_jpeg_lossless(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let tmp = dst.with_extension("tmp");
+    let status = Command::new("jpegtran")
+        .args(["-copy", "none", "-outfile"])
+        .arg(&tmp)
+        .arg(src)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("jpegtran spawn: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("jpegtran exited with {status}"));
+    }
+    std::fs::rename(&tmp, dst).map_err(|e| format!("atomic rename: {e}"))?;
+    Ok(())
 }

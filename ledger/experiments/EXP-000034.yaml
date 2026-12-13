@@ -1,0 +1,13 @@
+id: EXP-000034
+timestamp: "2026-12-13T02:23:00Z"
+started_utc: "2026-12-13T02:15:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R08", "R18", "R24"]
+title: "File-backed hardened djpeg vs libturbojpeg FFI, viewport clamping, and progressive JPEG prevalence/conversion"
+hypothesis: "Passing JPEG files directly to a hardened djpeg subprocess with viewport clamping and lossless jpegtran progressive-to-baseline conversion cuts aggregate parent+child peak RAM below 20 MiB."
+method: "1) Read-only SOF0 vs SOF2 header scan on local desktop collection.media and AnKing V12 .apkg (zero extraction/persistence). 2) Benchmarked 8640x5227 high-entropy baseline, progressive, and jpegtran-converted JPEGs via --bench-jpeg-compare reporting parent VmHWM + child ru_maxrss."
+expected: "Output strictly <= 1024x768, aggregate peak RAM <20 MiB on baseline, >10x child RAM reduction after lossless jpegtran on progressive."
+actual: "PASSED: Read-only prevalence: desktop=3,985 JPEGs (125 progressive, 3.1%, 79 oversized); AnKing V12=15,222 JPEGs (243 progressive, 1.6%, 119 oversized). Baseline 8640x5227 via file-backed djpeg(1/8)+clamp: out=1024x620, 340 ms, parent_hwm=12.25 MiB + child_maxrss=4.88 MiB = 17.1 MiB aggregate (11.7x lower than zune-jpeg 200.2 MiB). Progressive 8640x5227: 1,279 ms, child_maxrss=131.25 MiB -> after lossless jpegtran: 338 ms, child_maxrss=4.75 MiB (27.6x RAM reduction). Note: direct tjDecompress2 FFI requires exact tjGetScalingFactors dimensions (1080x654) rather than arbitrary 1024x620; file-backed djpeg retains process fault isolation."
+status: "passed"

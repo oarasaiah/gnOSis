@@ -1,0 +1,13 @@
+id: EXP-000038
+timestamp: "2026-12-13T02:39:00Z"
+started_utc: "2026-12-13T02:38:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R04", "R19"]
+title: "Expanded T06 local two-client sync + server-restart reconnection parity"
+hypothesis: "Two independent ultrax clients maintain exact revlog and FSRS card_schedules parity across an abrupt local sync server restart and reconnection."
+method: "Ran --test-local-sync against local official Anki 26.11 anki-sync-server (127.0.0.1:18080), killed and restarted the server, and ran a second full reconnection and parity pass."
+expected: "Both passes succeed with 5/5 revlogs and 5/5 FSRS card_schedules matched."
+actual: "PASSED: Pass 1 = 1,875 ms (5/5 revlogs, 5/5 FSRS cards matched); post-restart Pass 2 = 1,732 ms (5/5 revlogs, 5/5 FSRS cards matched). Distinct from live AnkiWeb interoperability."
+status: "passed"

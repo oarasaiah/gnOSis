@@ -1,0 +1,18 @@
+FROM debian:bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config cmake clang libclang-dev protobuf-compiler ca-certificates \
+    gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ultrax-dev:g1 /opt/rustup /opt/rustup
+COPY --from=ultrax-dev:g1 /opt/cargo /opt/cargo
+ENV RUSTUP_HOME=/opt/rustup
+ENV CARGO_HOME=/workspace/artifacts/cache/cargo
+ENV PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV RUSTUP_TOOLCHAIN=1.99.0
+ENV PROTOC=/usr/bin/protoc
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+ENV CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+ENV AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+WORKDIR /workspace/repo
