@@ -830,7 +830,7 @@ pub fn convert_progressive_jpeg_lossless(
     use std::process::{Command, Stdio};
     let tmp = dst.with_extension("tmp");
     let status = Command::new("jpegtran")
-        .args(["-copy", "none", "-outfile"])
+        .args(["-copy", "all", "-outfile"])
         .arg(&tmp)
         .arg(src)
         .stdin(Stdio::null())

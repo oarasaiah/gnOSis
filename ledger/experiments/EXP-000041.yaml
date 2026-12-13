@@ -1,0 +1,13 @@
+id: EXP-000041
+timestamp: "2026-12-13T03:26:00Z"
+started_utc: "2026-12-13T03:23:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R09", "R18", "R21"]
+title: "Bookworm ARM64 ABI regression gate with resvg 0.44 + rquickjs 0.9 + desktop-preview isolation"
+hypothesis: "Adding resvg 0.44, rquickjs 0.9, and optional --features desktop-preview (minifb) preserves the ARM64 Bookworm GLIBC_2.35 ceiling and zero desktop GUI deps in the handheld binary."
+method: "Built release aarch64-unknown-linux-gnu binary inside ultrax-dev:bookworm-arm64 and ran scripts/check_arm64_abi.sh."
+expected: "Max GLIBC <= 2.35, NEEDED limited to libgcc_s/libm/libc, zero X11/Wayland/minifb libs."
+actual: "PASSED: 31 MiB ARM64 release binary, ELF NEEDED=[libgcc_s.so.1, libm.so.6, libc.so.6], max required GLIBC=GLIBC_2.35 (verified runtime: Debian 12 GLIBC 2.36; stock handheld pending G4), desktop GUI deps=NONE."
+status: "passed"

@@ -41,6 +41,8 @@ python3 scripts/validate_ledger.py
 - Baseline Specification (immutable): [`handoff/START_HERE.md`](handoff/START_HERE.md)
 - Supplemental Requirements: [`docs/requirements/REQUIREMENTS_SUPPLEMENT_G0.md`](docs/requirements/REQUIREMENTS_SUPPLEMENT_G0.md)
 - Resource Budget: [`docs/requirements/RESOURCE_BUDGET.md`](docs/requirements/RESOURCE_BUDGET.md)
+- Anki Compatibility Matrix: [`docs/compatibility/ANKI_COMPATIBILITY_MATRIX.md`](docs/compatibility/ANKI_COMPATIBILITY_MATRIX.md)
+- Compatibility Corpus Screenshots: [`docs/screenshots/g3_compat_corpus/`](docs/screenshots/g3_compat_corpus/)
 - Public Security Audit: [`docs/governance/PUBLIC_REPO_SECURITY_AUDIT.md`](docs/governance/PUBLIC_REPO_SECURITY_AUDIT.md)
 - Architecture Decision Records: [`docs/adr/`](docs/adr/)
 

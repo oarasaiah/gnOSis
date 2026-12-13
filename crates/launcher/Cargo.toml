@@ -17,3 +17,10 @@ ultrax-sync = { path = "../sync" }
 ultrax-telemetry = { path = "../telemetry" }
 ultrax-render = { path = "../render" }
 ultrax-ui = { path = "../ui" }
+
+[features]
+desktop-preview = ["dep:minifb"]
+
+[dependencies.minifb]
+version = "0.27"
+optional = true

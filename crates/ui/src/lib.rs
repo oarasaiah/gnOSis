@@ -220,6 +220,8 @@ pub struct TrueTypeRenderer {
     loaded_path: Option<String>,
     render_ops_since_clear: usize,
     swash_clear_threshold: usize,
+    swash_est_bytes: usize,
+    max_swash_bytes: usize,
 }
 
 impl TrueTypeRenderer {
@@ -257,6 +259,8 @@ impl TrueTypeRenderer {
             loaded_path,
             render_ops_since_clear: 0,
             swash_clear_threshold: 512,
+            swash_est_bytes: 0,
+            max_swash_bytes: 4 * 1024 * 1024,
         }
     }
 
@@ -264,12 +268,20 @@ impl TrueTypeRenderer {
         self.loaded_path.as_deref()
     }
 
-    pub fn maybe_evict_swash_cache(&mut self) {
+    pub fn maybe_evict_swash_cache(&mut self, est_new_bytes: usize) {
         self.render_ops_since_clear += 1;
-        if self.render_ops_since_clear >= self.swash_clear_threshold {
+        self.swash_est_bytes = self.swash_est_bytes.saturating_add(est_new_bytes);
+        if self.render_ops_since_clear >= self.swash_clear_threshold
+            || self.swash_est_bytes >= self.max_swash_bytes
+        {
             self.swash_cache = cosmic_text::SwashCache::new();
             self.render_ops_since_clear = 0;
+            self.swash_est_bytes = 0;
         }
+    }
+
+    pub fn estimated_swash_bytes(&self) -> usize {
+        self.swash_est_bytes
     }
 
     pub fn draw_text_into(
@@ -282,7 +294,7 @@ impl TrueTypeRenderer {
         text: &str,
         rgba: [u8; 4],
     ) {
-        self.maybe_evict_swash_cache();
+        self.maybe_evict_swash_cache(text.len().saturating_mul((font_size as usize).max(12) * 8));
         if !self.has_font {
             fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
             return;
@@ -426,5 +438,84 @@ mod tests {
         let _ = ui.render_deck_select("ANATOMY", 10, 2, 5);
         let png = ui.fb.export_png().unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+}
+
+impl Framebuffer {
+    /// Counts non-background pixels inside a rectangle (for real rendered-glyph verification).
+    pub fn count_non_bg_pixels(&self, rect: DirtyRect, bg: [u8; 4]) -> usize {
+        let x1 = (rect.x + rect.w).min(SCREEN_W);
+        let y1 = (rect.y + rect.h).min(SCREEN_H);
+        let mut count = 0usize;
+        for y in rect.y.min(SCREEN_H)..y1 {
+            let row = (y as usize) * (SCREEN_W as usize) * 4;
+            for x in rect.x.min(SCREEN_W)..x1 {
+                let off = row + (x as usize) * 4;
+                if self.pixels[off] != bg[0]
+                    || self.pixels[off + 1] != bg[1]
+                    || self.pixels[off + 2] != bg[2]
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Rasterizes sandboxed QuickJS `CanvasDrawOp`s offset by `(ox, oy)`.
+    pub fn draw_canvas_ops(
+        &mut self,
+        ox: i32,
+        oy: i32,
+        ops: &[ultrax_render::CanvasDrawOp],
+        tt: &mut TrueTypeRenderer,
+    ) {
+        for op in ops {
+            match op {
+                ultrax_render::CanvasDrawOp::FillRect { x, y, w, h, color } => {
+                    let rx = (ox + *x as i32).max(0) as u32;
+                    let ry = (oy + *y as i32).max(0) as u32;
+                    self.fill_rect(DirtyRect { x: rx, y: ry, w: (*w).max(1.0) as u32, h: (*h).max(1.0) as u32 }, *color);
+                }
+                ultrax_render::CanvasDrawOp::StrokeRect { x, y, w, h, color } => {
+                    let rx = (ox + *x as i32).max(0) as u32;
+                    let ry = (oy + *y as i32).max(0) as u32;
+                    let rw = (*w).max(2.0) as u32;
+                    let rh = (*h).max(2.0) as u32;
+                    self.fill_rect(DirtyRect { x: rx, y: ry, w: rw, h: 2 }, *color);
+                    self.fill_rect(DirtyRect { x: rx, y: ry + rh.saturating_sub(2), w: rw, h: 2 }, *color);
+                    self.fill_rect(DirtyRect { x: rx, y: ry, w: 2, h: rh }, *color);
+                    self.fill_rect(DirtyRect { x: rx + rw.saturating_sub(2), y: ry, w: 2, h: rh }, *color);
+                }
+                ultrax_render::CanvasDrawOp::ClearRect { x, y, w, h } => {
+                    let rx = (ox + *x as i32).max(0) as u32;
+                    let ry = (oy + *y as i32).max(0) as u32;
+                    self.fill_rect(DirtyRect { x: rx, y: ry, w: (*w).max(1.0) as u32, h: (*h).max(1.0) as u32 }, [24, 28, 36, 255]);
+                }
+                ultrax_render::CanvasDrawOp::FillText { x, y, text, color } => {
+                    tt.draw_text_into(self, ox + *x as i32, oy + *y as i32, 800.0, 18.0, text, *color);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod glyph_verification_tests {
+    use super::*;
+
+    #[test]
+    fn verifies_actual_rendered_glyph_pixels_for_latin_medical_and_rtl() {
+        let mut fb = Framebuffer::new();
+        let bg = [18, 22, 28, 255];
+        fb.fill_rect(DirtyRect { x: 0, y: 0, w: SCREEN_W, h: SCREEN_H }, bg);
+        let mut tt = TrueTypeRenderer::load_default();
+        tt.draw_text_into(&mut fb, 20, 20, 900.0, 22.0, "Medical: α β μ ± ≥ ≤ ° → Δ H₂O Ca²⁺", [240, 245, 250, 255]);
+        let px_med = fb.count_non_bg_pixels(DirtyRect { x: 0, y: 0, w: 960, h: 80 }, bg);
+        assert!(px_med > 200, "expected real rendered medical glyph pixels, got {px_med}");
+
+        tt.draw_text_into(&mut fb, 20, 120, 900.0, 22.0, "Arabic RTL: الطب القلبي", [240, 245, 250, 255]);
+        let px_rtl = fb.count_non_bg_pixels(DirtyRect { x: 0, y: 100, w: 960, h: 80 }, bg);
+        assert!(px_rtl > 80, "expected real rendered Arabic RTL glyph pixels, got {px_rtl}");
     }
 }

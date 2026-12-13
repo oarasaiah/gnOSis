@@ -1,0 +1,13 @@
+id: EXP-000040
+timestamp: "2026-12-13T03:23:00Z"
+started_utc: "2026-12-13T03:22:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R06", "R08", "R24"]
+title: "Progressive JPEG lossless derivative with EXIF+ICC preservation and exact pixel equivalence"
+hypothesis: "Switching jpegtran from -copy none to -copy all preserves EXIF orientation and ICC profiles while producing bit-identical decoded RGBA pixels at >3x faster decode speed."
+method: "Ran ultrax-launcher --bench-progressive-derivative on a high-entropy 2048x1536 progressive JPEG, measuring conversion time, child RSS, decode speedup, and byte-for-byte RGBA equality."
+expected: "exact_pixel_eq=true, faster decode, low conversion RSS."
+actual: "PASSED: conv_ms=135, conv_child_maxrss_kib=11008 (10.75 MiB), orig_decode_ms=127 -> deriv_decode_ms=35 (3.63x faster), out=1024x768, exact_pixel_eq=true, copy_mode=all(EXIF+ICC)."
+status: "passed"

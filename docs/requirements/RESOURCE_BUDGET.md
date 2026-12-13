@@ -24,3 +24,8 @@ Initial benchmarks (`R18`–`R20`): Total active `<=350 MiB`, App PSS `<=150 MiB
 - **Debian 12 ARM64 VM (`glibc 2.36`, `EXP-000036`)**: Bookworm-sysroot `ultrax-launcher` (`GLIBC_2.35` max) measured **`13.6 MiB` PSS** (`11.7 MiB` idle) at `1024 MiB` VM and **`14.0 MiB` PSS** (`9.74 MiB` idle) at `768 MiB` VM, `3` threads (2-vCPU), `1` voluntary context switch per 3s idle.
 - **File-Backed Hardened `djpeg` (`EXP-000034`)**: `8640x5227` baseline JPEG clamped to `1024x620` in `340 ms` with **`17.1 MiB` total aggregate parent (`12.25 MiB`) + child (`4.88 MiB`) peak RAM** (11.7× lower than `zune-jpeg`). Lossless `jpegtran` cuts oversized progressive JPEG child RAM **27.6×** (`131.25 -> 4.75 MiB`).
 - **Bounded `SwashCache` Typography (`EXP-000035`)**: `+2.37 MiB` PSS delta across 1,024 multi-script/medical/RTL renders (`0.23 ms/render`).
+
+## G3 Full Renderer (resvg + QuickJS + SwashCache Byte Cap) & 30s Idle Updates (2026-12-13)
+- **Full Renderer Corpus (`EXP-000039`)**: `13.3 MiB` PSS (`14.1 MiB` VmHWM) with `html5ever`, `cssparser`, `resvg 0.44`, `rquickjs 0.9` (2 MiB / 50 ms sandbox), and `cosmic-text 0.12` (4 MiB SwashCache byte cap) active.
+- **500-Review Rendered Session + 30s Idle (`EXP-000043`)**: `p50=5.43 ms`, `p95=6.11 ms`, `p99=11.11 ms`, flat `19.12 MiB` PSS plateau, `1` voluntary / `0` nonvoluntary context switch over 30s idle.
+- **ARM64 Bookworm Binary (`EXP-000041`)**: `31 MiB` unstripped, max `GLIBC_2.35`, `NEEDED=[libgcc_s, libm, libc]`, zero desktop GUI deps.

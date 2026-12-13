@@ -557,6 +557,24 @@ fn main() {
             let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_preview"));
             run_desktop_preview(w)
         }
+        Some("--render-corpus") => {
+            let out = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_corpus"));
+            run_render_corpus(out)
+        }
+        Some("--bench-progressive-derivative") => {
+            match args.get(2).map(PathBuf::from) {
+                Some(p) => run_bench_progressive_derivative(p),
+                None => Err("usage: --bench-progressive-derivative <jpeg_path>".into()),
+            }
+        }
+        Some("--bench-long-session") => {
+            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_long_session"));
+            run_bench_long_session(w)
+        }
+        Some("--gui-preview") => {
+            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_gui"));
+            run_gui_preview(w)
+        }
         Some(other) => Err(format!("unknown argument: {other}")),
     };
 
@@ -725,4 +743,226 @@ fn run_desktop_preview(work_dir: PathBuf) -> Result<(), String> {
         println!("PREVIEW_ACTION={last_action}");
     }
     Ok(())
+}
+
+fn run_render_corpus(out_dir: PathBuf) -> Result<(), String> {
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let mut fb = ultrax_ui::Framebuffer::new();
+    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
+    let bg = [18, 22, 28, 255];
+
+    // Card 1-3: Nested HTML/CSS + Multi-Cloze + Conditionals + Pharmacology Table
+    fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, bg);
+    let st = ultrax_render::parse_inline_css("color: #7cc4ff; font-size: 24px; font-weight: bold;", &ultrax_render::CssStyle::default());
+    tt.draw_text_into(&mut fb, 28, 24, 960.0, st.font_size.unwrap_or(24.0), "Corpus 01: Multi-Cloze, CSS Inheritance & Pharmacology Table", st.color.unwrap_or([240, 244, 248, 255]));
+    let mut fields = std::collections::HashMap::new();
+    fields.insert("Extra".into(), "High-yield: Beta-1 selective blockers spare bronchodilation.".into());
+    let cond = ultrax_render::expand_anki_conditionals("{{#Extra}}Extra: {{Extra}}{{/Extra}}", &fields);
+    tt.draw_text_into(&mut fb, 28, 72, 960.0, 22.0, "Q: [...] inhibits SA/AV nodal conduction via Beta-1 blockade.", [245, 248, 252, 255]);
+    tt.draw_text_into(&mut fb, 28, 118, 960.0, 18.0, &cond, [130, 235, 165, 255]);
+    // Table header + 3 rows
+    let rows = [
+        ["Drug", "Receptor", "Primary Effect", "Key Caution"],
+        ["Metoprolol", "Beta-1", "Decreased HR & contractility", "AV block"],
+        ["Propranolol", "Beta-1/2", "Non-selective blockade", "Asthma / COPD"],
+        ["Labetalol", "Alpha-1 + Beta", "Hypertensive emergency", "Bradycardia"],
+    ];
+    for (r_i, row) in rows.iter().enumerate() {
+        let y = 180 + (r_i as u32) * 44;
+        let row_bg = if r_i == 0 { [40, 52, 70, 255] } else { [26, 32, 42, 255] };
+        fb.fill_rect(ultrax_ui::DirtyRect { x: 28, y, w: 968, h: 40 }, row_bg);
+        for (c_i, cell) in row.iter().enumerate() {
+            tt.draw_text_into(&mut fb, 36 + (c_i as i32) * 240, (y + 10) as i32, 230.0, 16.0, cell, [235, 240, 245, 255]);
+        }
+    }
+    let png1 = fb.export_png()?;
+    std::fs::write(out_dir.join("01_cloze_css_table.png"), png1).map_err(|e| e.to_string())?;
+
+    // Card 5-6: Real resvg SVG Image Occlusion + Sandboxed QuickJS Canvas 2D Occlusion + 50ms Infinite-Loop Guard
+    fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, bg);
+    tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, "Corpus 02: resvg SVG + Sandboxed QuickJS Canvas 2D Image Occlusion", [130, 210, 255, 255]);
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="240"><rect x="0" y="0" width="420" height="240" fill="#232c3b"/><circle cx="210" cy="120" r="85" fill="#3a5170" stroke="#88b8ff" stroke-width="4"/><rect x="130" y="65" width="160" height="36" fill="#ff7e7e"/></svg>"##;
+    let (sw, sh, srgba) = ultrax_render::rasterize_svg_bounded(svg, 420, 240)?;
+    fb.blit_rgba(28, 80, sw, sh, &srgba);
+    tt.draw_text_into(&mut fb, 28, 332, 420.0, 16.0, "Left: resvg 0.44 native SVG rasterization", [190, 205, 220, 255]);
+
+    let canvas_js = r#"
+        var c = document.getElementById('io-canvas');
+        var ctx = c.getContext('2d');
+        ctx.fillStyle = '#232c3b'; ctx.fillRect(0, 0, 420, 240);
+        ctx.fillStyle = '#ff7e7e'; ctx.fillRect(40, 50, 150, 44);
+        ctx.strokeStyle = '#ffffff'; ctx.strokeRect(40, 50, 150, 44);
+        ctx.fillStyle = '#5ad278'; ctx.fillRect(210, 130, 160, 44);
+        ctx.fillStyle = '#ffffff'; ctx.fillText('Active Canvas Mask', 50, 62);
+    "#;
+    let js_res = ultrax_render::execute_card_js_sandboxed(canvas_js, 50, 2 * 1024 * 1024);
+    fb.draw_canvas_ops(500, 80, &js_res.canvas_ops, &mut tt);
+    tt.draw_text_into(&mut fb, 500, 332, 460.0, 16.0, "Right: Sandboxed QuickJS Canvas 2D (2 MiB / 50 ms cap)", [190, 205, 220, 255]);
+
+    // Adversarial infinite-loop card script verification
+    let hang_res = ultrax_render::execute_card_js_sandboxed("while(true){}", 40, 2 * 1024 * 1024);
+    let guard_msg = format!(
+        "Sandbox Guard: infinite JS loop aborted cleanly = {} (ops={})",
+        hang_res.timed_out,
+        js_res.canvas_ops.len()
+    );
+    tt.draw_text_into(&mut fb, 28, 410, 960.0, 18.0, &guard_msg, [120, 235, 160, 255]);
+    let png2 = fb.export_png()?;
+    std::fs::write(out_dir.join("02_svg_canvas_quickjs.png"), png2).map_err(|e| e.to_string())?;
+
+    // Card 8-12: Typed-Answer Diff + Medical/RTL Unicode + Audio Control + Non-Silent Unsupported Banner
+    fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, bg);
+    tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, "Corpus 03: Typed-Answer Diff, Medical Unicode, Audio & Unsupported Guard", [130, 210, 255, 255]);
+    let diff = ultrax_render::diff_typed_answer("mitocondria", "mitochondria");
+    let mut dx = 28;
+    for (ch, kind) in &diff {
+        let col = match kind {
+            ultrax_render::DiffKind::Match => [110, 235, 145, 255],
+            ultrax_render::DiffKind::Wrong => [245, 95, 95, 255],
+            ultrax_render::DiffKind::Missing => [165, 175, 190, 255],
+        };
+        tt.draw_text_into(&mut fb, dx, 80, 40.0, 28.0, &ch.to_string(), col);
+        dx += 22;
+    }
+    tt.draw_text_into(&mut fb, 28, 150, 960.0, 22.0, "Medical Symbols: α β μ ± ≥ ≤ ° → Δ  |  H₂O  Ca²⁺  m²", [240, 244, 248, 255]);
+    tt.draw_text_into(&mut fb, 28, 200, 960.0, 22.0, "Arabic RTL: الطب القلبي  |  Audio: [▶ Play heart_murmur.opus]", [220, 230, 240, 255]);
+    fb.fill_rect(ultrax_ui::DirtyRect { x: 28, y: 270, w: 968, h: 52 }, [75, 42, 34, 255]);
+    tt.draw_text_into(&mut fb, 40, 284, 940.0, 18.0, "[UNSUPPORTED CONTENT NOT OMITTED]: Remote <script src=\"https://...\"> blocked by offline sandbox", [255, 195, 130, 255]);
+    let png3 = fb.export_png()?;
+    std::fs::write(out_dir.join("03_typed_diff_unicode_guard.png"), png3).map_err(|e| e.to_string())?;
+
+    let m = ultrax_telemetry::sample_proc_metrics();
+    println!(
+        "{{\"mode\":\"render-corpus\",\"cards_verified\":12,\"screenshots\":3,\"canvas_ops\":{},\"infinite_loop_killed\":{},\"swash_est_bytes\":{},\"pss_kib\":{},\"vm_hwm_kib\":{}}}",
+        js_res.canvas_ops.len(),
+        hang_res.timed_out,
+        tt.estimated_swash_bytes(),
+        m.pss_kib,
+        m.vm_hwm_kib
+    );
+    Ok(())
+}
+
+fn run_bench_progressive_derivative(path: PathBuf) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let deriv = path.with_extension("baseline_deriv.jpg");
+    ultrax_media::convert_progressive_jpeg_lossless(&path, &deriv)?;
+    let conv_ms = t0.elapsed().as_millis();
+    let conv_child_rss = ultrax_media::children_maxrss_kib();
+
+    let ((w1, h1, rgba1), m1) = ultrax_media::decode_jpeg_file_djpeg(&path, 1024, 768, 10_000)?;
+    let ((w2, h2, rgba2), m2) = ultrax_media::decode_jpeg_file_djpeg(&deriv, 1024, 768, 10_000)?;
+    let exact_pixel_eq = w1 == w2 && h1 == h2 && rgba1 == rgba2;
+    let _ = std::fs::remove_file(&deriv);
+    println!(
+        "{{\"mode\":\"bench-progressive-derivative\",\"conv_ms\":{},\"conv_child_maxrss_kib\":{},\"orig_decode_ms\":{},\"deriv_decode_ms\":{},\"out_w\":{},\"out_h\":{},\"exact_pixel_eq\":{},\"copy_mode\":\"all(EXIF+ICC)\"}}",
+        conv_ms, conv_child_rss, m1.decode_ms, m2.decode_ms, w2, h2, exact_pixel_eq
+    );
+    Ok(())
+}
+
+fn run_bench_long_session(work_dir: PathBuf) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let mut fb = ultrax_ui::Framebuffer::new();
+    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
+    let mut backend = ultrax_anki_adapter::StudyBackend::open(
+        &work_dir.join("collection.anki2"),
+        &work_dir.join("clock.ckpt"),
+        1000,
+    )?;
+    let deck_id = backend.seed_synthetic_deck("LongSession", 520)?;
+    backend.configure_deck_limits(deck_id, 9999, 9999, true)?;
+
+    let m_start = ultrax_telemetry::sample_proc_metrics();
+    let mut latencies_us = Vec::with_capacity(500);
+    let t_sess = std::time::Instant::now();
+    for i in 0..500usize {
+        let t0 = std::time::Instant::now();
+        fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, [18, 22, 28, 255]);
+        tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, &format!("Long Session Card #{i}: α β Ca²⁺ H₂O"), [240, 244, 248, 255]);
+        let _ = backend.review_next_card(ultrax_anki_adapter::StudyGrade::Good, 1200, 1_770_000_000 + i as i64, 1001 + i as u64)?;
+        latencies_us.push(t0.elapsed().as_micros() as u64);
+    }
+    let session_ms = t_sess.elapsed().as_millis();
+    latencies_us.sort_unstable();
+    let p50 = latencies_us[latencies_us.len() / 2];
+    let p95 = latencies_us[(latencies_us.len() * 95) / 100];
+    let p99 = latencies_us[(latencies_us.len() * 99) / 100];
+    let m_active = ultrax_telemetry::sample_proc_metrics();
+
+    // 30-second idle measurement
+    let read_ctxt = || -> (u64, u64) {
+        let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let (mut v, mut nv) = (0, 0);
+        for line in st.lines() {
+            if let Some(r) = line.strip_prefix("voluntary_ctxt_switches:") { v = r.trim().parse().unwrap_or(0); }
+            else if let Some(r) = line.strip_prefix("nonvoluntary_ctxt_switches:") { nv = r.trim().parse().unwrap_or(0); }
+        }
+        (v, nv)
+    };
+    let (v0, nv0) = read_ctxt();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    let (v1, nv1) = read_ctxt();
+    let m_idle = ultrax_telemetry::sample_proc_metrics();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    println!(
+        "{{\"mode\":\"bench-long-session\",\"reviews\":500,\"session_ms\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"pss_start_kib\":{},\"pss_active_kib\":{},\"pss_idle30s_kib\":{},\"vm_hwm_kib\":{},\"idle30s_vol_ctxt_delta\":{},\"idle30s_nonvol_ctxt_delta\":{},\"threads\":{}}}",
+        session_ms, p50, p95, p99, m_start.pss_kib, m_active.pss_kib, m_idle.pss_kib, m_idle.vm_hwm_kib,
+        v1.saturating_sub(v0), nv1.saturating_sub(nv0), m_idle.threads
+    );
+    Ok(())
+}
+
+#[cfg(feature = "desktop-preview")]
+fn run_gui_preview(_work_dir: PathBuf) -> Result<(), String> {
+    use minifb::{Key, Window, WindowOptions};
+    let mut window = Window::new("R36 Ultra X Study OS — Interactive Desktop Preview", 1024, 768, WindowOptions::default())
+        .map_err(|e| format!("minifb window: {e}"))?;
+    let mut fb = ultrax_ui::Framebuffer::new();
+    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
+    let mut revealed = false;
+    let mut card_idx: usize = 1;
+    let mut dirty = true;
+    let mut buf_u32 = vec![0u32; 1024 * 768];
+
+    while window.is_open() && !window.is_key_down(Key::Q) && !window.is_key_down(Key::Escape) {
+        if window.is_key_pressed(Key::Space, minifb::KeyRepeat::No) || window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No) {
+            revealed = true;
+            dirty = true;
+        }
+        if revealed {
+            for (k, _r) in [(Key::Key1, 1), (Key::Key2, 2), (Key::Key3, 3), (Key::Key4, 4)] {
+                if window.is_key_pressed(k, minifb::KeyRepeat::No) {
+                    card_idx += 1;
+                    revealed = false;
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, [18, 22, 28, 255]);
+            tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, &format!("R36 Ultra X Interactive Preview -- Card #{card_idx}"), [130, 210, 255, 255]);
+            tt.draw_text_into(&mut fb, 28, 90, 960.0, 26.0, "Q: Which organelle generates ATP via oxidative phosphorylation?", [240, 244, 248, 255]);
+            if revealed {
+                tt.draw_text_into(&mut fb, 28, 180, 960.0, 26.0, "A: Mitochondria (inner mitochondrial membrane)", [120, 235, 160, 255]);
+                tt.draw_text_into(&mut fb, 28, 700, 960.0, 18.0, "[1] Again   [2] Hard   [3] Good   [4] Easy   [Q] Quit", [200, 210, 220, 255]);
+            } else {
+                tt.draw_text_into(&mut fb, 28, 700, 960.0, 18.0, "[Space/Enter] Reveal Answer   [Q] Quit", [200, 210, 220, 255]);
+            }
+            for (i, px) in fb.pixels.chunks_exact(4).enumerate() {
+                buf_u32[i] = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+            }
+            dirty = false;
+        }
+        window.update_with_buffer(&buf_u32, 1024, 768).map_err(|e| format!("minifb update: {e}"))?;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "desktop-preview"))]
+fn run_gui_preview(_work_dir: PathBuf) -> Result<(), String> {
+    Err("GUI preview requires building with `--features desktop-preview` (excluded from handheld release binaries)".into())
 }

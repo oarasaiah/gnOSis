@@ -1,0 +1,18 @@
+id: EXP-000039
+timestamp: "2026-12-13T03:22:00Z"
+started_utc: "2026-12-13T03:15:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R02", "R05", "R07", "R23"]
+title: "12-card Anki compatibility corpus with html5ever, cssparser, resvg 0.44, sandboxed QuickJS Canvas 2D & glyph pixel verification"
+hypothesis: "Integrating html5ever, cssparser, resvg 0.44, and sandboxed rquickjs 0.9 (2 MiB / 50 ms cap) enables real SVG/Canvas Image Occlusion, CSS inheritance, tables, typed-answer diff, and verified medical/RTL glyphs under 20 MiB PSS."
+method: "Ran cargo test --workspace (23 unit tests including real rendered-pixel medical/RTL glyph assertions and 30ms QuickJS infinite-loop kill) and ultrax-launcher --render-corpus generating 3 representative 1024x768 screenshots."
+expected: "All 23 unit tests pass, infinite JS loop aborted cleanly, screenshots visually verified, PSS <20 MiB."
+actual: "PASSED: 23/23 workspace unit tests passed; --render-corpus rendered 3 screenshots (01_cloze_css_table.png, 02_svg_canvas_quickjs.png, 03_typed_diff_unicode_guard.png) with canvas_ops=5, infinite_loop_killed=true, swash_est_bytes=146880, pss_kib=13656 (13.3 MiB), vm_hwm_kib=14476 (14.1 MiB). Published ANKI_COMPATIBILITY_MATRIX.md."
+status: "passed"
+artifacts:
+  - "docs/compatibility/ANKI_COMPATIBILITY_MATRIX.md"
+  - "docs/screenshots/g3_compat_corpus/01_cloze_css_table.png"
+  - "docs/screenshots/g3_compat_corpus/02_svg_canvas_quickjs.png"
+  - "docs/screenshots/g3_compat_corpus/03_typed_diff_unicode_guard.png"

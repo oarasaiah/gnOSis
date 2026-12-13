@@ -1,0 +1,13 @@
+id: EXP-000043
+timestamp: "2026-12-13T03:23:00Z"
+started_utc: "2026-12-13T03:23:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R18", "R26"]
+title: "500-review realistic rendered card session + 30-second idle stability benchmark"
+hypothesis: "Sustained rendering with cosmic-text byte-bounded SwashCache and official Anki 26.11 FSRS commits maintains a flat memory plateau and near-zero idle wakeups over 30 seconds."
+method: "Executed ultrax-launcher --bench-long-session (500 rendered FSRS reviews followed by a 30-second idle window)."
+expected: "p95 <100 ms, flat PSS plateau, <2 voluntary context switches over 30s idle."
+actual: "PASSED: 500 reviews in 2,466 ms (p50=5.43 ms, p95=6.11 ms, p99=11.11 ms); pss_start=14.16 MiB -> pss_active=19.12 MiB -> pss_idle30s=19.12 MiB (vm_hwm=19.12 MiB flat plateau); idle30s_vol_ctxt_delta=1, idle30s_nonvol_ctxt_delta=0, threads=5."
+status: "passed"

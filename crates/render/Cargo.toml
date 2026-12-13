@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 ultrax-media = { path = "../media" }
+html5ever = "0.40"
+cssparser = "0.38"
+roxmltree = "0.21"
+resvg = "0.44"
+rquickjs = { version = "0.9", default-features = false }
