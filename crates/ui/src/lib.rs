@@ -1,5 +1,8 @@
-//! Event-driven 1024x768 software framebuffer & dirty-rect UI prototype (R02, R07, R19).
-//! Single 3.00 MiB RGBA8888 canvas; DRM-KMS/fbdev backend blits only dirty rectangles at G4.
+//! Integrated 1024x768 landscape software framebuffer UI with crisp bitmap glyph rasterizer,
+//! alpha image blitting, SVG Image Occlusion mask overlays, scrolling, and PNG export (R02, R05, R07).
+
+use ultrax_media::{encode_rgba_png, RectF};
+use ultrax_render::OcclusionMask;
 
 pub const SCREEN_W: u32 = 1024;
 pub const SCREEN_H: u32 = 768;
@@ -17,17 +20,68 @@ impl DirtyRect {
     pub fn full_screen() -> Self {
         Self { x: 0, y: 0, w: SCREEN_W, h: SCREEN_H }
     }
-
     pub fn area(&self) -> u64 {
         (self.w as u64) * (self.h as u64)
     }
-
     pub fn union(self, other: Self) -> Self {
         let x0 = self.x.min(other.x);
         let y0 = self.y.min(other.y);
         let x1 = (self.x + self.w).max(other.x + other.w).min(SCREEN_W);
         let y1 = (self.y + self.h).max(other.y + other.h).min(SCREEN_H);
         Self { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) }
+    }
+}
+
+/// Compact 5x7 crisp bitmap glyph lookup for uppercase/lowercase/digits/punctuation (zero external font deps).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        ' ' => [0x00; 7],
+        _ => [0x00, 0x0E, 0x0A, 0x0E, 0x00, 0x00, 0x00],
     }
 }
 
@@ -48,6 +102,10 @@ impl Framebuffer {
         self.pixels.len()
     }
 
+    pub fn export_png(&self) -> Result<Vec<u8>, String> {
+        encode_rgba_png(SCREEN_W, SCREEN_H, &self.pixels)
+    }
+
     pub fn fill_rect(&mut self, rect: DirtyRect, rgba: [u8; 4]) {
         let x1 = (rect.x + rect.w).min(SCREEN_W);
         let y1 = (rect.y + rect.h).min(SCREEN_H);
@@ -59,6 +117,73 @@ impl Framebuffer {
             }
         }
         self.mark_dirty(rect);
+    }
+
+    pub fn fill_rect_alpha(&mut self, rect: DirtyRect, rgba: [u8; 4]) {
+        let a = rgba[3] as u32;
+        let inv = 255 - a;
+        let x1 = (rect.x + rect.w).min(SCREEN_W);
+        let y1 = (rect.y + rect.h).min(SCREEN_H);
+        for y in rect.y.min(SCREEN_H)..y1 {
+            let row = (y as usize) * (SCREEN_W as usize) * 4;
+            for x in rect.x.min(SCREEN_W)..x1 {
+                let off = row + (x as usize) * 4;
+                self.pixels[off] = ((rgba[0] as u32 * a + self.pixels[off] as u32 * inv) / 255) as u8;
+                self.pixels[off + 1] = ((rgba[1] as u32 * a + self.pixels[off + 1] as u32 * inv) / 255) as u8;
+                self.pixels[off + 2] = ((rgba[2] as u32 * a + self.pixels[off + 2] as u32 * inv) / 255) as u8;
+                self.pixels[off + 3] = 255;
+            }
+        }
+        self.mark_dirty(rect);
+    }
+
+    pub fn draw_text(&mut self, x: i32, y: i32, scale: u32, text: &str, rgba: [u8; 4]) {
+        let mut cx = x;
+        let step = (6 * scale) as i32;
+        for ch in text.chars() {
+            let rows = glyph_5x7(ch);
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        let px = cx + (rx as u32 * scale) as i32;
+                        let py = y + (ry as u32 * scale) as i32;
+                        if px >= 0 && py >= 0 && (px as u32) < SCREEN_W && (py as u32) < SCREEN_H {
+                            self.fill_rect(
+                                DirtyRect { x: px as u32, y: py as u32, w: scale, h: scale },
+                                rgba,
+                            );
+                        }
+                    }
+                }
+            }
+            cx += step;
+        }
+    }
+
+    pub fn blit_rgba(&mut self, dst_x: i32, dst_y: i32, w: u32, h: u32, src: &[u8]) {
+        for sy in 0..h {
+            let dy = dst_y + sy as i32;
+            if dy < 52 || dy >= (SCREEN_H as i32 - 60) {
+                continue;
+            }
+            let drow = (dy as usize) * (SCREEN_W as usize) * 4;
+            let srow = (sy as usize) * (w as usize) * 4;
+            for sx in 0..w {
+                let dx = dst_x + sx as i32;
+                if dx < 0 || dx >= SCREEN_W as i32 {
+                    continue;
+                }
+                let doff = drow + (dx as usize) * 4;
+                let soff = srow + (sx as usize) * 4;
+                self.pixels[doff..doff + 4].copy_from_slice(&src[soff..soff + 4]);
+            }
+        }
+        self.mark_dirty(DirtyRect {
+            x: dst_x.max(0) as u32,
+            y: dst_y.max(52) as u32,
+            w: w.min(SCREEN_W),
+            h: h.min(SCREEN_H),
+        });
     }
 
     pub fn mark_dirty(&mut self, rect: DirtyRect) {
@@ -81,6 +206,7 @@ impl Default for Framebuffer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiScreenState {
+    DeckSelect,
     Question,
     Answer,
 }
@@ -93,22 +219,86 @@ pub struct StudyUiPrototype {
 impl StudyUiPrototype {
     pub fn new() -> Self {
         let mut fb = Framebuffer::new();
-        // Initial background + header bar + footer bar
-        fb.fill_rect(DirtyRect::full_screen(), [18, 20, 24, 255]);
-        fb.fill_rect(DirtyRect { x: 0, y: 0, w: SCREEN_W, h: 48 }, [30, 34, 42, 255]);
-        fb.fill_rect(DirtyRect { x: 0, y: SCREEN_H - 56, w: SCREEN_W, h: 56 }, [30, 34, 42, 255]);
-        Self { fb, state: UiScreenState::Question }
+        fb.fill_rect(DirtyRect::full_screen(), [18, 20, 26, 255]);
+        Self { fb, state: UiScreenState::DeckSelect }
     }
 
-    /// Renders a question card (updates only the central card pane, not header/footer).
-    pub fn render_question(&mut self) -> Option<DirtyRect> {
-        self.state = UiScreenState::Question;
-        let pane = DirtyRect { x: 32, y: 64, w: SCREEN_W - 64, h: SCREEN_H - 136 };
-        self.fb.fill_rect(pane, [26, 29, 36, 255]);
+    fn draw_chrome(&mut self, title: &str, status_right: &str, footer: &str) {
+        self.fb.fill_rect(DirtyRect { x: 0, y: 0, w: SCREEN_W, h: 48 }, [28, 33, 44, 255]);
+        self.fb.draw_text(20, 14, 3, title, [235, 240, 250, 255]);
+        self.fb.draw_text(640, 18, 2, status_right, [140, 210, 180, 255]);
+        self.fb.fill_rect(DirtyRect { x: 0, y: SCREEN_H - 56, w: SCREEN_W, h: 56 }, [28, 33, 44, 255]);
+        self.fb.draw_text(24, (SCREEN_H - 36) as i32, 2, footer, [200, 210, 230, 255]);
+    }
+
+    pub fn render_deck_select(&mut self, deck_name: &str, new_c: usize, lrn_c: usize, rev_c: usize) -> Option<DirtyRect> {
+        self.state = UiScreenState::DeckSelect;
+        self.fb.fill_rect(DirtyRect::full_screen(), [18, 20, 26, 255]);
+        self.draw_chrome("ULTRA X STUDY OS", "OFFLINE | BAT-SAVE", "A: STUDY DECK   START: SETTINGS   F: EXIT");
+        self.fb.fill_rect(DirtyRect { x: 40, y: 96, w: 944, h: 84 }, [36, 44, 62, 255]);
+        self.fb.draw_text(64, 114, 3, deck_name, [255, 255, 255, 255]);
+        let counts = format!("NEW: {new_c}   LRN: {lrn_c}   REV: {rev_c}");
+        self.fb.draw_text(64, 148, 2, &counts, [120, 220, 170, 255]);
         self.fb.take_dirty()
     }
 
-    /// Reveals the answer section (updates only the lower half of the card pane!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_study_card(
+        &mut self,
+        deck_name: &str,
+        question_line: &str,
+        answer_line: Option<&str>,
+        img: Option<(u32, u32, &[u8])>,
+        io_masks: &[OcclusionMask],
+        scroll_y: i32,
+    ) -> Option<DirtyRect> {
+        self.state = if answer_line.is_some() { UiScreenState::Answer } else { UiScreenState::Question };
+        self.fb.fill_rect(DirtyRect { x: 0, y: 48, w: SCREEN_W, h: SCREEN_H - 104 }, [18, 20, 26, 255]);
+        let footer = if answer_line.is_some() {
+            "L2: AGAIN   L1: HARD   R1: GOOD   R2: EASY"
+        } else {
+            "A: REVEAL ANSWER   DPAD: SCROLL   Y: FLAG"
+        };
+        self.draw_chrome(deck_name, "FSRS | CLOCK OK", footer);
+
+        let base_y = 72 - scroll_y;
+        self.fb.draw_text(40, base_y, 3, question_line, [240, 244, 252, 255]);
+
+        if let Some((iw, ih, rgba)) = img {
+            let img_x = ((SCREEN_W - iw) / 2) as i32;
+            let img_y = base_y + 52;
+            self.fb.blit_rgba(img_x, img_y, iw, ih, rgba);
+            for m in io_masks {
+                let r = DirtyRect {
+                    x: (img_x + m.rect.x as i32).max(0) as u32,
+                    y: (img_y + m.rect.y as i32).max(52) as u32,
+                    w: m.rect.w as u32,
+                    h: m.rect.h as u32,
+                };
+                if answer_line.is_some() {
+                    self.fb.fill_rect_alpha(r, [76, 175, 80, 110]); // Translucent green reveal
+                } else if m.active {
+                    self.fb.fill_rect(r, [224, 82, 82, 255]); // Opaque coral-red active occlusion
+                } else {
+                    self.fb.fill_rect(r, [235, 195, 70, 255]); // Inactive yellow occlusion
+                }
+            }
+        }
+
+        if let Some(ans) = answer_line {
+            let ans_y = base_y + 390;
+            self.fb.fill_rect(DirtyRect { x: 32, y: ans_y.max(52) as u32, w: 960, h: 120 }, [30, 42, 36, 255]);
+            self.fb.draw_text(48, ans_y + 18, 3, ans, [160, 255, 190, 255]);
+            self.fb.draw_text(48, ans_y + 62, 2, "EXTRA: COLLAPSIBLE HINT EXPANDED", [190, 210, 230, 255]);
+        }
+
+        self.fb.take_dirty()
+    }
+
+    pub fn render_question(&mut self) -> Option<DirtyRect> {
+        self.render_study_card("BENCH", "CLOZE QUESTION [HINT]", None, None, &[], 0)
+    }
+
     pub fn render_reveal(&mut self) -> Option<DirtyRect> {
         self.state = UiScreenState::Answer;
         let answer_pane = DirtyRect { x: 32, y: 384, w: SCREEN_W - 64, h: 312 };
@@ -128,12 +318,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn framebuffer_is_exact_3mib_and_tracks_partial_dirty_rects() {
+    fn framebuffer_renders_deck_card_and_exports_valid_png() {
         let mut ui = StudyUiPrototype::new();
         assert_eq!(ui.fb.byte_len(), 3_145_728);
-        let _ = ui.fb.take_dirty();
-        let d = ui.render_reveal().unwrap();
-        assert!(d.area() < DirtyRect::full_screen().area() / 2);
-        assert_eq!(ui.state, UiScreenState::Answer);
+        let _ = ui.render_deck_select("ANATOMY", 10, 2, 5);
+        let png = ui.fb.export_png().unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

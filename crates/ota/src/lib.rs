@@ -239,3 +239,134 @@ mod tests {
         assert_eq!(ota.state, SlotState::ActiveConfirmed);
     }
 }
+
+
+/// Filesystem-backed transactional OTA installer managing `slots/slot_a`, `slots/slot_b`,
+/// `staging/`, atomic `current` symlink, and strictly isolated `data/study/` (R22).
+pub struct FsOtaInstaller {
+    pub root: std::path::PathBuf,
+    pub machine: OtaStateMachine,
+}
+
+impl FsOtaInstaller {
+    pub fn init(root: &std::path::Path, initial_version: &str, device_model: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(root.join("slots/slot_a")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(root.join("slots/slot_b")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(root.join("staging")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(root.join("data/study")).map_err(|e| e.to_string())?;
+        ultrax_storage::write_atomic_durable(&root.join("slots/slot_a/version.txt"), initial_version.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Self::atomic_symlink(&root.join("slots/slot_a"), &root.join("current"))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            machine: OtaStateMachine {
+                active_version: initial_version.into(),
+                previous_known_good_version: None,
+                current_epoch: 1,
+                device_model: device_model.into(),
+                current_schema_version: 18,
+                state: SlotState::ActiveConfirmed,
+            },
+        })
+    }
+
+    fn atomic_symlink(target: &std::path::Path, link: &std::path::Path) -> Result<(), String> {
+        let tmp = link.with_extension("tmp_link");
+        let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &tmp).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, link).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn install_and_activate(
+        &mut self,
+        signed: &SignedManifest,
+        payload: &[u8],
+        keyring: &TrustedKeyring,
+        allow_experimental: bool,
+        user_authorized_rollback: bool,
+        available_disk_bytes: u64,
+    ) -> Result<(), String> {
+        let staged_file = self.root.join("staging/payload.bin");
+        ultrax_storage::write_atomic_durable(&staged_file, payload).map_err(|e| e.to_string())?;
+        let verify_res = self.machine.stage_verified_update(
+            signed,
+            payload,
+            keyring,
+            allow_experimental,
+            user_authorized_rollback,
+            available_disk_bytes,
+        );
+        if let Err(e) = verify_res {
+            let _ = std::fs::remove_file(&staged_file);
+            return Err(e);
+        }
+        let target_slot = self.root.join("slots/slot_b");
+        ultrax_storage::write_atomic_durable(&target_slot.join("payload.bin"), payload)
+            .map_err(|e| e.to_string())?;
+        ultrax_storage::write_atomic_durable(&target_slot.join("version.txt"), signed.manifest.version.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Self::atomic_symlink(&target_slot, &self.root.join("current"))?;
+        let _ = std::fs::remove_file(&staged_file);
+        Ok(())
+    }
+
+    pub fn rollback_failed_boot(&mut self) -> Result<(), String> {
+        self.machine.trigger_automatic_rollback()?;
+        Self::atomic_symlink(&self.root.join("slots/slot_a"), &self.root.join("current"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fs_ota_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::KeyPair;
+
+    #[test]
+    fn fs_ota_rollback_preserves_independent_study_data() {
+        let root = std::env::temp_dir().join(format!("ultrax_fs_ota_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut inst = FsOtaInstaller::init(&root, "0.1.0", "udt-r36-ultra-x").unwrap();
+
+        // Simulate user study data in /data/study (strictly separate from slots)
+        let study_db = root.join("data/study/collection.anki2");
+        ultrax_storage::write_atomic_durable(&study_db, b"DURABLE_ANKI_REVIEWS_V18").unwrap();
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut kr = TrustedKeyring::new();
+        kr.add_ed25519_pubkey("k1", kp.public_key().as_ref().to_vec());
+
+        let payload = b"NEW_APP_SLOT_B_BINARY";
+        let signed = sign_manifest(ReleaseManifest {
+            version: "0.2.0".into(),
+            channel: UpdateChannel::Stable,
+            artifact_class: ArtifactClass::Application,
+            target_model: "udt-r36-ultra-x".into(),
+            min_app_version: "0.1.0".into(),
+            max_schema_version: 18,
+            anti_rollback_epoch: 2,
+            artifact_size_bytes: payload.len() as u64,
+            artifact_sha256: sha256_hex(payload),
+            signing_key_id: "k1".into(),
+        }, &kp).unwrap();
+
+        // Interrupted download (truncated payload) rejected & active slot untouched
+        assert!(inst.install_and_activate(&signed, b"TRUNCATED", &kr, false, false, 1_000_000_000).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.1.0");
+
+        // Valid install activates slot_b -> simulated boot failure rolls back to slot_a
+        inst.install_and_activate(&signed, payload, &kr, false, false, 1_000_000_000).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.2.0");
+        inst.rollback_failed_boot().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.1.0");
+
+        // Study data is 100% preserved across rollback!
+        assert_eq!(std::fs::read(&study_db).unwrap(), b"DURABLE_ANKI_REVIEWS_V18");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

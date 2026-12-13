@@ -3408,6 +3408,7 @@ dependencies = [
  "ultrax-media",
  "ultrax-ota",
  "ultrax-platform",
+ "ultrax-render",
  "ultrax-shared-study",
  "ultrax-storage",
  "ultrax-telemetry",
@@ -3431,6 +3432,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "ultrax-storage",
 ]
 
 [[package]]
@@ -3471,6 +3473,10 @@ version = "0.1.0"
 [[package]]
 name = "ultrax-ui"
 version = "0.1.0"
+dependencies = [
+ "ultrax-media",
+ "ultrax-render",
+]
 
 [[package]]
 name = "unic-char-property"

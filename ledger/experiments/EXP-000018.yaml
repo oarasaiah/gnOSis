@@ -1,0 +1,38 @@
+id: EXP-000018
+kind: experiment
+started_utc: "2026-12-13T01:25:00Z"
+ended_utc: "2026-12-13T01:34:00Z"
+agent: ui
+issue: ISS-010
+requirements: [R02, R03, R05, R08, R19, R26]
+gate: G2
+hypothesis: "Integrated 10-step ARM64 study app (deck select -> Anki 26.11 FSRS -> streaming PNG -> SVG IO overlay -> scroll -> reveal -> 4 grades -> restart) executes cleanly and exports 1024x768 PNG screenshots."
+prior_entries: [EXP-000015, EXP-000016, EXP-000017]
+source_refs: [S04, S12]
+commit_before: "331c59c"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: "debian12-bookworm-arm64-uefi-tcg"
+  kernel: "6.8.0-151-generic (host) / 6.1.0-58-arm64 (guest)"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified results recorded in ledger."
+actual: "PASSED inside Debian 12 glibc 2.36 ARM64 system VM (DEMO_EXIT=0) and exported 4 verified 1024x768 PNG screenshots (01_deck_select.png..04_card_answer.png) under ARM64 execution (total 681 ms, decode 11.7 ms, render 6.6 ms, 4 FSRS commits 57.9 ms, 6->2 new persisted across restart)."
+metrics: []
+artifacts:
+  - {path: "ledger/benchmarks/g2_integrated_arm64_demo.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Integrated G2 milestone achieved; ready for physical hardware arrival."
+owner_approval_ref: "Owner G2 continued authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

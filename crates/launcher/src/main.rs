@@ -6,7 +6,8 @@ use std::time::Instant;
 use ultrax_anki_adapter::{StudyBackend, StudyGrade};
 use ultrax_clock_guard::CheckpointPolicy;
 use ultrax_input::{InputMapper, KeyState, RawInputEvent, StudyAction};
-use ultrax_media::decode_bounded_rgba;
+use ultrax_media::{decode_bounded_rgba, encode_rgba_png, RectF};
+use ultrax_render::OcclusionMask;
 use ultrax_platform::HardwareProfile;
 use ultrax_telemetry::{sample_proc_metrics, summarize_latencies_us};
 use ultrax_ui::StudyUiPrototype;
@@ -289,6 +290,134 @@ fn run_bench_ui() -> Result<(), String> {
     Ok(())
 }
 
+
+fn run_integrated_demo(work_dir: PathBuf, shot_dir: PathBuf) -> Result<(), String> {
+    let t_total = Instant::now();
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&shot_dir).map_err(|e| e.to_string())?;
+
+    let col_path = work_dir.join("collection.anki2");
+    let ckpt_path = work_dir.join("clock.ckpt");
+    let base_wall = 1_797_100_000i64;
+
+    // Step 1-2: Open official Anki 26.11 DB (FSRS) & seed synthetic deck
+    let mut backend = StudyBackend::open(&col_path, &ckpt_path, 1)?;
+    let deck_id = backend.seed_synthetic_deck("ANATOMY::CARDIAC", 6)?;
+    backend.configure_deck_limits(deck_id, 9999, 9999, true)?;
+    let before = backend.due_counts()?;
+
+    let mut ui = StudyUiPrototype::new();
+    let _ = ui.render_deck_select("ANATOMY::CARDIAC", before.new_count, before.learning_count, before.review_count);
+    fs::write(shot_dir.join("01_deck_select.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
+
+    // Step 3-4: Generate synthetic medical diagram PNG, decode via streaming PNG decoder, render Question + IO mask
+    let (dw, dh) = (640u32, 300u32);
+    let mut raw_diag = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        for x in 0..dw {
+            let off = ((y * dw + x) * 4) as usize;
+            let grid = if x % 40 == 0 || y % 40 == 0 { 65 } else { 42 };
+            raw_diag[off] = grid;
+            raw_diag[off + 1] = grid + 10;
+            raw_diag[off + 2] = grid + 25;
+            raw_diag[off + 3] = 255;
+        }
+    }
+    let diag_png = encode_rgba_png(dw, dh, &raw_diag)?;
+    let t_dec = Instant::now();
+    let (iw, ih, decoded) = decode_bounded_rgba(&diag_png, 640, 300)?;
+    let decode_us = t_dec.elapsed().as_micros() as u64;
+
+    let io_masks = vec![
+        OcclusionMask { id: "m1".into(), rect: RectF { x: 80.0, y: 60.0, w: 180.0, h: 64.0 }, active: true },
+        OcclusionMask { id: "m2".into(), rect: RectF { x: 360.0, y: 150.0, w: 190.0, h: 64.0 }, active: false },
+    ];
+
+    let t_ren = Instant::now();
+    let _ = ui.render_study_card(
+        "ANATOMY::CARDIAC",
+        "THE [ORGANELLE] GENERATES ATP VIA OXPHOS",
+        None,
+        Some((iw, ih, &decoded)),
+        &io_masks,
+        0,
+    );
+    let render_us = t_ren.elapsed().as_micros() as u64;
+    fs::write(shot_dir.join("02_card_question.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
+
+    // Step 5: Scroll down
+    let _ = ui.render_study_card(
+        "ANATOMY::CARDIAC",
+        "THE [ORGANELLE] GENERATES ATP VIA OXPHOS",
+        None,
+        Some((iw, ih, &decoded)),
+        &io_masks,
+        60,
+    );
+    fs::write(shot_dir.join("03_card_scrolled.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
+
+    // Step 6: Reveal answer
+    let _ = ui.render_study_card(
+        "ANATOMY::CARDIAC",
+        "THE MITOCHONDRIA GENERATES ATP VIA OXPHOS",
+        Some("ANSWER: MITOCHONDRIA (INNER MEMBRANE)"),
+        Some((iw, ih, &decoded)),
+        &io_masks,
+        0,
+    );
+    fs::write(shot_dir.join("04_card_answer.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
+
+    // Step 7-8: Accept all 4 ratings via InputMapper + ClockGuard and commit durably
+    let mut mapper = InputMapper::candidate_r36_ultra_x(0);
+    let t_db = Instant::now();
+    for (idx, (code, grade)) in [
+        (0x138u16, StudyGrade::Again),
+        (0x136u16, StudyGrade::Hard),
+        (0x137u16, StudyGrade::Good),
+        (0x139u16, StudyGrade::Easy),
+    ].iter().enumerate() {
+        mapper.set_answer_revealed(true);
+        let _ = mapper.handle_event(RawInputEvent { code: *code, state: KeyState::Pressed, timestamp_ms: (idx as u64 + 1) * 100 });
+        backend.review_next_card(*grade, 1200, base_wall + (idx as i64) * 5, (idx as u64 + 1) * 5)?;
+    }
+    let db_commit_us = t_db.elapsed().as_micros() as u64;
+    backend.close(30)?;
+
+    // Step 9: Restart and verify persisted scheduling state
+    let mut reopened = StudyBackend::open(&col_path, &ckpt_path, 0)?;
+    let after = reopened.due_counts()?;
+    reopened.close(0)?;
+
+    // Step 10: Integrated resource telemetry (process + whole-system /proc/meminfo)
+    let pm = sample_proc_metrics();
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mem_avail_kib: u64 = meminfo
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    println!(
+        r#"{{"mode":"integrated-demo","arch":"{}","status":"ok","total_ms":{},"decode_us":{},"render_us":{},"db_commit_4_reviews_us":{},"before_new":{},"after_new":{},"after_learning":{},"screenshots":4,"pss_kib":{},"rss_kib":{},"vm_hwm_kib":{},"sys_mem_avail_kib":{},"threads":{}}}"#,
+        env::consts::ARCH,
+        t_total.elapsed().as_millis(),
+        decode_us,
+        render_us,
+        db_commit_us,
+        before.new_count,
+        after.new_count,
+        after.learning_count,
+        pm.pss_kib,
+        pm.rss_kib,
+        pm.vm_hwm_kib,
+        mem_avail_kib,
+        pm.threads
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
@@ -310,6 +439,11 @@ fn main() {
             match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
         }
         Some("--bench-ui") => run_bench_ui(),
+        Some("--integrated-demo") => {
+            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_demo"));
+            let s = args.get(3).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_shots"));
+            run_integrated_demo(w, s)
+        },
         Some("--bench-media") => {
             let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_media"));
             run_bench_media(dir)

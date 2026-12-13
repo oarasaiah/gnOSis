@@ -1,0 +1,38 @@
+id: EXP-000020
+kind: experiment
+started_utc: "2026-12-13T01:25:00Z"
+ended_utc: "2026-12-13T01:34:00Z"
+agent: secrel
+issue: ISS-022
+requirements: [R13, R21, R22]
+gate: G2
+hypothesis: "Filesystem-backed FsOtaInstaller (slots/slot_a, slots/slot_b, staging, atomic current symlink, isolated data/study/) survives interrupted downloads and failed-boot rollbacks without losing Anki reviews."
+prior_entries: [EXP-000015, EXP-000016, EXP-000017]
+source_refs: [S04, S12]
+commit_before: "331c59c"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: "debian12-bookworm-arm64-uefi-tcg"
+  kernel: "6.8.0-151-generic (host) / 6.1.0-58-arm64 (guest)"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified results recorded in ledger."
+actual: "PASSED: truncated download rejected leaving slot_a active; valid Ed25519 update activated slot_b; simulated failed boot rolled back current symlink to slot_a while data/study/collection.anki2 retained 100% of reviews."
+metrics: []
+artifacts:
+  - {path: "crates/ota/src/lib.rs", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Integrated G2 milestone achieved; ready for physical hardware arrival."
+owner_approval_ref: "Owner G2 continued authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

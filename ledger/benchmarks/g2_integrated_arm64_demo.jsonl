@@ -1,0 +1,1 @@
+{"run_id":"EXP-000018-arm64-demo","utc":"2026-12-13T01:33:15Z","mode":"integrated-demo","arch":"aarch64","status":"ok","total_ms":681,"decode_us":11716,"render_us":6637,"db_commit_4_reviews_us":57875,"before_new":6,"after_new":2,"after_learning":3,"screenshots":4,"pss_kib":43932,"rss_kib":43936,"vm_hwm_kib":43940,"threads":2,"debian12_vm_exit":0}

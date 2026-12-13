@@ -304,3 +304,26 @@ mod tests {
         assert!((back.y - orig.y).abs() < 1e-2);
     }
 }
+
+
+pub const MAX_ANIMATION_FRAMES: usize = 64;
+
+/// Encodes an RGBA8888 buffer into a compressed PNG byte vector (reuses locked `png 0.18`).
+pub fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("rgba buffer length mismatch".into());
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| format!("png header write failed: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("png data write failed: {e}"))?;
+    }
+    Ok(out)
+}
