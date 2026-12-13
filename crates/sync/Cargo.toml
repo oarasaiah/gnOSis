@@ -8,3 +8,4 @@ license.workspace = true
 anki = { path = "../../../upstream/anki/rslib", default-features = false, features = ["rustls"] }
 anki_proto = { path = "../../../upstream/anki/rslib/proto" }
 ultrax-anki-adapter = { path = "../anki_adapter" }
+ultrax-storage = { path = "../storage" }

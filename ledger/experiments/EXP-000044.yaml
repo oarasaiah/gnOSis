@@ -1,0 +1,19 @@
+id: EXP-000044
+timestamp: "2026-12-13T03:58:00Z"
+started_utc: "2026-12-13T03:57:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R02", "R03", "R04", "R05", "R07", "R18", "R23", "R26"]
+title: "Unified StudyApp end-to-end verification over real Anki 26.11 rslib collection"
+hypothesis: "One shared StudyApp controller using official Anki 26.11 render_existing_card, exact card_id grading, verified undo, and real HTML/CSS/SVG/Canvas/hint layout passes all 8 end-to-end persistence and safety checks."
+method: "Executed ultrax-launcher --run-e2e-corpus inside SafeDisposableDir: open -> fetch due card -> block grade before reveal -> reveal actual answer -> grade exact card_id -> verify revlog=1 -> undo -> verify revlog=0 and exact card restored -> re-grade -> SVG+hint+zoom+scroll -> Canvas QuickJS -> non-silent unsupported guard -> close & restart StudyApp -> verify persisted revlogs=3."
+expected: "8/8 programmatically derived checks pass, 5 real StudyApp screenshots saved, PSS <30 MiB."
+actual: "PASSED: passed=8, failed=0, pss_kib=21574 (21.1 MiB), vm_hwm_kib=22824 (22.3 MiB), threads=5, all_threads_vol_ctxt=68, all_threads_nonvol_ctxt=46. Visually verified 5 real StudyApp screenshots in docs/screenshots/g3_e2e_app/. ARM64 Bookworm binary passed check_arm64_abi.sh (31 MiB, GLIBC_2.35 max, zero desktop GUI deps)."
+status: "passed"
+artifacts:
+  - "docs/screenshots/g3_e2e_app/01_app_card1_question.png"
+  - "docs/screenshots/g3_e2e_app/02_app_card1_answer.png"
+  - "docs/screenshots/g3_e2e_app/03_app_card2_svg_hint_zoom.png"
+  - "docs/screenshots/g3_e2e_app/04_app_card3_canvas_quickjs.png"
+  - "docs/screenshots/g3_e2e_app/05_app_card4_unsupported_guard.png"

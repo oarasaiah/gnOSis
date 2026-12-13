@@ -845,3 +845,46 @@ pub fn convert_progressive_jpeg_lossless(
     std::fs::rename(&tmp, dst).map_err(|e| format!("atomic rename: {e}"))?;
     Ok(())
 }
+
+/// Validates a cache key (strict ASCII alphanumeric / `_` / `-`, no path traversal).
+pub fn validate_cache_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err("invalid cache key length".into());
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("unsafe cache key rejected: {key}"));
+    }
+    Ok(())
+}
+
+/// Atomic, bounded file-backed media decoder used by `StudyApp`:
+/// - Reads at most 64 KiB header to sniff magic bytes (never loads 33 MiB JPEG into parent RAM).
+/// - Routes JPEGs to hardened file-backed `djpeg` (zero full-res fallback).
+/// - Routes PNGs to row-by-row streaming `decode_png_streaming_bounded`.
+pub fn decode_file_bounded_rgba(
+    path: &std::path::Path,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use std::io::Read;
+    let mut hdr = vec![0u8; 65536];
+    let n = {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("open media: {e}"))?;
+        f.read(&mut hdr).map_err(|e| format!("read media hdr: {e}"))?
+    };
+    hdr.truncate(n);
+    match sniff_magic(&hdr) {
+        MediaFormat::Jpeg => {
+            let (img, _metrics) = decode_jpeg_file_djpeg(path, max_w, max_h, 10_000)?;
+            Ok(img)
+        }
+        MediaFormat::Png => {
+            let bytes = std::fs::read(path).map_err(|e| format!("read png: {e}"))?;
+            decode_png_streaming_bounded(&bytes, max_w, max_h)
+        }
+        other => Err(format!("unsupported or unhandled media format for file decode: {other:?}")),
+    }
+}

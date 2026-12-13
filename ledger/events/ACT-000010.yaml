@@ -1,0 +1,11 @@
+id: ACT-000010
+timestamp: "2026-12-13T04:00:00Z"
+started_utc: "2026-12-13T03:50:00Z"
+agent: "execution-agent"
+kind: "event"
+gate: "G3"
+requirements: ["R02", "R05", "R07", "R10", "R18", "R23", "R26"]
+action: "Corrective engineering pass: SafeDisposableDir, unified StudyApp, real HTML/CSS layout, honest compatibility matrix, and localhost browser preview"
+outcome: "verified_clean"
+status: "passed"
+details: "Appends corrective classification annotations to EXP-000039 and EXP-000043 (which were isolated renderer/typography demos, not full unified app validation; historical records preserved verbatim). Implemented SafeDisposableDir (rejecting symlinks and non-empty unmarked directories), replaced unsafe remove_dir_all calls, unified StudyApp over official Anki 26.11 render_existing_card + exact card_id grading + verified undo + injectable StudyClock, added real HTML/CSS/table/list/SVG/Canvas/hint LayoutDocument rendering, isolated pure-script glyph tests, per-thread context-switch accounting, and localhost --web-preview with IRL physical-size scaling and HWiNFO telemetry HUD."

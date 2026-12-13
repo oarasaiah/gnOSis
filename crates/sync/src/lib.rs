@@ -73,8 +73,8 @@ pub fn run_two_client_sync_test(
     dir_b: &Path,
 ) -> Result<String, String> {
     let t0 = Instant::now();
-    let _ = fs::remove_dir_all(dir_a);
-    let _ = fs::remove_dir_all(dir_b);
+    let _guard_a = ultrax_storage::SafeDisposableDir::open_or_create_marked(dir_a)?;
+    let _guard_b = ultrax_storage::SafeDisposableDir::open_or_create_marked(dir_b)?;
     fs::create_dir_all(dir_a).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir_b).map_err(|e| e.to_string())?;
 

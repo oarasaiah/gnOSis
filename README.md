@@ -48,3 +48,12 @@ python3 scripts/validate_ledger.py
 
 ## Licensing
 Licensed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)**. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+## Interactive Browser Preview (IRL ~4.0" Physical Size + HWiNFO Telemetry)
+Run the real unified `StudyApp` locally on `127.0.0.1` and open it in any desktop browser to test cards at approximate R36 Ultra X physical screen size (`3.20" × 2.40"`) with a live HWiNFO/Task-Manager-style native process telemetry HUD and CSV/JSON logger:
+
+```bash
+# On NAS (or locally) inside the dev container, then forward port 8765 via: ssh -L 8765:127.0.0.1:8765 nas
+./infra/dev/run_dev.sh bash -c "cd /workspace/repo && /workspace/artifacts/cache/ws_target/release/ultrax-launcher --web-preview 8765 /tmp/ultrax_web_demo --seed-demo"
+# Open http://127.0.0.1:8765/ in your browser
+```

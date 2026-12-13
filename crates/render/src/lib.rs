@@ -636,3 +636,418 @@ mod g3_compat_tests {
         assert_eq!(d[3], ('s', DiffKind::Missing));
     }
 }
+
+// ============================================================================
+// Production HTML/CSS Layout Document Pipeline (Zero Hardcoded Placeholders)
+// ============================================================================
+
+pub const MAX_JS_SCRIPT_BYTES: usize = 64 * 1024;
+pub const MAX_JS_CANVAS_OPS: usize = 256;
+pub const MAX_JS_TEXT_LEN: usize = 256;
+pub const MAX_JS_CANVAS_COORD: f32 = 2048.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutBlock {
+    Heading { level: u8, text: String, style: CssStyle },
+    Paragraph { text: String, style: CssStyle },
+    ListItem { text: String, style: CssStyle },
+    Table { rows: Vec<Vec<(String, bool)>> },
+    Image { src: String },
+    Svg { raw_xml: String },
+    Canvas { ops: Vec<CanvasDrawOp> },
+    CollapsibleHint { summary: String, body: String, expanded: bool },
+    AudioControl { filename: String },
+    UnsupportedNotice { feature: String, detail: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LayoutDocument {
+    pub blocks: Vec<LayoutBlock>,
+    pub has_unsupported: bool,
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_tags_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_basic_entities(out.trim())
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        let pat = format!("{name}={q}");
+        if let Some(s) = tag.find(&pat) {
+            let rest = &tag[s + pat.len()..];
+            if let Some(e) = rest.find(q) {
+                return Some(rest[..e].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses real Anki-generated card HTML + CSS into a structured `LayoutDocument`.
+/// Executes inline `<script>` inside the hardened QuickJS sandbox (bounded script size,
+/// bounded ops, finite coords, 50 ms timeout, 2 MiB RAM cap) and emits non-silent
+/// `UnsupportedNotice` blocks for remote resources, MathJax, or script timeouts/errors.
+pub fn parse_html_document(html: &str, _css: &str, hints_expanded: bool) -> LayoutDocument {
+    let mut doc = LayoutDocument::default();
+    let mut pos = 0usize;
+    let bytes = html.as_bytes();
+
+    // Helper to extract [sound:...] tokens from plain text
+    let push_text_with_audio = |text: String, style: CssStyle, blocks: &mut Vec<LayoutBlock>, is_li: bool, heading: Option<u8>| {
+        let mut rem = text.as_str();
+        let mut clean = String::new();
+        while let Some(s) = rem.find("[sound:") {
+            clean.push_str(&rem[..s]);
+            let after = &rem[s + 7..];
+            if let Some(e) = after.find(']') {
+                let fname = after[..e].trim().to_string();
+                if !fname.is_empty() {
+                    blocks.push(LayoutBlock::AudioControl { filename: fname });
+                }
+                rem = &after[e + 1..];
+            } else {
+                clean.push_str(&rem[s..]);
+                rem = "";
+                break;
+            }
+        }
+        clean.push_str(rem);
+        let trimmed = clean.trim().to_string();
+        if !trimmed.is_empty() && !style.display_none {
+            if let Some(lvl) = heading {
+                blocks.push(LayoutBlock::Heading { level: lvl, text: trimmed, style });
+            } else if is_li {
+                blocks.push(LayoutBlock::ListItem { text: trimmed, style });
+            } else {
+                blocks.push(LayoutBlock::Paragraph { text: trimmed, style });
+            }
+        }
+    };
+
+    while pos < bytes.len() {
+        let Some(lt_rel) = html[pos..].find('<') else {
+            let txt = decode_basic_entities(html[pos..].trim());
+            if !txt.is_empty() {
+                push_text_with_audio(txt, CssStyle::default(), &mut doc.blocks, false, None);
+            }
+            break;
+        };
+        if lt_rel > 0 {
+            let txt = decode_basic_entities(html[pos..pos + lt_rel].trim());
+            if !txt.is_empty() {
+                if txt.contains("\\(") || txt.contains("\\[") {
+                    doc.has_unsupported = true;
+                    doc.blocks.push(LayoutBlock::UnsupportedNotice {
+                        feature: "MathJax".into(),
+                        detail: "TeX/MathJax notation pending dedicated renderer".into(),
+                    });
+                }
+                push_text_with_audio(txt, CssStyle::default(), &mut doc.blocks, false, None);
+            }
+        }
+        let tag_start = pos + lt_rel;
+        let Some(gt_rel) = html[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + gt_rel + 1;
+        let tag = &html[tag_start..tag_end];
+        let low_tag = tag.to_ascii_lowercase();
+
+        if low_tag.starts_with("<style") {
+            if let Some(end_rel) = html[tag_end..].to_ascii_lowercase().find("</style>") {
+                pos = tag_end + end_rel + 8;
+                continue;
+            }
+            pos = tag_end;
+            continue;
+        }
+        if low_tag.starts_with("<script") {
+            let src = extract_attr(tag, "src");
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find("</script>")
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            if let Some(s_url) = src {
+                doc.has_unsupported = true;
+                doc.blocks.push(LayoutBlock::UnsupportedNotice {
+                    feature: "Remote Script Blocked".into(),
+                    detail: format!("Offline sandbox blocked external script: {s_url}"),
+                });
+            } else {
+                let script_body = &html[tag_end..end_pos];
+                if script_body.len() > MAX_JS_SCRIPT_BYTES {
+                    doc.has_unsupported = true;
+                    doc.blocks.push(LayoutBlock::UnsupportedNotice {
+                        feature: "Script Too Large".into(),
+                        detail: format!("Script exceeded {MAX_JS_SCRIPT_BYTES} byte sandbox cap"),
+                    });
+                } else {
+                    let res = execute_card_js_sandboxed(script_body, 50, 2 * 1024 * 1024);
+                    if res.timed_out {
+                        doc.has_unsupported = true;
+                        doc.blocks.push(LayoutBlock::UnsupportedNotice {
+                            feature: "Script Timed Out".into(),
+                            detail: "Card script exceeded 50 ms sandbox deadline and was terminated".into(),
+                        });
+                    } else if let Some(err) = res.error {
+                        doc.has_unsupported = true;
+                        doc.blocks.push(LayoutBlock::UnsupportedNotice {
+                            feature: "Script Error".into(),
+                            detail: err.chars().take(120).collect(),
+                        });
+                    }
+                    if !res.canvas_ops.is_empty() {
+                        let bounded: Vec<CanvasDrawOp> = res
+                            .canvas_ops
+                            .into_iter()
+                            .take(MAX_JS_CANVAS_OPS)
+                            .filter(|op| match op {
+                                CanvasDrawOp::FillRect { x, y, w, h, .. }
+                                | CanvasDrawOp::StrokeRect { x, y, w, h, .. }
+                                | CanvasDrawOp::ClearRect { x, y, w, h } => {
+                                    x.is_finite()
+                                        && y.is_finite()
+                                        && w.is_finite()
+                                        && h.is_finite()
+                                        && *w >= 0.0
+                                        && *h >= 0.0
+                                        && x.abs() <= MAX_JS_CANVAS_COORD
+                                        && y.abs() <= MAX_JS_CANVAS_COORD
+                                        && *w <= MAX_JS_CANVAS_COORD
+                                        && *h <= MAX_JS_CANVAS_COORD
+                                }
+                                CanvasDrawOp::FillText { x, y, text, .. } => {
+                                    x.is_finite()
+                                        && y.is_finite()
+                                        && x.abs() <= MAX_JS_CANVAS_COORD
+                                        && y.abs() <= MAX_JS_CANVAS_COORD
+                                        && text.len() <= MAX_JS_TEXT_LEN
+                                }
+                            })
+                            .collect();
+                        if !bounded.is_empty() {
+                            doc.blocks.push(LayoutBlock::Canvas { ops: bounded });
+                        }
+                    }
+                }
+            }
+            pos = (end_pos + 9).min(html.len());
+            continue;
+        }
+        if low_tag.starts_with("<svg") {
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find("</svg>")
+                .map(|r| tag_end + r + 6)
+                .unwrap_or(html.len());
+            doc.blocks.push(LayoutBlock::Svg {
+                raw_xml: html[tag_start..end_pos].to_string(),
+            });
+            pos = end_pos;
+            continue;
+        }
+        if low_tag.starts_with("<table") {
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find("</table>")
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let inner = &html[tag_end..end_pos];
+            let mut rows = Vec::new();
+            let mut rpos = 0usize;
+            while let Some(tr_s) = inner[rpos..].to_ascii_lowercase().find("<tr") {
+                let abs_tr = rpos + tr_s;
+                let Some(tr_gt) = inner[abs_tr..].find('>') else { break };
+                let tr_body_start = abs_tr + tr_gt + 1;
+                let tr_end = inner[tr_body_start..]
+                    .to_ascii_lowercase()
+                    .find("</tr>")
+                    .map(|r| tr_body_start + r)
+                    .unwrap_or(inner.len());
+                let tr_inner = &inner[tr_body_start..tr_end];
+                let mut cells = Vec::new();
+                let mut cpos = 0usize;
+                while cpos < tr_inner.len() {
+                    let low_rem = tr_inner[cpos..].to_ascii_lowercase();
+                    let next_th = low_rem.find("<th");
+                    let next_td = low_rem.find("<td");
+                    let (is_hdr, rel) = match (next_th, next_td) {
+                        (Some(a), Some(b)) if a < b => (true, a),
+                        (Some(a), None) => (true, a),
+                        (_, Some(b)) => (false, b),
+                        (None, None) => break,
+                    };
+                    let cs = cpos + rel;
+                    let Some(cgt) = tr_inner[cs..].find('>') else { break };
+                    let cb = cs + cgt + 1;
+                    let close_tag = if is_hdr { "</th>" } else { "</td>" };
+                    let ce = tr_inner[cb..]
+                        .to_ascii_lowercase()
+                        .find(close_tag)
+                        .map(|r| cb + r)
+                        .unwrap_or(tr_inner.len());
+                    cells.push((strip_tags_plain(&tr_inner[cb..ce]), is_hdr));
+                    cpos = (ce + 5).min(tr_inner.len());
+                }
+                if !cells.is_empty() {
+                    rows.push(cells);
+                }
+                rpos = (tr_end + 5).min(inner.len());
+            }
+            if !rows.is_empty() {
+                doc.blocks.push(LayoutBlock::Table { rows });
+            }
+            pos = (end_pos + 8).min(html.len());
+            continue;
+        }
+        if low_tag.starts_with("<details") {
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find("</details>")
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let inner = &html[tag_end..end_pos];
+            let (summary, body) = if let (Some(ss), Some(se)) = (
+                inner.to_ascii_lowercase().find("<summary>"),
+                inner.to_ascii_lowercase().find("</summary>"),
+            ) {
+                (
+                    strip_tags_plain(&inner[ss + 9..se]),
+                    strip_tags_plain(&inner[se + 10..]),
+                )
+            } else {
+                ("Hint".to_string(), strip_tags_plain(inner))
+            };
+            doc.blocks.push(LayoutBlock::CollapsibleHint {
+                summary,
+                body,
+                expanded: hints_expanded,
+            });
+            pos = (end_pos + 10).min(html.len());
+            continue;
+        }
+        if low_tag.starts_with("<img") {
+            if let Some(src) = extract_attr(tag, "src") {
+                if src.starts_with("http://") || src.starts_with("https://") {
+                    doc.has_unsupported = true;
+                    doc.blocks.push(LayoutBlock::UnsupportedNotice {
+                        feature: "Remote Image Blocked".into(),
+                        detail: format!("Offline sandbox blocked remote URL: {src}"),
+                    });
+                } else {
+                    doc.blocks.push(LayoutBlock::Image { src });
+                }
+            }
+            pos = tag_end;
+            continue;
+        }
+        if low_tag.starts_with("<h1") || low_tag.starts_with("<h2") || low_tag.starts_with("<h3") {
+            let lvl = low_tag.as_bytes()[2].saturating_sub(b'0');
+            let close = format!("</h{lvl}>");
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let style = extract_attr(tag, "style")
+                .map(|st| parse_inline_css(&st, &CssStyle::default()))
+                .unwrap_or_default();
+            push_text_with_audio(
+                strip_tags_plain(&html[tag_end..end_pos]),
+                style,
+                &mut doc.blocks,
+                false,
+                Some(lvl),
+            );
+            pos = (end_pos + close.len()).min(html.len());
+            continue;
+        }
+        if low_tag.starts_with("<li") {
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find("</li>")
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let style = extract_attr(tag, "style")
+                .map(|st| parse_inline_css(&st, &CssStyle::default()))
+                .unwrap_or_default();
+            push_text_with_audio(
+                strip_tags_plain(&html[tag_end..end_pos]),
+                style,
+                &mut doc.blocks,
+                true,
+                None,
+            );
+            pos = (end_pos + 5).min(html.len());
+            continue;
+        }
+        if low_tag.starts_with("<p") || low_tag.starts_with("<div") {
+            let close = if low_tag.starts_with("<p") { "</p>" } else { "</div>" };
+            let end_pos = html[tag_end..]
+                .to_ascii_lowercase()
+                .find(close)
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let inner = &html[tag_end..end_pos];
+            // If inner contains nested block tags like <table or <svg, just advance past opening tag
+            let low_in = inner.to_ascii_lowercase();
+            if low_in.contains("<table") || low_in.contains("<svg") || low_in.contains("<canvas") || low_in.contains("<script") || low_in.contains("<details") || low_in.contains("<ul") {
+                pos = tag_end;
+                continue;
+            }
+            let style = extract_attr(tag, "style")
+                .map(|st| parse_inline_css(&st, &CssStyle::default()))
+                .unwrap_or_default();
+            push_text_with_audio(strip_tags_plain(inner), style, &mut doc.blocks, false, None);
+            pos = (end_pos + close.len()).min(html.len());
+            continue;
+        }
+        pos = tag_end;
+    }
+
+    doc
+}
+
+#[cfg(test)]
+mod layout_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_html_table_lists_svg_canvas_hints_and_adversarial_scripts() {
+        let html = r#"
+            <h2>Cardiology</h2>
+            <table><tr><th>Drug</th><th>Class</th></tr><tr><td>Metoprolol</td><td>Beta-1</td></tr></table>
+            <ul><li>Slows AV node</li></ul>
+            <details><summary>Pearl</summary>Avoid in severe asthma</details>
+            <img src="https://evil.example/x.png"/>
+            <script>for (var i = 0; i < 400; i++) { document.getElementById('c').getContext('2d').fillRect(1,1,2,2); }</script>
+        "#;
+        let doc = parse_html_document(html, "", true);
+        assert!(doc.has_unsupported);
+        assert!(doc.blocks.iter().any(|b| matches!(b, LayoutBlock::Table { rows } if rows.len() == 2 && rows[1][0].0 == "Metoprolol")));
+        assert!(doc.blocks.iter().any(|b| matches!(b, LayoutBlock::ListItem { text, .. } if text == "Slows AV node")));
+        assert!(doc.blocks.iter().any(|b| matches!(b, LayoutBlock::CollapsibleHint { summary, expanded: true, .. } if summary == "Pearl")));
+        // Op flood capped at MAX_JS_CANVAS_OPS (256)
+        assert!(doc.blocks.iter().any(|b| matches!(b, LayoutBlock::Canvas { ops } if ops.len() == MAX_JS_CANVAS_OPS)));
+    }
+}

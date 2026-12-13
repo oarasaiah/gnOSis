@@ -1,3 +1,5 @@
+mod app;
+mod web_preview;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -31,7 +33,7 @@ fn run_self_check() {
 
 fn run_vertical_slice(dir: PathBuf) -> Result<(), String> {
     let t_start = Instant::now();
-    let _ = fs::remove_dir_all(&dir);
+    let _safe_guard = ultrax_storage::SafeDisposableDir::open_or_create_marked(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let col_path = dir.join("collection.anki2");
     let ckpt_path = dir.join("clock.ckpt");
@@ -113,7 +115,7 @@ fn run_soak(dir: PathBuf, total_reviews: usize, policy_name: &str) -> Result<(),
         other => return Err(format!("unknown clock policy: {other}")),
     };
 
-    let _ = fs::remove_dir_all(&dir);
+    let _safe_guard = ultrax_storage::SafeDisposableDir::open_or_create_marked(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let col_path = dir.join("collection.anki2");
     let ckpt_path = dir.join("clock.ckpt");
@@ -293,7 +295,7 @@ fn run_bench_ui() -> Result<(), String> {
 
 fn run_integrated_demo(work_dir: PathBuf, shot_dir: PathBuf) -> Result<(), String> {
     let t_total = Instant::now();
-    let _ = fs::remove_dir_all(&work_dir);
+    let _safe_guard = ultrax_storage::SafeDisposableDir::open_or_create_marked(&work_dir)?;
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&shot_dir).map_err(|e| e.to_string())?;
 
@@ -574,6 +576,16 @@ fn main() {
         Some("--gui-preview") => {
             let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_gui"));
             run_gui_preview(w)
+        }
+        Some("--run-e2e-corpus") => {
+            let out = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_e2e_shots"));
+            run_e2e_corpus(out)
+        }
+        Some("--web-preview") => {
+            let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8765);
+            let dir = args.get(3).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_web_demo"));
+            let seed = args.iter().any(|a| a == "--seed-demo");
+            web_preview::run_web_preview(port, &dir, seed)
         }
         Some(other) => Err(format!("unknown argument: {other}")),
     };
@@ -862,7 +874,7 @@ fn run_bench_progressive_derivative(path: PathBuf) -> Result<(), String> {
 }
 
 fn run_bench_long_session(work_dir: PathBuf) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(&work_dir);
+    let _safe_guard = ultrax_storage::SafeDisposableDir::open_or_create_marked(&work_dir)?;
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
     let mut fb = ultrax_ui::Framebuffer::new();
     let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
@@ -905,7 +917,7 @@ fn run_bench_long_session(work_dir: PathBuf) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_secs(30));
     let (v1, nv1) = read_ctxt();
     let m_idle = ultrax_telemetry::sample_proc_metrics();
-    let _ = std::fs::remove_dir_all(&work_dir);
+    let _safe_guard = ultrax_storage::SafeDisposableDir::open_or_create_marked(&work_dir)?;
 
     println!(
         "{{\"mode\":\"bench-long-session\",\"reviews\":500,\"session_ms\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"pss_start_kib\":{},\"pss_active_kib\":{},\"pss_idle30s_kib\":{},\"vm_hwm_kib\":{},\"idle30s_vol_ctxt_delta\":{},\"idle30s_nonvol_ctxt_delta\":{},\"threads\":{}}}",
@@ -915,54 +927,142 @@ fn run_bench_long_session(work_dir: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "desktop-preview")]
-fn run_gui_preview(_work_dir: PathBuf) -> Result<(), String> {
-    use minifb::{Key, Window, WindowOptions};
-    let mut window = Window::new("R36 Ultra X Study OS — Interactive Desktop Preview", 1024, 768, WindowOptions::default())
-        .map_err(|e| format!("minifb window: {e}"))?;
-    let mut fb = ultrax_ui::Framebuffer::new();
-    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
-    let mut revealed = false;
-    let mut card_idx: usize = 1;
-    let mut dirty = true;
-    let mut buf_u32 = vec![0u32; 1024 * 768];
 
-    while window.is_open() && !window.is_key_down(Key::Q) && !window.is_key_down(Key::Escape) {
-        if window.is_key_pressed(Key::Space, minifb::KeyRepeat::No) || window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No) {
-            revealed = true;
-            dirty = true;
-        }
-        if revealed {
-            for (k, _r) in [(Key::Key1, 1), (Key::Key2, 2), (Key::Key3, 3), (Key::Key4, 4)] {
-                if window.is_key_pressed(k, minifb::KeyRepeat::No) {
-                    card_idx += 1;
-                    revealed = false;
-                    dirty = true;
-                }
-            }
-        }
-        if dirty {
-            fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, [18, 22, 28, 255]);
-            tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, &format!("R36 Ultra X Interactive Preview -- Card #{card_idx}"), [130, 210, 255, 255]);
-            tt.draw_text_into(&mut fb, 28, 90, 960.0, 26.0, "Q: Which organelle generates ATP via oxidative phosphorylation?", [240, 244, 248, 255]);
-            if revealed {
-                tt.draw_text_into(&mut fb, 28, 180, 960.0, 26.0, "A: Mitochondria (inner mitochondrial membrane)", [120, 235, 160, 255]);
-                tt.draw_text_into(&mut fb, 28, 700, 960.0, 18.0, "[1] Again   [2] Hard   [3] Good   [4] Easy   [Q] Quit", [200, 210, 220, 255]);
-            } else {
-                tt.draw_text_into(&mut fb, 28, 700, 960.0, 18.0, "[Space/Enter] Reveal Answer   [Q] Quit", [200, 210, 220, 255]);
-            }
-            for (i, px) in fb.pixels.chunks_exact(4).enumerate() {
-                buf_u32[i] = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
-            }
-            dirty = false;
-        }
-        window.update_with_buffer(&buf_u32, 1024, 768).map_err(|e| format!("minifb update: {e}"))?;
-        std::thread::sleep(std::time::Duration::from_millis(16));
+/// Real end-to-end verification of the unified `StudyApp` over a disposable Anki 26.11 collection:
+/// open -> due card -> real HTML/CSS/SVG/Canvas/unsupported render -> reveal -> grade exact card_id
+/// -> verify revlog -> undo (== true) -> verify rollback -> scroll/zoom/hint -> re-grade -> restart -> verify persistence.
+fn run_e2e_corpus(out_dir: PathBuf) -> Result<(), String> {
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let disp = ultrax_storage::SafeDisposableDir::create_unique("e2e_corpus")?;
+    let col_dir = disp.path().to_path_buf();
+
+    // Seed explicit disposable corpus deck (never auto-seeded by StudyApp::open)
+    {
+        let mut backend = ultrax_anki_adapter::StudyBackend::open(
+            &col_dir.join("collection.anki2"),
+            &col_dir.join("clock.ckpt"),
+            100,
+        )?;
+        backend.seed_compat_corpus_deck(&col_dir.join("collection.media"))?;
+        backend.close(101)?;
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut results: Vec<String> = Vec::new();
+    let mut record = |id: &str, ok: bool, detail: &str| {
+        if ok { passed += 1; } else { failed += 1; }
+        results.push(format!("{{\"id\":\"{id}\",\"ok\":{ok},\"detail\":\"{}\"}}", detail.replace('"', "'")));
+    };
+
+    // 1. Open via unified StudyApp with deterministic clock
+    let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_000, 102));
+    let mut app = app::StudyApp::open(&col_dir, clock)?;
+    let card1_id = app.current_card.as_ref().map(|c| c.card_id.0);
+    record("01_open_and_fetch_due", card1_id.is_some(), &format!("card_id={card1_id:?}"));
+
+    // Save real StudyApp Card 1 Question screenshot
+    std::fs::write(out_dir.join("01_app_card1_question.png"), app.fb.export_png()?).map_err(|e| e.to_string())?;
+
+    // 2. Grade-before-reveal must be blocked
+    let blocked = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+    record("02_block_grade_before_reveal", !blocked.ok, &blocked.message);
+
+    // 3. Reveal actual answer for Card 1 & save screenshot
+    let rev = app.handle_action(app::AppAction::Reveal);
+    std::fs::write(out_dir.join("02_app_card1_answer.png"), app.fb.export_png()?).map_err(|e| e.to_string())?;
+    record("03_reveal_actual_answer", rev.ok && rev.revealed, &rev.message);
+
+    // 4. Grade exact Card 1 & verify revlog persisted
+    let g1 = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+    let audit1 = app.backend.inspect_revlog_and_cards()?;
+    record("04_grade_exact_card_and_revlog", g1.ok && audit1.total_revlogs == 1, &format!("revlogs={}", audit1.total_revlogs));
+
+    // 5. Undo actual review & verify revlog decremented back to 0 and Card 1 restored
+    let u1 = app.handle_action(app::AppAction::Undo);
+    let audit_undo = app.backend.inspect_revlog_and_cards()?;
+    let restored_id = app.current_card.as_ref().map(|c| c.card_id.0);
+    record("05_undo_restores_card_and_revlog", u1.ok && audit_undo.total_revlogs == 0 && restored_id == card1_id, &format!("revlogs={} restored={restored_id:?}", audit_undo.total_revlogs));
+
+    // 6. Re-grade Card 1, advance to Card 2 (SVG + Medical/RTL + Hint), test scroll/zoom/hint
+    let _ = app.handle_action(app::AppAction::Reveal);
+    let _ = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+    let _ = app.handle_action(app::AppAction::Reveal);
+    let _ = app.handle_action(app::AppAction::ToggleHints);
+    let _ = app.handle_action(app::AppAction::ToggleZoom);
+    let _ = app.handle_action(app::AppAction::ScrollDown);
+    std::fs::write(out_dir.join("03_app_card2_svg_hint_zoom.png"), app.fb.export_png()?).map_err(|e| e.to_string())?;
+    record("06_card2_svg_hint_zoom_scroll", app.hints_expanded && app.zoom > 1.2 && app.scroll_y > 0, "rendered real SVG+hint+zoom+scroll");
+
+    // 7. Advance to Card 3 (Canvas QuickJS) & Card 4 (Unsupported/Adversarial)
+    let _ = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+    std::fs::write(out_dir.join("04_app_card3_canvas_quickjs.png"), app.fb.export_png()?).map_err(|e| e.to_string())?;
+    let _ = app.handle_action(app::AppAction::Reveal);
+    let _ = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+    std::fs::write(out_dir.join("05_app_card4_unsupported_guard.png"), app.fb.export_png()?).map_err(|e| e.to_string())?;
+    let card4_has_unsup = app.current_card.as_ref().map(|c| ultrax_render::parse_html_document(&c.question_html, &c.css, false).has_unsupported).unwrap_or(false);
+    record("07_card4_unsupported_non_silent", card4_has_unsup, "verified non-silent unsupported notice on real card");
+
+    // 8. Close and RESTART StudyApp on same collection -> verify durable revlog persistence
+    app.close()?;
+    let clock2 = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_060, 200));
+    let app2 = app::StudyApp::open(&col_dir, clock2)?;
+    let audit_restart = app2.backend.inspect_revlog_and_cards()?;
+    record("08_restart_durable_persistence", audit_restart.total_revlogs == 3, &format!("persisted_revlogs={}", audit_restart.total_revlogs));
+    let m = ultrax_telemetry::sample_proc_metrics();
+    let (threads, vol, nonvol) = app::sample_all_threads_ctxt_switches();
+    app2.close()?;
+    disp.cleanup()?;
+
+    println!(
+        "{{\"mode\":\"run-e2e-corpus\",\"passed\":{passed},\"failed\":{failed},\"pss_kib\":{},\"vm_hwm_kib\":{},\"threads\":{threads},\"all_threads_vol_ctxt\":{vol},\"all_threads_nonvol_ctxt\":{nonvol},\"fixtures\":[{}]}}",
+        m.pss_kib, m.vm_hwm_kib, results.join(",")
+    );
+    if failed > 0 {
+        return Err(format!("{failed} E2E fixtures failed"));
     }
     Ok(())
 }
 
+#[cfg(feature = "desktop-preview")]
+fn run_gui_preview(col_dir: PathBuf) -> Result<(), String> {
+    use minifb::{Key, KeyRepeat, Window, WindowOptions};
+    let mut app = app::StudyApp::open(&col_dir, Box::new(ultrax_anki_adapter::SystemStudyClock::new()))?;
+    let mut window = Window::new("R36 Ultra X Study OS — Unified StudyApp Preview", 1024, 768, WindowOptions::default())
+        .map_err(|e| format!("minifb window: {e}"))?;
+    let mut buf_u32 = vec![0u32; 1024 * 768];
+    let blit = |fb: &ultrax_ui::Framebuffer, dst: &mut [u32]| {
+        for (i, px) in fb.pixels.chunks_exact(4).enumerate() {
+            dst[i] = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+        }
+    };
+    blit(&app.fb, &mut buf_u32);
+    while window.is_open() && !window.is_key_down(Key::Q) && !window.is_key_down(Key::Escape) {
+        let mut act = None;
+        if window.is_key_pressed(Key::Space, KeyRepeat::No) || window.is_key_pressed(Key::Enter, KeyRepeat::No) { act = Some(app::AppAction::Reveal); }
+        else if window.is_key_pressed(Key::Key1, KeyRepeat::No) { act = Some(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Again)); }
+        else if window.is_key_pressed(Key::Key2, KeyRepeat::No) { act = Some(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Hard)); }
+        else if window.is_key_pressed(Key::Key3, KeyRepeat::No) { act = Some(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good)); }
+        else if window.is_key_pressed(Key::Key4, KeyRepeat::No) { act = Some(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Easy)); }
+        else if window.is_key_pressed(Key::U, KeyRepeat::No) { act = Some(app::AppAction::Undo); }
+        else if window.is_key_pressed(Key::H, KeyRepeat::No) { act = Some(app::AppAction::ToggleHints); }
+        else if window.is_key_pressed(Key::Z, KeyRepeat::No) { act = Some(app::AppAction::ToggleZoom); }
+        else if window.is_key_pressed(Key::J, KeyRepeat::No) { act = Some(app::AppAction::ScrollDown); }
+        else if window.is_key_pressed(Key::K, KeyRepeat::No) { act = Some(app::AppAction::ScrollUp); }
+        else if window.is_key_pressed(Key::F, KeyRepeat::No) { act = Some(app::AppAction::Flag(1)); }
+        else if window.is_key_pressed(Key::S, KeyRepeat::No) { act = Some(app::AppAction::Suspend); }
+        else if window.is_key_pressed(Key::B, KeyRepeat::No) { act = Some(app::AppAction::Bury); }
+        if let Some(a) = act {
+            let _ = app.handle_action(a);
+            blit(&app.fb, &mut buf_u32);
+        }
+        window.update_with_buffer(&buf_u32, 1024, 768).map_err(|e| format!("minifb update: {e}"))?;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    app.close()
+}
+
 #[cfg(not(feature = "desktop-preview"))]
-fn run_gui_preview(_work_dir: PathBuf) -> Result<(), String> {
+fn run_gui_preview(_col_dir: PathBuf) -> Result<(), String> {
     Err("GUI preview requires building with `--features desktop-preview` (excluded from handheld release binaries)".into())
 }

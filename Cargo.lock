@@ -4081,6 +4081,7 @@ dependencies = [
  "anki",
  "anki_proto",
  "ultrax-anki-adapter",
+ "ultrax-storage",
 ]
 
 [[package]]

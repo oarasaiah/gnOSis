@@ -510,12 +510,145 @@ mod glyph_verification_tests {
         let bg = [18, 22, 28, 255];
         fb.fill_rect(DirtyRect { x: 0, y: 0, w: SCREEN_W, h: SCREEN_H }, bg);
         let mut tt = TrueTypeRenderer::load_default();
-        tt.draw_text_into(&mut fb, 20, 20, 900.0, 22.0, "Medical: α β μ ± ≥ ≤ ° → Δ H₂O Ca²⁺", [240, 245, 250, 255]);
+        tt.draw_text_into(&mut fb, 20, 20, 900.0, 22.0, "α β μ ± ≥ ≤ ° → Δ H₂O Ca²⁺", [240, 245, 250, 255]);
         let px_med = fb.count_non_bg_pixels(DirtyRect { x: 0, y: 0, w: 960, h: 80 }, bg);
         assert!(px_med > 200, "expected real rendered medical glyph pixels, got {px_med}");
 
-        tt.draw_text_into(&mut fb, 20, 120, 900.0, 22.0, "Arabic RTL: الطب القلبي", [240, 245, 250, 255]);
+        tt.draw_text_into(&mut fb, 20, 120, 900.0, 22.0, "الطب القلبي", [240, 245, 250, 255]);
         let px_rtl = fb.count_non_bg_pixels(DirtyRect { x: 0, y: 100, w: 960, h: 80 }, bg);
         assert!(px_rtl > 80, "expected real rendered Arabic RTL glyph pixels, got {px_rtl}");
+    }
+}
+
+impl Framebuffer {
+    /// Renders a parsed `ultrax_render::LayoutDocument` onto the 1024x768 framebuffer
+    /// with scroll offset, zoom factor, real media decoding, resvg SVG, QuickJS Canvas,
+    /// tables, lists, collapsible hints, and non-silent unsupported banners.
+    pub fn render_layout_document(
+        &mut self,
+        doc: &ultrax_render::LayoutDocument,
+        media_dir: &std::path::Path,
+        scroll_y: i32,
+        zoom: f32,
+        tt: &mut TrueTypeRenderer,
+    ) {
+        let mut y: i32 = 76 - scroll_y;
+        let max_w = 960.0f32;
+        for block in &doc.blocks {
+            if y > SCREEN_H as i32 - 52 {
+                break;
+            }
+            match block {
+                ultrax_render::LayoutBlock::Heading { level, text, style } => {
+                    let sz = style.font_size.unwrap_or(match level {
+                        1 => 26.0,
+                        2 => 22.0,
+                        _ => 19.0,
+                    }) * zoom.clamp(0.75, 2.0);
+                    let col = style.color.unwrap_or([130, 210, 255, 255]);
+                    if y > 40 {
+                        tt.draw_text_into(self, 28, y, max_w, sz, text, col);
+                    }
+                    y += (sz as i32) + 16;
+                }
+                ultrax_render::LayoutBlock::Paragraph { text, style } => {
+                    let sz = style.font_size.unwrap_or(19.0) * zoom.clamp(0.75, 2.0);
+                    let col = style.color.unwrap_or([240, 244, 248, 255]);
+                    if y > 40 {
+                        tt.draw_text_into(self, 28, y, max_w, sz, text, col);
+                    }
+                    let lines = ((text.len() / 68) + 1) as i32;
+                    y += lines * ((sz as i32) + 8) + 10;
+                }
+                ultrax_render::LayoutBlock::ListItem { text, style } => {
+                    let sz = style.font_size.unwrap_or(18.0) * zoom.clamp(0.75, 2.0);
+                    let col = style.color.unwrap_or([225, 232, 240, 255]);
+                    if y > 40 {
+                        tt.draw_text_into(self, 44, y, max_w - 20.0, sz, &format!("• {text}"), col);
+                    }
+                    y += (sz as i32) + 12;
+                }
+                ultrax_render::LayoutBlock::Table { rows } => {
+                    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    let col_w = (960 / col_count as i32).max(80);
+                    for row in rows {
+                        if y > 40 && y < SCREEN_H as i32 - 60 {
+                            let is_hdr = row.first().map(|(_, h)| *h).unwrap_or(false);
+                            let rbg = if is_hdr { [40, 52, 70, 255] } else { [26, 32, 42, 255] };
+                            self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 960, h: 36 }, rbg);
+                            for (ci, (cell, _)) in row.iter().enumerate() {
+                                tt.draw_text_into(
+                                    self,
+                                    34 + (ci as i32) * col_w,
+                                    y + 8,
+                                    (col_w - 10) as f32,
+                                    16.0,
+                                    cell,
+                                    [235, 240, 245, 255],
+                                );
+                            }
+                        }
+                        y += 40;
+                    }
+                    y += 8;
+                }
+                ultrax_render::LayoutBlock::Image { src } => {
+                    let p = media_dir.join(src);
+                    if let Ok((iw, ih, rgba)) = ultrax_media::decode_file_bounded_rgba(&p, 920, 320) {
+                        if y > 40 {
+                            self.blit_rgba(28, y, iw, ih, &rgba);
+                        }
+                        y += ih as i32 + 12;
+                    } else {
+                        if y > 40 {
+                            tt.draw_text_into(self, 28, y, max_w, 16.0, &format!("[Missing local image: {src}]"), [255, 180, 110, 255]);
+                        }
+                        y += 28;
+                    }
+                }
+                ultrax_render::LayoutBlock::Svg { raw_xml } => {
+                    let mw = (480.0 * zoom.clamp(0.75, 1.8)) as u32;
+                    let mh = (240.0 * zoom.clamp(0.75, 1.8)) as u32;
+                    if let Ok((sw, sh, rgba)) = ultrax_render::rasterize_svg_bounded(raw_xml, mw.min(960), mh.min(420)) {
+                        if y > 40 {
+                            self.blit_rgba(28, y, sw, sh, &rgba);
+                        }
+                        y += sh as i32 + 14;
+                    }
+                }
+                ultrax_render::LayoutBlock::Canvas { ops } => {
+                    if y > 40 {
+                        self.draw_canvas_ops(28, y, ops, tt);
+                    }
+                    y += 176;
+                }
+                ultrax_render::LayoutBlock::CollapsibleHint { summary, body, expanded } => {
+                    if y > 40 {
+                        let label = if *expanded {
+                            format!("▼ {summary}: {body}")
+                        } else {
+                            format!("▶ {summary} (press H to expand)")
+                        };
+                        self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 960, h: 36 }, [34, 44, 58, 255]);
+                        tt.draw_text_into(self, 36, y + 8, 940.0, 16.0, &label, [175, 220, 255, 255]);
+                    }
+                    y += 44;
+                }
+                ultrax_render::LayoutBlock::AudioControl { filename } => {
+                    if y > 40 {
+                        self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 420, h: 34 }, [36, 48, 42, 255]);
+                        tt.draw_text_into(self, 38, y + 8, 400.0, 16.0, &format!("▶ Audio: {filename} (HW audio G4)"), [150, 235, 180, 255]);
+                    }
+                    y += 42;
+                }
+                ultrax_render::LayoutBlock::UnsupportedNotice { feature, detail } => {
+                    if y > 40 {
+                        self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 960, h: 42 }, [78, 42, 34, 255]);
+                        tt.draw_text_into(self, 38, y + 10, 940.0, 15.0, &format!("[UNSUPPORTED: {feature}] {detail}"), [255, 200, 135, 255]);
+                    }
+                    y += 50;
+                }
+            }
+        }
     }
 }

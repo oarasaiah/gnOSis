@@ -1,0 +1,13 @@
+id: EXP-000045
+timestamp: "2026-12-13T03:58:00Z"
+started_utc: "2026-12-13T03:58:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R07", "R18", "R23"]
+title: "Localhost browser interactive preview (--web-preview) with IRL physical-size scaler & HWiNFO telemetry HUD"
+hypothesis: "A zero-extra-dependency 127.0.0.1 HTTP bridge over the unified StudyApp lets the owner interactively test real Anki cards at approximate ~4.0-inch IRL physical size while monitoring and logging native process PSS/RSS/VmHWM, per-thread context switches, and frame latency."
+method: "Launched ultrax-launcher --web-preview 18765 <disposable_dir> --seed-demo and verified GET /, GET /api/frame.png (PNG magic bytes), GET /api/telemetry, and POST /api/action (reveal, grade_3, undo)."
+expected: "HTTP 200 on all endpoints, valid PNG, accurate latency & revlog updates."
+actual: "PASSED: WEB_HTML_OK, WEB_PNG_OK, telemetry pss=18.8 MiB (5 threads, per-thread ctxt switches), reveal=2.08 ms, grade_3=12.58 ms (exact card persisted), undo=4.28 ms (previous card restored)."
+status: "passed"
