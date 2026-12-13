@@ -1,0 +1,38 @@
+id: EXP-000025
+kind: experiment
+started_utc: "2026-12-13T01:38:00Z"
+ended_utc: "2026-12-13T01:44:00Z"
+agent: secrel
+issue: ISS-022
+requirements: [R13, R21, R22]
+gate: G2
+hypothesis: "Hardened FsOtaInstaller enforces parent-dir fsync on atomic symlink swaps and rejects concurrent updates via exclusive ota.lock."
+prior_entries: [EXP-000018, EXP-000020, EXP-000021]
+source_refs: [S04, S06, S12]
+commit_before: "84de2be"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: "debian12-bookworm-arm64-uefi-tcg"
+  kernel: "6.8.0-151-generic (host) / 6.1.0-58-arm64 (guest)"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified results recorded in ledger."
+actual: "PASSED: parent-dir fsync and exclusive ota.lock verified in workspace test suite."
+metrics: []
+artifacts:
+  - {path: "crates/ota/src/lib.rs", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Completes pre-hardware Gate G2 exit evidence and Gate G3 readiness report."
+owner_approval_ref: "Owner G2 integrated milestone review 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

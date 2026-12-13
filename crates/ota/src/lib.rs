@@ -276,6 +276,11 @@ impl FsOtaInstaller {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, &tmp).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, link).map_err(|e| e.to_string())?;
+        if let Some(parent) = link.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -288,6 +293,8 @@ impl FsOtaInstaller {
         user_authorized_rollback: bool,
         available_disk_bytes: u64,
     ) -> Result<(), String> {
+        let lock_path = self.root.join("ota.lock");
+        let _lock = std::fs::OpenOptions::new().create_new(true).write(true).open(&lock_path).map_err(|_| "concurrent OTA update in progress (ota.lock exists)".to_string())?;
         let staged_file = self.root.join("staging/payload.bin");
         ultrax_storage::write_atomic_durable(&staged_file, payload).map_err(|e| e.to_string())?;
         let verify_res = self.machine.stage_verified_update(
@@ -300,6 +307,7 @@ impl FsOtaInstaller {
         );
         if let Err(e) = verify_res {
             let _ = std::fs::remove_file(&staged_file);
+            let _ = std::fs::remove_file(&lock_path);
             return Err(e);
         }
         let target_slot = self.root.join("slots/slot_b");
@@ -309,6 +317,7 @@ impl FsOtaInstaller {
             .map_err(|e| e.to_string())?;
         Self::atomic_symlink(&target_slot, &self.root.join("current"))?;
         let _ = std::fs::remove_file(&staged_file);
+        let _ = std::fs::remove_file(&lock_path);
         Ok(())
     }
 

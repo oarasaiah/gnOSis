@@ -3,3 +3,8 @@ name = "ultrax-sync"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+anki = { path = "../../../upstream/anki/rslib", default-features = false, features = ["rustls"] }
+anki_proto = { path = "../../../upstream/anki/rslib/proto" }
+ultrax-anki-adapter = { path = "../anki_adapter" }

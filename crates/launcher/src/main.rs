@@ -439,6 +439,17 @@ fn main() {
             match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
         }
         Some("--bench-ui") => run_bench_ui(),
+        Some("--test-local-sync") => {
+            let ep = args.get(2).ok_or("missing endpoint").map_err(|s| s.to_string());
+            let u = args.get(3).ok_or("missing user").map_err(|s| s.to_string());
+            let p = args.get(4).ok_or("missing pass").map_err(|s| s.to_string());
+            let da = args.get(5).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("sync_a"));
+            let db = args.get(6).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("sync_b"));
+            match (ep, u, p) {
+                (Ok(ep), Ok(u), Ok(p)) => ultrax_sync::run_two_client_sync_test(ep, u, p, &da, &db).map(|j| println!("{j}")),
+                _ => Err("usage: --test-local-sync <endpoint> <user> <pass> <dir_a> <dir_b>".into()),
+            }
+        },
         Some("--integrated-demo") => {
             let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_demo"));
             let s = args.get(3).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_shots"));

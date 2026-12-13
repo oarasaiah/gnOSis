@@ -32,3 +32,6 @@ Capture (never install packages on stock):
 1. Flash candidate image ONLY to an explicitly authorized spare microSD card after verifying image SHA-256 and reading back image-length bytes post-flash.
 2. Boot candidate; test `evtest` (verify all 4 rear buttons independently), `modetest` (panel modes/VRR), Wi-Fi + Tailscale + NAS connectivity, PMIC external power/charging behavior, and suspend/resume.
 3. Power down cleanly, reinsert untouched stock 128 GB card, confirm normal stock boot, and record `T01` rollback drill in `ledger/events/`.
+
+> [!WARNING]
+> **A verified backup checksum does not independently establish that the backup is bootable.** Always keep the original bundled 128 GB stock microSD card untouched as the primary rollback medium, and capture both partition tables (`sfdisk -d`) and raw bootloader regions (`dd` first 16 MiB).

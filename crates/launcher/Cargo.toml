@@ -13,6 +13,7 @@ ultrax-ota = { path = "../ota" }
 ultrax-platform = { path = "../platform" }
 ultrax-shared-study = { path = "../shared_study" }
 ultrax-storage = { path = "../storage" }
+ultrax-sync = { path = "../sync" }
 ultrax-telemetry = { path = "../telemetry" }
 ultrax-render = { path = "../render" }
 ultrax-ui = { path = "../ui" }

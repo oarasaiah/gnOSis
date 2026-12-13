@@ -3411,6 +3411,7 @@ dependencies = [
  "ultrax-render",
  "ultrax-shared-study",
  "ultrax-storage",
+ "ultrax-sync",
  "ultrax-telemetry",
  "ultrax-ui",
 ]
@@ -3461,6 +3462,11 @@ version = "0.1.0"
 [[package]]
 name = "ultrax-sync"
 version = "0.1.0"
+dependencies = [
+ "anki",
+ "anki_proto",
+ "ultrax-anki-adapter",
+]
 
 [[package]]
 name = "ultrax-telemetry"

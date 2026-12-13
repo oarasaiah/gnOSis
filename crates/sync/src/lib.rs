@@ -1,3 +1,147 @@
-//! Phase 1 workspace boundary crate `ultrax-sync` (implementation scheduled for Gate G2).
+//! Disposable two-client Anki 26.11 synchronization harness (T06, R04).
+//! Strictly for local official `anki-sync-server` or authorized disposable test endpoints.
 
-pub const CRATE_NAME: &str = "ultrax-sync";
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use anki::backend::{init_backend, Backend};
+use anki::services::{BackendCollectionService, BackendSyncService};
+use anki_proto::collection::OpenCollectionRequest;
+use anki_proto::sync::{
+    sync_collection_response::ChangesRequired, FullUploadOrDownloadRequest, SyncCollectionRequest,
+    SyncLoginRequest,
+};
+use ultrax_anki_adapter::{StudyBackend, StudyGrade};
+
+fn open_backend_col(col_dir: &Path) -> Result<Backend, String> {
+    let b = init_backend(&[])?;
+    b.open_collection(OpenCollectionRequest {
+        collection_path: col_dir.join("collection.anki2").to_string_lossy().into_owned(),
+        media_folder_path: col_dir.join("collection.media").to_string_lossy().into_owned(),
+        media_db_path: col_dir.join("collection.media.db2").to_string_lossy().into_owned(),
+    })
+    .map_err(|e| format!("Backend::open_collection failed: {e:?}"))?;
+    Ok(b)
+}
+
+fn sync_once(b: &Backend, endpoint: &str, user: &str, pass: &str, prefer_upload: bool) -> Result<String, String> {
+    let auth = b
+        .sync_login(SyncLoginRequest {
+            username: user.into(),
+            password: pass.into(),
+            endpoint: Some(endpoint.into()),
+        })
+        .map_err(|e| format!("sync_login failed: {e:?}"))?;
+    let resp = b
+        .sync_collection(SyncCollectionRequest {
+            auth: Some(auth.clone()),
+            sync_media: false,
+        })
+        .map_err(|e| format!("sync_collection failed: {e:?}"))?;
+    let req = ChangesRequired::try_from(resp.required).unwrap_or(ChangesRequired::NoChanges);
+    match req {
+        ChangesRequired::FullUpload | ChangesRequired::FullDownload | ChangesRequired::FullSync => {
+            let upload = match req {
+                ChangesRequired::FullUpload => true,
+                ChangesRequired::FullDownload => false,
+                _ => prefer_upload,
+            };
+            b.full_upload_or_download(FullUploadOrDownloadRequest {
+                auth: Some(auth),
+                upload,
+                server_usn: None,
+            })
+            .map_err(|e| format!("full_upload_or_download(upload={upload}) failed: {e:?}"))?;
+            Ok(if upload { "full_upload" } else { "full_download" }.into())
+        }
+        ChangesRequired::NormalSync => Ok("normal_sync".into()),
+        ChangesRequired::NoChanges => Ok("no_changes".into()),
+    }
+}
+
+/// Runs a full two-client bidirectional sync test against a local official `anki-sync-server`:
+/// 1. Client A creates 10 synthetic FSRS cards, reviews 3, full-uploads to server.
+/// 2. Client B starts empty, full-downloads from server, verifies 10 cards & 3 reviews arrived.
+/// 3. Client B reviews 2 more cards, performs incremental normal sync up to server.
+/// 4. Client A performs incremental normal sync down from server, verifies all 5 reviews propagated!
+pub fn run_two_client_sync_test(
+    endpoint: &str,
+    user: &str,
+    pass: &str,
+    dir_a: &Path,
+    dir_b: &Path,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
+    fs::create_dir_all(dir_a).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir_b).map_err(|e| e.to_string())?;
+
+    let wall = 1_797_100_000i64;
+    // 1. Client A seeds 10 cards + reviews 3
+    {
+        let mut a = StudyBackend::open(&dir_a.join("collection.anki2"), &dir_a.join("clock.ckpt"), 1)?;
+        let did = a.seed_synthetic_deck("T06::SyncTest", 10)?;
+        a.configure_deck_limits(did, 9999, 9999, true)?;
+        for i in 0..3 {
+            a.review_next_card(StudyGrade::Good, 1000, wall + i * 5, (i + 1) as u64)?;
+        }
+        a.close(20)?;
+    }
+
+    // Client A full-uploads
+    let ba1 = open_backend_col(dir_a)?;
+    let step1 = sync_once(&ba1, endpoint, user, pass, true)?;
+    drop(ba1);
+
+    // 2. Client B starts empty -> full-downloads
+    let bb1 = open_backend_col(dir_b)?;
+    let step2 = sync_once(&bb1, endpoint, user, pass, false)?;
+    drop(bb1);
+
+    // Verify Client B received all 10 cards (7 remaining new + 3 learning/reviewed) & reviews 2 more
+    let b_counts_after_dl;
+    {
+        let mut b = StudyBackend::open(&dir_b.join("collection.anki2"), &dir_b.join("clock.ckpt"), 1)?;
+        b_counts_after_dl = b.due_counts()?;
+        if b_counts_after_dl.new_count != 7 {
+            return Err(format!("Client B expected 7 new after download, got {}", b_counts_after_dl.new_count));
+        }
+        for i in 3..5 {
+            b.review_next_card(StudyGrade::Easy, 900, wall + i * 5, (i + 1) as u64)?;
+        }
+        b.close(40)?;
+    }
+
+    // 3. Client B incremental sync up
+    let bb2 = open_backend_col(dir_b)?;
+    let step3 = sync_once(&bb2, endpoint, user, pass, true)?;
+    drop(bb2);
+
+    // 4. Client A incremental sync down & verify 5 remaining new cards (3 + 2 reviewed!)
+    let ba2 = open_backend_col(dir_a)?;
+    let step4 = sync_once(&ba2, endpoint, user, pass, false)?;
+    drop(ba2);
+
+    let a_counts_final;
+    {
+        let mut a = StudyBackend::open(&dir_a.join("collection.anki2"), &dir_a.join("clock.ckpt"), 1)?;
+        a_counts_final = a.due_counts()?;
+        a.close(50)?;
+    }
+    if a_counts_final.new_count != 5 {
+        return Err(format!("Client A expected 5 new after bidirectional sync, got {}", a_counts_final.new_count));
+    }
+
+    Ok(format!(
+        r#"{{"mode":"t06-local-sync","status":"ok","elapsed_ms":{},"step1_a_upload":"{}","step2_b_download":"{}","step3_b_inc_sync":"{}","step4_a_inc_sync":"{}","b_new_after_dl":{},"a_new_final":{}}}"#,
+        t0.elapsed().as_millis(),
+        step1,
+        step2,
+        step3,
+        step4,
+        b_counts_after_dl.new_count,
+        a_counts_final.new_count
+    ))
+}

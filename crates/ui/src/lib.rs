@@ -1,7 +1,7 @@
 //! Integrated 1024x768 landscape software framebuffer UI with crisp bitmap glyph rasterizer,
 //! alpha image blitting, SVG Image Occlusion mask overlays, scrolling, and PNG export (R02, R05, R07).
 
-use ultrax_media::{encode_rgba_png, RectF};
+use ultrax_media::encode_rgba_png;
 use ultrax_render::OcclusionMask;
 
 pub const SCREEN_W: u32 = 1024;
