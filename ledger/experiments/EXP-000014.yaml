@@ -1,0 +1,38 @@
+id: EXP-000014
+kind: experiment
+started_utc: "2026-12-13T01:05:00Z"
+ended_utc: "2026-12-13T01:13:15Z"
+agent: anki
+issue: ISS-009
+requirements: [R04, R10]
+gate: G2
+hypothesis: "Audit schema, FSRS, and metadata compatibility between desktop Anki 26.08.1 and pinned 26.11 rslib without touching primary collection."
+prior_entries: [EXP-000005, EXP-000006, EXP-000007, EXP-000008]
+source_refs: [S04, S06, S12]
+commit_before: "c90606d"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: "debian12-bookworm-arm64-uefi-tcg"
+  kernel: "6.8.0-151-generic (host) / 6.1.0-58-arm64 (guest)"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, image 0.25.10, qemu 8.2.2)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measured data recorded in ledger."
+actual: "Confirmed identical SCHEMA_MAX_VERSION=18 and fsrs 6.6.2; documented two-way disposable sync gate requirement for T06."
+metrics: []
+artifacts:
+  - {path: "docs/hardware/ANKI_2608_VS_2611_INTEROP.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Recorded independently per owner G2 engineering review."
+owner_approval_ref: "Owner G2 interim review 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

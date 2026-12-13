@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ultrax_anki_adapter::{StudyBackend, StudyGrade};
+use ultrax_clock_guard::CheckpointPolicy;
 use ultrax_input::{InputMapper, KeyState, RawInputEvent, StudyAction};
+use ultrax_media::decode_bounded_rgba;
 use ultrax_platform::HardwareProfile;
 use ultrax_telemetry::{sample_proc_metrics, summarize_latencies_us};
 
@@ -34,10 +36,10 @@ fn run_vertical_slice(dir: PathBuf) -> Result<(), String> {
 
     let base_wall = 1_797_100_000i64;
     let mut backend = StudyBackend::open(&col_path, &ckpt_path, 1)?;
-    backend.seed_synthetic_deck("G2::VerticalSlice", 6)?;
+    let deck_id = backend.seed_synthetic_deck("G2::VerticalSlice", 6)?;
+    backend.configure_deck_limits(deck_id, 9999, 9999, true)?;
     let before = backend.due_counts()?;
 
-    // Route through InputMapper (reveal -> grade)
     let mut mapper = InputMapper::candidate_r36_ultra_x(20);
     mapper.set_answer_revealed(true);
     let act = mapper.handle_event(RawInputEvent {
@@ -62,13 +64,11 @@ fn run_vertical_slice(dir: PathBuf) -> Result<(), String> {
         .review_next_card(StudyGrade::Easy, 800, base_wall + 15, 25)?
         .ok_or("expected card 4")?;
 
-    // Test bury/suspend/unbury
     backend.bury_card(c1)?;
     backend.suspend_card(c2)?;
     backend.unbury_or_unsuspend(c1)?;
     backend.unbury_or_unsuspend(c2)?;
 
-    // Test offline clock guard rejects backward jump
     let blocked = backend
         .review_next_card(StudyGrade::Good, 500, base_wall - 86_400, 30)
         .is_err();
@@ -76,17 +76,16 @@ fn run_vertical_slice(dir: PathBuf) -> Result<(), String> {
         return Err("ClockGuard failed to block backward clock jump!".into());
     }
 
-    backend.close()?;
+    backend.close(30)?;
 
-    // Simulate process restart: reopen collection and verify persisted state
     let mut reopened = StudyBackend::open(&col_path, &ckpt_path, 0)?;
     let after = reopened.due_counts()?;
-    reopened.close()?;
+    reopened.close(0)?;
 
     let pm = sample_proc_metrics();
     let elapsed_ms = t_start.elapsed().as_millis();
     println!(
-        r#"{{"mode":"vertical-slice","arch":"{}","status":"ok","elapsed_ms":{},"before_new":{},"after_new":{},"after_learning":{},"reviewed_ids":[{},{},{},{}],"clock_guard_blocked_backward":true,"pss_kib":{},"rss_kib":{},"vm_hwm_kib":{},"threads":{},"vol_ctxt":{},"nonvol_ctxt":{},"rchar":{},"wchar":{}}}"#,
+        r#"{{"mode":"vertical-slice","arch":"{}","status":"ok","elapsed_ms":{},"before_new":{},"after_new":{},"after_learning":{},"reviewed_ids":[{},{},{},{}],"clock_guard_blocked_backward":true,"pss_kib":{},"rss_kib":{},"vm_hwm_kib":{},"threads":{}}}"#,
         env::consts::ARCH,
         elapsed_ms,
         before.new_count,
@@ -99,31 +98,44 @@ fn run_vertical_slice(dir: PathBuf) -> Result<(), String> {
         pm.pss_kib,
         pm.rss_kib,
         pm.vm_hwm_kib,
-        pm.threads,
-        pm.voluntary_ctxt_switches,
-        pm.nonvoluntary_ctxt_switches,
-        pm.rchar_bytes,
-        pm.wchar_bytes
+        pm.threads
     );
     Ok(())
 }
 
-fn run_soak(dir: PathBuf, total_reviews: usize) -> Result<(), String> {
-    let t_start = Instant::now();
+fn run_soak(dir: PathBuf, total_reviews: usize, policy_name: &str) -> Result<(), String> {
+    let policy = match policy_name {
+        "every" => CheckpointPolicy::EveryReview,
+        "interval60" => CheckpointPolicy::MinIntervalSecs(60),
+        "close-only" => CheckpointPolicy::OnCloseOrSuspendOnly,
+        other => return Err(format!("unknown clock policy: {other}")),
+    };
+
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let col_path = dir.join("collection.anki2");
     let ckpt_path = dir.join("clock.ckpt");
 
+    // Phase 1: Isolated initial seed (measured separately from reviews!)
+    let t_seed = Instant::now();
+    {
+        let mut init = StudyBackend::open(&col_path, &ckpt_path, 0)?;
+        let seed_cards = total_reviews.min(9999);
+        let deck_id = init.seed_synthetic_deck("G2::IsolatedSoak", seed_cards)?;
+        init.configure_deck_limits(deck_id, 9999, 9999, true)?;
+        init.close(1)?;
+    }
+    let seed_ms = t_seed.elapsed().as_millis();
+
+    // Phase 2: Isolated review loop (zero mid-loop reseeding!)
+    let io_before = sample_proc_metrics();
     let mut wall = 1_797_100_000i64;
-    let mut mono = 1u64;
+    let mut mono = 10u64;
     let mut backend = StudyBackend::open(&col_path, &ckpt_path, mono)?;
-    // Seed enough cards for soak (Again keeps cards in intraday learning queue too)
-    let seed_count = total_reviews.min(1000).max(50);
-    backend.seed_synthetic_deck("G2::Soak", seed_count)?;
+    backend.set_clock_policy(policy);
 
     let mut latencies_us = Vec::with_capacity(total_reviews);
-    let mut restarts = 0usize;
+    let mut pss_series = Vec::new();
     let grades = [
         StudyGrade::Again,
         StudyGrade::Hard,
@@ -131,53 +143,87 @@ fn run_soak(dir: PathBuf, total_reviews: usize) -> Result<(), String> {
         StudyGrade::Easy,
     ];
 
+    let t_rev = Instant::now();
     for i in 0..total_reviews {
-        // Periodic restart every 1000 reviews to test durable persistence & restart recovery
-        if i > 0 && i % 1000 == 0 {
-            backend.close()?;
-            restarts += 1;
-            backend = StudyBackend::open(&col_path, &ckpt_path, mono)?;
+        if i % 2000 == 0 {
+            let pm = sample_proc_metrics();
+            pss_series.push(format!("[{i},{}]", pm.pss_kib));
         }
-
         let grade = grades[i % grades.len()];
         let t0 = Instant::now();
         let res = backend.review_next_card(grade, 1000, wall, mono)?;
         if res.is_none() {
-            // Replenish synthetic batch if queue exhausted
-            backend.seed_synthetic_deck("G2::Soak", 250)?;
-            let _ = backend.review_next_card(grade, 1000, wall, mono)?;
+            return Err(format!("queue exhausted unexpectedly at review {i}"));
         }
         latencies_us.push(t0.elapsed().as_micros() as u64);
         wall += 2;
         mono += 2;
     }
+    let review_elapsed_ms = t_rev.elapsed().as_millis();
+    let (db_bytes, wal_bytes) = backend.db_and_wal_bytes();
+    let ckpt_writes = backend.clock_checkpoint_writes();
+    let pm_before_close = sample_proc_metrics();
+    backend.close(mono)?;
+    let pm_after_close = sample_proc_metrics();
 
-    backend.close()?;
     let sum = summarize_latencies_us(&mut latencies_us);
-    let pm = sample_proc_metrics();
-    let elapsed_ms = t_start.elapsed().as_millis();
+    let delta_wchar = pm_after_close.wchar_bytes.saturating_sub(io_before.wchar_bytes);
+    let delta_write_bytes = pm_after_close.write_bytes.saturating_sub(io_before.write_bytes);
 
     println!(
-        r#"{{"mode":"soak","arch":"{}","status":"ok","reviews":{},"restarts":{},"elapsed_ms":{},"p50_us":{},"p95_us":{},"p99_us":{},"max_us":{},"pss_kib":{},"rss_kib":{},"vm_hwm_kib":{},"threads":{},"vol_ctxt":{},"nonvol_ctxt":{},"rchar":{},"wchar":{},"read_bytes":{},"write_bytes":{}}}"#,
+        r#"{{"mode":"soak-isolated","arch":"{}","policy":"{}","reviews":{},"seed_ms":{},"review_elapsed_ms":{},"p50_us":{},"p95_us":{},"p99_us":{},"max_us":{},"pss_before_close_kib":{},"pss_after_close_kib":{},"vm_hwm_kib":{},"threads":{},"db_bytes":{},"wal_bytes":{},"clock_ckpt_writes":{},"delta_wchar_bytes":{},"delta_write_bytes":{},"wchar_per_review":{},"pss_series":[{}]}}"#,
         env::consts::ARCH,
+        policy_name,
         sum.count,
-        restarts,
-        elapsed_ms,
+        seed_ms,
+        review_elapsed_ms,
         sum.p50_us,
         sum.p95_us,
         sum.p99_us,
         sum.max_us,
-        pm.pss_kib,
-        pm.rss_kib,
-        pm.vm_hwm_kib,
-        pm.threads,
-        pm.voluntary_ctxt_switches,
-        pm.nonvoluntary_ctxt_switches,
-        pm.rchar_bytes,
-        pm.wchar_bytes,
-        pm.read_bytes,
-        pm.write_bytes
+        pm_before_close.pss_kib,
+        pm_after_close.pss_kib,
+        pm_after_close.vm_hwm_kib,
+        pm_after_close.threads,
+        db_bytes,
+        wal_bytes,
+        ckpt_writes,
+        delta_wchar,
+        delta_write_bytes,
+        delta_wchar / (sum.count.max(1) as u64),
+        pss_series.join(",")
     );
+    Ok(())
+}
+
+fn run_bench_media(dir: PathBuf) -> Result<(), String> {
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let data = fs::read(&path).map_err(|e| e.to_string())?;
+        let before = sample_proc_metrics();
+        let t0 = Instant::now();
+        let dec = decode_bounded_rgba(&data, 1024, 768);
+        let ms = t0.elapsed().as_millis();
+        let after = sample_proc_metrics();
+        match dec {
+            Ok((w, h, buf)) => results.push(format!(
+                r#"{{"file":"{}","compressed_bytes":{},"status":"ok","out_w":{},"out_h":{},"out_rgba_bytes":{},"decode_ms":{},"vm_hwm_before_kib":{},"vm_hwm_after_kib":{}}}"#,
+                name, data.len(), w, h, buf.len(), ms, before.vm_hwm_kib, after.vm_hwm_kib
+            )),
+            Err(e) => results.push(format!(
+                r#"{{"file":"{}","compressed_bytes":{},"status":"rejected","error":"{}","decode_ms":{}}}"#,
+                name, data.len(), e.replace('"', "'"), ms
+            )),
+        }
+    }
+    println!("[{}]", results.join(","));
     Ok(())
 }
 
@@ -189,22 +235,18 @@ fn main() {
             Ok(())
         }
         Some("--vertical-slice") => {
-            let dir = args
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| env::temp_dir().join("ultrax_vs"));
+            let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_vs"));
             run_vertical_slice(dir)
         }
         Some("--soak") => {
-            let dir = args
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| env::temp_dir().join("ultrax_soak"));
-            let count = args
-                .get(3)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1000);
-            run_soak(dir, count)
+            let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_soak"));
+            let count = args.get(3).and_then(|s| s.parse::<usize>().ok()).unwrap_or(10000);
+            let policy = args.get(4).map(|s| s.as_str()).unwrap_or("interval60");
+            run_soak(dir, count, policy)
+        }
+        Some("--bench-media") => {
+            let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_media"));
+            run_bench_media(dir)
         }
         Some(other) => Err(format!("unknown argument: {other}")),
     };

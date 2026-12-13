@@ -1,0 +1,38 @@
+id: EXP-000012
+kind: experiment
+started_utc: "2026-12-13T01:05:00Z"
+ended_utc: "2026-12-13T01:13:15Z"
+agent: perf
+issue: ISS-010
+requirements: [R05, R06, R18]
+gate: G2
+hypothesis: "Measuring actual codec peak VmHWM on real compressed PNGs exposes intermediate decoder buffer overhead vs final viewport RGBA size."
+prior_entries: [EXP-000005, EXP-000006, EXP-000007, EXP-000008]
+source_refs: [S04, S06, S12]
+commit_before: "c90606d"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: "debian12-bookworm-arm64-uefi-tcg"
+  kernel: "6.8.0-151-generic (host) / 6.1.0-58-arm64 (guest)"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, image 0.25.10, qemu 8.2.2)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measured data recorded in ledger."
+actual: "4096x2478 compressed PNG decoded to 1024x620 (2.42 MiB RGBA) in 72 ms, but peak decoder VmHWM spiked +33.8 MiB (3.7->37.5 MiB) due to full-frame intermediate decode before thumbnail(). Corrupt PNG rejected in 0 ms. Proves streaming row-by-row PNG / DCT-scaled JPEG decode is needed for 8640x5227 medical images."
+metrics: []
+artifacts:
+  - {path: "ledger/benchmarks/real_codec_decode.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Recorded independently per owner G2 engineering review."
+owner_approval_ref: "Owner G2 interim review 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

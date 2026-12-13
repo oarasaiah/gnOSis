@@ -152,3 +152,27 @@ mod tests {
         assert!((back.h - orig.h).abs() < 1e-2);
     }
 }
+
+
+/// Decodes a compressed image (JPEG/PNG/WebP/GIF) via real Rust codecs, rejecting malformed inputs
+/// and downsampling to `max_w x max_h` while leaving the original compressed bytes untouched (R06).
+pub fn decode_bounded_rgba(
+    compressed: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(compressed))
+        .with_guessed_format()
+        .map_err(|e| format!("format sniff failed: {e}"))?;
+    let img = reader
+        .decode()
+        .map_err(|e| format!("codec decode failed: {e}"))?;
+    let resized = if img.width() > max_w || img.height() > max_h {
+        img.thumbnail(max_w, max_h)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, rgba.into_raw()))
+}

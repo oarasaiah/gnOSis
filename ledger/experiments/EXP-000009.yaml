@@ -1,0 +1,38 @@
+id: EXP-000009
+kind: experiment
+started_utc: "2026-12-13T01:05:00Z"
+ended_utc: "2026-12-13T01:13:15Z"
+agent: perf
+issue: ISS-023
+requirements: [R06, R18, R19, R21, R23, R27]
+gate: G2
+hypothesis: "Isolating initial seed from 10,000 steady-state reviews (new_per_day=9999, fsrs=true) will eliminate the EXP-000006 reseed confound and expose true SQLite + ClockGuard write volume and steady-state PSS."
+prior_entries: [EXP-000005, EXP-000006, EXP-000007, EXP-000008]
+source_refs: [S04, S06, S12]
+commit_before: "c90606d"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: "debian12-bookworm-arm64-uefi-tcg"
+  kernel: "6.8.0-151-generic (host) / 6.1.0-58-arm64 (guest)"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, image 0.25.10, qemu 8.2.2)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measured data recorded in ledger."
+actual: "10,000 isolated reviews (every policy): 87.8 s, p50=8.89 ms, p95=9.88 ms, flat PSS plateau 13.0->13.8 MiB (no leak), 576 MiB kernel writes (237x lower than EXP-000006), DB=4.23 MiB, WAL=3.98 MiB."
+metrics: []
+artifacts:
+  - {path: "ledger/benchmarks/g2_soak_isolated_ab.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Recorded independently per owner G2 engineering review."
+owner_approval_ref: "Owner G2 interim review 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

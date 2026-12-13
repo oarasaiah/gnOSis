@@ -1,0 +1,3 @@
+{"run_id":"EXP-000012-png-4096","utc":"2026-12-13T01:11:00Z","file":"oversized_4096x2478.png","compressed_bytes":144237,"status":"ok","out_w":1024,"out_h":620,"out_rgba_bytes":2539520,"decode_ms":72,"vm_hwm_before_kib":3824,"vm_hwm_after_kib":38400,"delta_hwm_mib":33.77}
+{"run_id":"EXP-000012-corrupt","utc":"2026-12-13T01:11:00Z","file":"corrupt_truncated.png","compressed_bytes":15,"status":"rejected","error":"codec decode failed: unexpected end of file","decode_ms":0}
+{"run_id":"EXP-000012-png-640","utc":"2026-12-13T01:11:00Z","file":"small_640x480.png","compressed_bytes":6191,"status":"ok","out_w":640,"out_h":480,"out_rgba_bytes":1228800,"decode_ms":1,"vm_hwm_before_kib":38400,"vm_hwm_after_kib":38400}

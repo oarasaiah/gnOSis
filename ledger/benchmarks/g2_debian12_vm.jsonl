@@ -1,0 +1,2 @@
+{"run_id":"EXP-000013-deb12-1024m","utc":"2026-12-13T01:12:15Z","guest":"Debian 12 bookworm ARM64","kernel":"6.1.0-58-arm64","glibc":"2.36","mem_mib":1024,"accel":"tcg","mode":"vertical-slice","vm_exit":0}
+{"run_id":"EXP-000013-deb12-768m","utc":"2026-12-13T01:13:05Z","guest":"Debian 12 bookworm ARM64","kernel":"6.1.0-58-arm64","glibc":"2.36","mem_mib":768,"accel":"tcg","mode":"vertical-slice","vm_exit":0}

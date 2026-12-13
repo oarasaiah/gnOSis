@@ -21,6 +21,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libc6-dev-arm64-cross \
     binutils-aarch64-linux-gnu \
     qemu-system-aarch64 \
+    qemu-utils \
+    qemu-efi-aarch64 \
     qemu-user-static \
     device-tree-compiler \
     p7zip-full \
