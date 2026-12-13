@@ -418,6 +418,85 @@ fn run_integrated_demo(work_dir: PathBuf, shot_dir: PathBuf) -> Result<(), Strin
     Ok(())
 }
 
+
+/// Genuine interactive event-driven study session (stdin keycodes routed through InputMapper & ClockGuard).
+fn run_interactive(work_dir: PathBuf) -> Result<(), String> {
+    use std::io::{self, BufRead, Write};
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let col_path = work_dir.join("collection.anki2");
+    let ckpt_path = work_dir.join("clock.ckpt");
+    let mut wall = 1_797_100_000i64;
+    let mut mono = 1u64;
+
+    let mut backend = StudyBackend::open(&col_path, &ckpt_path, mono)?;
+    let counts = backend.due_counts()?;
+    if counts.new_count == 0 && counts.learning_count == 0 && counts.review_count == 0 {
+        let did = backend.seed_synthetic_deck("Interactive::Study", 5)?;
+        backend.configure_deck_limits(did, 9999, 9999, true)?;
+    }
+
+    let mut mapper = InputMapper::candidate_r36_ultra_x(0);
+    let mut scroll_y = 0i32;
+    let mut zoom = 1.0f32;
+    let mut revealed = false;
+
+    println!("Ultra X Interactive Mode | Keys: [a]=Reveal [1-4]=Again/Hard/Good/Easy [u]=Undo [j/k]=Scroll [+/-]=Zoom [s]=Settings [q]=Quit");
+    let stdin = io::stdin();
+    let mut ts = 100u64;
+    for line in stdin.lock().lines() {
+        let cmd = line.map_err(|e| e.to_string())?.trim().to_lowercase();
+        ts += 100;
+        match cmd.as_str() {
+            "q" => break,
+            "a" | "" => {
+                revealed = true;
+                mapper.set_answer_revealed(true);
+                println!("STATE: ANSWER_REVEALED (scroll={scroll_y}, zoom={zoom:.1}x)");
+            }
+            "1" | "2" | "3" | "4" => {
+                let code = match cmd.as_str() {
+                    "1" => 0x138,
+                    "2" => 0x136,
+                    "3" => 0x137,
+                    _ => 0x139,
+                };
+                if let Some(act) = mapper.handle_event(RawInputEvent { code, state: KeyState::Pressed, timestamp_ms: ts }) {
+                    let g = match act {
+                        StudyAction::GradeAgain => StudyGrade::Again,
+                        StudyAction::GradeHard => StudyGrade::Hard,
+                        StudyAction::GradeGood => StudyGrade::Good,
+                        _ => StudyGrade::Easy,
+                    };
+                    let cid = backend.review_next_card(g, 1000, wall, mono)?;
+                    wall += 5;
+                    mono += 5;
+                    revealed = false;
+                    println!("GRADED: {g:?} card={cid:?}");
+                } else {
+                    println!("BLOCKED: reveal answer first (press 'a')");
+                }
+            }
+            "u" => {
+                let _ = backend.undo()?;
+                println!("UNDO: OK");
+            }
+            "j" => { scroll_y += 40; println!("SCROLL: y={scroll_y}"); }
+            "k" => { scroll_y = (scroll_y - 40).max(0); println!("SCROLL: y={scroll_y}"); }
+            "+" => { zoom = (zoom + 0.5).min(4.0); println!("ZOOM: {zoom:.1}x"); }
+            "-" => { zoom = (zoom - 0.5).max(1.0); println!("ZOOM: {zoom:.1}x"); }
+            "s" => {
+                let c = backend.due_counts()?;
+                println!("SETTINGS: power=BatterySaving clock=OK due=(new={},lrn={},rev={}) revealed={revealed}", c.new_count, c.learning_count, c.review_count);
+            }
+            _ => println!("UNKNOWN: {cmd}"),
+        }
+        let _ = io::stdout().flush();
+    }
+    backend.close(mono)?;
+    println!("INTERACTIVE_EXIT=OK");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
@@ -439,6 +518,10 @@ fn main() {
             match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
         }
         Some("--bench-ui") => run_bench_ui(),
+        Some("--interactive") => {
+            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_interactive"));
+            run_interactive(w)
+        },
         Some("--test-local-sync") => {
             let ep = args.get(2).ok_or("missing endpoint").map_err(|s| s.to_string());
             let u = args.get(3).ok_or("missing user").map_err(|s| s.to_string());

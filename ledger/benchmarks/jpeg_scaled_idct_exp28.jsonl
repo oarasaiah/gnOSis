@@ -1,0 +1,4 @@
+{"run_id":"EXP-000028-libjpeg-base","utc":"2026-12-13T01:57:00Z","decoder":"libjpeg-turbo-1/8","file":"baseline_8640x5227.jpg","size_bytes":34159412,"decode_ms":379,"maxrss_kib":11520}
+{"run_id":"EXP-000028-zune-base","utc":"2026-12-13T01:57:00Z","decoder":"zune-jpeg-full","file":"baseline_8640x5227.jpg","size_bytes":34159412,"decode_ms":753,"vm_hwm_after_kib":205008,"delta_hwm_kib":167316}
+{"run_id":"EXP-000028-libjpeg-prog","utc":"2026-12-13T01:57:00Z","decoder":"libjpeg-turbo-1/8","file":"progressive_8640x5227.jpg","size_bytes":31446701,"decode_ms":1290,"maxrss_kib":134400}
+{"run_id":"EXP-000028-zune-prog","utc":"2026-12-13T01:57:00Z","decoder":"zune-jpeg-full","file":"progressive_8640x5227.jpg","size_bytes":31446701,"decode_ms":1740,"vm_hwm_after_kib":332028,"delta_hwm_kib":297148}

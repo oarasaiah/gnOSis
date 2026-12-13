@@ -1,1 +1,2 @@
 {"run_id":"EXP-000022-t06-local","utc":"2026-12-13T01:41:10Z","mode":"t06-local-sync","server":"official-anki-sync-server-26.11-127.0.0.1","status":"ok","elapsed_ms":1875,"step1_a_upload":"full_upload","step2_b_download":"full_download","step3_b_inc_sync":"no_changes","step4_a_inc_sync":"no_changes","b_new_after_dl":7,"a_new_final":5}
+{"run_id":"EXP-000027-t06-revlog-fsrs","utc":"2026-12-13T01:56:50Z","mode":"t06-local-sync","status":"ok","elapsed_ms":1801,"b_new_after_dl":7,"a_new_final":5,"revlogs_matched":5,"reviewed_cards":5,"fsrs_cards":5}

@@ -1,0 +1,38 @@
+id: EXP-000029
+kind: experiment
+started_utc: "2026-12-13T01:51:00Z"
+ended_utc: "2026-12-13T01:58:00Z"
+agent: firmware
+issue: ISS-021
+requirements: [R13, R15]
+gate: G3
+hypothesis: "Document pre-arrival ARM64 Tailscale static binary, TUN vs userspace-networking fallback, on-demand systemd lifecycle, and credential isolation without enrolling any device."
+prior_entries: [EXP-000022, EXP-000023]
+source_refs: [S15]
+commit_before: "0d96470"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, libjpeg-turbo-progs)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measurements & G3 readiness artifacts."
+actual: "Documented complete pre-arrival Tailscale ARM64 plan in docs/hardware/TAILSCALE_PRE_ARRIVAL.md ready for Gate G4 bring-up."
+metrics: []
+artifacts:
+  - {path: "docs/hardware/TAILSCALE_PRE_ARRIVAL.md", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Evidence-driven G3 readiness complete."
+owner_approval_ref: "Owner G3 readiness authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

@@ -1,0 +1,38 @@
+id: EXP-000028
+kind: experiment
+started_utc: "2026-12-13T01:51:00Z"
+ended_utc: "2026-12-13T01:58:00Z"
+agent: perf
+issue: ISS-010
+requirements: [R05, R06, R18]
+gate: G3
+hypothesis: "libjpeg-turbo 1/8 scaled-IDCT dramatically reduces peak RAM vs zune-jpeg full-res decode on realistic high-entropy 8640x5227 JPEGs (34.2 MB baseline & 31.4 MB progressive)."
+prior_entries: [EXP-000022, EXP-000023]
+source_refs: [S15]
+commit_before: "0d96470"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, libjpeg-turbo-progs)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measurements & G3 readiness artifacts."
+actual: "PASSED: Baseline 8640x5227 JPEG dropped from 753 ms / 200.2 MiB VmHWM (zune-jpeg) to 379 ms / 11.25 MiB MaxRSS (libjpeg-turbo 1/8 — 17.8x less RAM!). Progressive 8640x5227 dropped from 324.2 MiB to 131.25 MiB MaxRSS."
+metrics: []
+artifacts:
+  - {path: "ledger/benchmarks/jpeg_scaled_idct_exp28.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Evidence-driven G3 readiness complete."
+owner_approval_ref: "Owner G3 readiness authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

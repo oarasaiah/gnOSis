@@ -22,6 +22,14 @@ pub enum StudyGrade {
     Easy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevlogAudit {
+    pub total_revlogs: usize,
+    pub ratings: Vec<(i64, i32)>,
+    pub reviewed_cards_with_reps: usize,
+    pub cards_with_fsrs_data: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct DueCounts {
     pub new_count: usize,
@@ -221,6 +229,39 @@ impl StudyBackend {
             .unbury_or_unsuspend_cards(&[card_id])
             .map_err(|e| format!("unbury_or_unsuspend failed: {e:?}"))?;
         Ok(())
+    }
+
+
+    pub fn undo(&mut self) -> Result<bool, String> {
+        self.col
+            .undo()
+            .map(|_| true)
+            .map_err(|e| format!("undo failed: {e:?}"))
+    }
+
+    /// Reads exact revlog rows (card_id, ease) and FSRS scheduling fields for semantic T06 sync verification.
+    pub fn inspect_revlog_and_cards(&self) -> Result<RevlogAudit, String> {
+        let db = self.col.storage.db();
+        let mut stmt = db
+            .prepare("SELECT cid, ease FROM revlog ORDER BY id ASC")
+            .map_err(|e| format!("revlog query failed: {e:?}"))?;
+        let ratings: Vec<(i64, i32)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| format!("revlog map failed: {e:?}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let reviewed_cards_with_reps: i64 = db
+            .query_row("SELECT COUNT(*) FROM cards WHERE reps > 0", [], |r| r.get(0))
+            .unwrap_or(0);
+        let cards_with_fsrs_data: i64 = db
+            .query_row("SELECT COUNT(*) FROM cards WHERE data LIKE '%\"s\":%'", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(RevlogAudit {
+            total_revlogs: ratings.len(),
+            ratings,
+            reviewed_cards_with_reps: reviewed_cards_with_reps as usize,
+            cards_with_fsrs_data: cards_with_fsrs_data as usize,
+        })
     }
 
     pub fn close(mut self, mono_secs: u64) -> Result<(), String> {

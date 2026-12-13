@@ -124,24 +124,34 @@ pub fn run_two_client_sync_test(
     let step4 = sync_once(&ba2, endpoint, user, pass, false)?;
     drop(ba2);
 
-    let a_counts_final;
+    let (a_counts_final, a_audit, b_audit);
     {
         let mut a = StudyBackend::open(&dir_a.join("collection.anki2"), &dir_a.join("clock.ckpt"), 1)?;
         a_counts_final = a.due_counts()?;
+        a_audit = a.inspect_revlog_and_cards()?;
         a.close(50)?;
+        let b = StudyBackend::open(&dir_b.join("collection.anki2"), &dir_b.join("clock.ckpt"), 1)?;
+        b_audit = b.inspect_revlog_and_cards()?;
+        b.close(50)?;
+    }
+    if a_audit.total_revlogs != 5 || a_audit.ratings != b_audit.ratings {
+        return Err(format!("revlog mismatch: A={:?} vs B={:?}", a_audit, b_audit));
     }
     if a_counts_final.new_count != 5 {
         return Err(format!("Client A expected 5 new after bidirectional sync, got {}", a_counts_final.new_count));
     }
 
     Ok(format!(
-        r#"{{"mode":"t06-local-sync","status":"ok","elapsed_ms":{},"step1_a_upload":"{}","step2_b_download":"{}","step3_b_inc_sync":"{}","step4_a_inc_sync":"{}","b_new_after_dl":{},"a_new_final":{}}}"#,
+        r#"{{"mode":"t06-local-sync","status":"ok","elapsed_ms":{},"step1_a_upload":"{}","step2_b_download":"{}","step3_b_inc_sync":"{}","step4_a_inc_sync":"{}","b_new_after_dl":{},"a_new_final":{},"revlogs_matched":{},"reviewed_cards":{},"fsrs_cards":{}}}"#,
         t0.elapsed().as_millis(),
         step1,
         step2,
         step3,
         step4,
         b_counts_after_dl.new_count,
-        a_counts_final.new_count
+        a_counts_final.new_count,
+        a_audit.total_revlogs,
+        a_audit.reviewed_cards_with_reps,
+        a_audit.cards_with_fsrs_data
     ))
 }
