@@ -14,3 +14,8 @@ Initial benchmarks (`R18`–`R20`): Total active `<=350 MiB`, App PSS `<=150 MiB
 | Networking + On-Demand Tailscale | `0 MiB` idle | `<=35 MiB` | `TBD (G4 HW)` | Inactive on battery; activated on demand (`R15`). |
 | OTA Updater (on-demand) | `0 MiB` idle | `<=20 MiB` | Ed25519 verified (`EXP-000017`) | Runs only on user-initiated update (`R22`). |
 | Kernel / DRM / Page Cache / Temp Peaks | `<=60 MiB` | `<=90 MiB` | `TBD (G4 HW)` | Measured separately from App PSS (`R06`). |
+
+## G3 Refinement Measured Updates (2026-12-13)
+- **Integrated `cosmic-text 0.12` TrueType UI (`EXP-000030`)**: `19.0 MiB` PSS (`20.4 MiB` VmHWM), `2.74 ms` render latency at `1024x768`, 5 threads.
+- **Integrated `libjpeg-turbo` `1/8` IDCT (`EXP-000031`)**: `8640x5227` high-entropy JPEG (`32.6 MiB` compressed) decoded in `352 ms` with `69.9 MiB` process `VmHWM` (down from `200.2 MiB` with `zune-jpeg`).
+- **Tailscale/Network Lifecycle (`crates/platform`)**: Policy-driven `NetworkLifecycleManager` (`OfflineOnly`, `OnDemand`, `AlwaysOnOnAc`) unit-tested; physical Wi-Fi/TUN energy measurements deferred to G4/G5.

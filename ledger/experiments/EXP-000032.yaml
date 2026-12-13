@@ -1,0 +1,13 @@
+id: EXP-000032
+timestamp: "2026-12-13T02:12:00Z"
+gate: "G3"
+title: "Deep semantic T06 two-client synchronization parity (FSRS stability/difficulty, due, ivl, queue, reps)"
+hypothesis: "Two independent ultrax clients syncing through local official Anki 26.11 anki-sync-server achieve exact card_schedules and revlog semantic parity."
+method: "Upgraded RevlogAudit with card_schedules (id, type, queue, due, ivl, reps, data FSRS JSON) and strict equality assertion in run_two_client_sync_test; executed against local 127.0.0.1:18080 anki-sync-server."
+expected: "Zero semantic mismatches across revlogs and card_schedules."
+actual: "PASSED: elapsed_ms=1835, revlogs_matched=5, reviewed_cards=5, fsrs_cards=5, exact card_schedules equality verified across Client A and Client B. Distinct from live AnkiWeb interoperability."
+status: "passed"
+agent: "execution-agent"
+kind: "experiment"
+requirements: ["R04", "R19"]
+started_utc: "2026-12-13T02:12:00Z"

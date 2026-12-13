@@ -1,0 +1,13 @@
+id: EXP-000033
+timestamp: "2026-12-13T02:12:00Z"
+gate: "G3"
+title: "Hardened read-only arrival inventory script dry-run and redaction check"
+hypothesis: "scripts/arrival_inventory_readonly.sh executes strictly read-only, captures TUN/PMIC/DRM/cpufreq telemetry, and redacts sensitive identifiers."
+method: "Executed bash scripts/arrival_inventory_readonly.sh /tmp/dryrun_inv.txt inside ultrax-dev:g1 and verified output structure and clean exit."
+expected: "Exit 0, read-only execution, DRM/TUN/PMIC/cpufreq sections present, temporary output removed."
+actual: "PASSED: Exit 0, 247 lines captured including /sys/class/drm modes and redaction filters; temporary file cleaned up."
+status: "passed"
+agent: "execution-agent"
+kind: "experiment"
+requirements: ["R14", "R27"]
+started_utc: "2026-12-13T02:12:00Z"

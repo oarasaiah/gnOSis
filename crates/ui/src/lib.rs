@@ -211,16 +211,86 @@ pub enum UiScreenState {
     Answer,
 }
 
+
+/// Real anti-aliased TrueType Unicode text rasterizer powered by `cosmic-text` (falls back cleanly if TTF absent).
+pub struct TrueTypeRenderer {
+    font_system: cosmic_text::FontSystem,
+    swash_cache: cosmic_text::SwashCache,
+    has_font: bool,
+}
+
+impl TrueTypeRenderer {
+    pub fn load_default() -> Self {
+        let mut font_system = cosmic_text::FontSystem::new();
+        let mut has_font = false;
+        for candidate in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ] {
+            if std::path::Path::new(candidate).exists()
+                && font_system.db_mut().load_font_file(candidate).is_ok()
+            {
+                has_font = true;
+                break;
+            }
+        }
+        Self {
+            font_system,
+            swash_cache: cosmic_text::SwashCache::new(),
+            has_font,
+        }
+    }
+
+    pub fn draw_text_into(
+        &mut self,
+        fb: &mut Framebuffer,
+        x: i32,
+        y: i32,
+        max_w: f32,
+        font_size: f32,
+        text: &str,
+        rgba: [u8; 4],
+    ) {
+        if !self.has_font {
+            fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
+            return;
+        }
+        use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping};
+        let metrics = Metrics::new(font_size, font_size * 1.35);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(&mut self.font_system, Some(max_w), Some(400.0));
+        buffer.set_text(
+            &mut self.font_system,
+            text,
+            Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+        );
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+        buffer.draw(&mut self.font_system, &mut self.swash_cache, color, |gx, gy, _w, _h, c| {
+            let px = x + gx;
+            let py = y + gy;
+            if px >= 0 && py >= 0 && (px as u32) < SCREEN_W && (py as u32) < SCREEN_H && c.a() > 0 {
+                fb.fill_rect_alpha(
+                    DirtyRect { x: px as u32, y: py as u32, w: 1, h: 1 },
+                    [c.r(), c.g(), c.b(), c.a()],
+                );
+            }
+        });
+    }
+}
+
 pub struct StudyUiPrototype {
     pub fb: Framebuffer,
     pub state: UiScreenState,
+    pub ttf: TrueTypeRenderer,
 }
 
 impl StudyUiPrototype {
     pub fn new() -> Self {
         let mut fb = Framebuffer::new();
         fb.fill_rect(DirtyRect::full_screen(), [18, 20, 26, 255]);
-        Self { fb, state: UiScreenState::DeckSelect }
+        Self { fb, state: UiScreenState::DeckSelect, ttf: TrueTypeRenderer::load_default() }
     }
 
     fn draw_chrome(&mut self, title: &str, status_right: &str, footer: &str) {
@@ -262,7 +332,7 @@ impl StudyUiPrototype {
         self.draw_chrome(deck_name, "FSRS | CLOCK OK", footer);
 
         let base_y = 72 - scroll_y;
-        self.fb.draw_text(40, base_y, 3, question_line, [240, 244, 252, 255]);
+        self.ttf.draw_text_into(&mut self.fb, 40, base_y, 944.0, 26.0, question_line, [240, 244, 252, 255]);
 
         if let Some((iw, ih, rgba)) = img {
             let img_x = ((SCREEN_W - iw) / 2) as i32;
@@ -288,7 +358,7 @@ impl StudyUiPrototype {
         if let Some(ans) = answer_line {
             let ans_y = base_y + 390;
             self.fb.fill_rect(DirtyRect { x: 32, y: ans_y.max(52) as u32, w: 960, h: 120 }, [30, 42, 36, 255]);
-            self.fb.draw_text(48, ans_y + 18, 3, ans, [160, 255, 190, 255]);
+            self.ttf.draw_text_into(&mut self.fb, 48, ans_y + 18, 920.0, 24.0, ans, [160, 255, 190, 255]);
             self.fb.draw_text(48, ans_y + 62, 2, "EXTRA: COLLAPSIBLE HINT EXPANDED", [190, 210, 230, 255]);
         }
 

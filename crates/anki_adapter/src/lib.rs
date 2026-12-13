@@ -28,6 +28,7 @@ pub struct RevlogAudit {
     pub ratings: Vec<(i64, i32)>,
     pub reviewed_cards_with_reps: usize,
     pub cards_with_fsrs_data: usize,
+    pub card_schedules: Vec<(i64, i32, i32, i64, i32, i32, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,11 +257,20 @@ impl StudyBackend {
         let cards_with_fsrs_data: i64 = db
             .query_row("SELECT COUNT(*) FROM cards WHERE data LIKE '%\"s\":%'", [], |r| r.get(0))
             .unwrap_or(0);
+        let mut cstmt = db
+            .prepare("SELECT id, type, queue, due, ivl, reps, data FROM cards WHERE reps > 0 ORDER BY id ASC")
+            .map_err(|e| format!("cards query failed: {e:?}"))?;
+        let card_schedules: Vec<(i64, i32, i32, i64, i32, i32, String)> = cstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .map_err(|e| format!("cards map failed: {e:?}"))?
+            .filter_map(|r| r.ok())
+            .collect();
         Ok(RevlogAudit {
             total_revlogs: ratings.len(),
             ratings,
             reviewed_cards_with_reps: reviewed_cards_with_reps as usize,
             cards_with_fsrs_data: cards_with_fsrs_data as usize,
+            card_schedules,
         })
     }
 

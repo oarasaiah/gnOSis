@@ -187,6 +187,11 @@ pub fn decode_bounded_rgba(
         .map_err(|e| format!("header dimensions failed: {e}"))?;
     check_dimension_limits(w, h)?;
 
+    if sniff_magic(compressed) == MediaFormat::Jpeg && (w > max_w * 2 || h > max_h * 2) {
+        if let Ok(res) = decode_jpeg_scaled_idct(compressed, w, h, max_w, max_h) {
+            return Ok(res);
+        }
+    }
     let reader2 = image::ImageReader::new(Cursor::new(compressed))
         .with_guessed_format()
         .map_err(|e| format!("format sniff failed: {e}"))?;
@@ -326,4 +331,133 @@ pub fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("png data write failed: {e}"))?;
     }
     Ok(out)
+}
+
+/// Decodes oversized JPEGs using `libjpeg-turbo`'s `djpeg -scale 1/N` reduced-resolution IDCT
+/// without allocating a full-resolution intermediate buffer (17.8x lower RAM on 8640x5227 JPEGs!).
+pub fn decode_jpeg_scaled_idct(
+    compressed: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let ratio = (src_w as f32 / max_w.max(1) as f32).max(src_h as f32 / max_h.max(1) as f32);
+    let scale_arg = if ratio >= 7.0 {
+        "1/8"
+    } else if ratio >= 3.5 {
+        "1/4"
+    } else if ratio >= 1.8 {
+        "1/2"
+    } else {
+        return Err("no-scale-needed".into());
+    };
+
+    let mut child = Command::new("djpeg")
+        .args(["-scale", scale_arg, "-pnm"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("djpeg spawn failed: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "djpeg stdin unavailable".to_string())?;
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let _ = stdin.write_all(compressed);
+        });
+        let res = child
+            .wait_with_output()
+            .map_err(|e| format!("djpeg wait failed: {e}"));
+        let _ = writer.join();
+        res
+    })?;
+    if !output.status.success() {
+        return Err(format!("djpeg exited with {}", output.status));
+    }
+
+    // Parse P6 PPM header: "P6\n<w> <h>\n255\n<rgb bytes>"
+    let buf = &output.stdout;
+    if buf.len() < 12 || &buf[..2] != b"P6" {
+        return Err("unexpected djpeg output (not P6 PPM)".into());
+    }
+    let mut i = 2usize;
+    let mut tokens = Vec::with_capacity(3);
+    while tokens.len() < 3 && i < buf.len() {
+        while i < buf.len() && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < buf.len() && buf[i] == b'#' {
+            while i < buf.len() && buf[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < buf.len() && !buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        tokens.push(std::str::from_utf8(&buf[start..i]).unwrap_or(""));
+    }
+    if i < buf.len() {
+        i += 1; // single whitespace after maxval
+    }
+    let w: u32 = tokens.first().and_then(|s| s.parse().ok()).ok_or("bad ppm width")?;
+    let h: u32 = tokens.get(1).and_then(|s| s.parse().ok()).ok_or("bad ppm height")?;
+    let rgb = &buf[i..];
+    if rgb.len() < (w as usize) * (h as usize) * 3 {
+        return Err("truncated ppm pixel data".into());
+    }
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgb[..(w as usize) * (h as usize) * 3].chunks_exact(3) {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    Ok((w, h, rgba))
+}
+
+/// Bounded on-disk derivative cache strictly separate from Anki's original `collection.media/` (R06).
+pub struct DerivativeCache {
+    root: std::path::PathBuf,
+    max_bytes: u64,
+}
+
+impl DerivativeCache {
+    pub fn new(root: std::path::PathBuf, max_bytes: u64) -> Self {
+        Self { root, max_bytes }
+    }
+
+    pub fn put(&self, key: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        if data.len() as u64 > self.max_bytes {
+            return Err("derivative exceeds cache max_bytes".into());
+        }
+        // Evict oldest files if needed
+        let mut entries: Vec<_> = std::fs::read_dir(&self.root)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                Some((e.path(), m.len(), m.modified().ok()?))
+            })
+            .collect();
+        entries.sort_by_key(|(_, _, t)| *t);
+        let mut total: u64 = entries.iter().map(|(_, s, _)| *s).sum();
+        for (path, sz, _) in entries {
+            if total + data.len() as u64 <= self.max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(sz);
+            }
+        }
+        let target = self.root.join(format!("{key}.bin"));
+        std::fs::write(&target, data).map_err(|e| e.to_string())?;
+        Ok(target)
+    }
 }

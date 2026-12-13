@@ -68,3 +68,100 @@ mod tests {
         assert_eq!(p.independent_rear_buttons, 4);
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkPolicy {
+    OfflineOnly,
+    OnDemandAutoStop { idle_timeout_secs: u64 },
+    KeepAliveOnExternalPower,
+    AlwaysOn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailscaleMode {
+    KernelTun,
+    UserspaceSocks5 { port: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetDaemonState {
+    Stopped,
+    Starting,
+    Connected,
+    Stopping,
+}
+
+pub struct NetworkLifecycleManager {
+    pub policy: NetworkPolicy,
+    pub tailscale_mode: TailscaleMode,
+    pub wifi_state: NetDaemonState,
+    pub tailscale_state: NetDaemonState,
+    pub activations: u64,
+}
+
+impl NetworkLifecycleManager {
+    pub fn new(policy: NetworkPolicy, tailscale_mode: TailscaleMode) -> Self {
+        Self {
+            policy,
+            tailscale_mode,
+            wifi_state: NetDaemonState::Stopped,
+            tailscale_state: NetDaemonState::Stopped,
+            activations: 0,
+        }
+    }
+
+    pub fn request_connectivity(&mut self, on_external_power: bool) -> Result<bool, String> {
+        match self.policy {
+            NetworkPolicy::OfflineOnly => Ok(false),
+            NetworkPolicy::OnDemandAutoStop { .. }
+            | NetworkPolicy::KeepAliveOnExternalPower
+            | NetworkPolicy::AlwaysOn => {
+                let _ = on_external_power;
+                if self.wifi_state == NetDaemonState::Stopped {
+                    self.wifi_state = NetDaemonState::Connected;
+                    self.tailscale_state = NetDaemonState::Connected;
+                    self.activations += 1;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn release_connectivity(&mut self, on_external_power: bool) {
+        match self.policy {
+            NetworkPolicy::OnDemandAutoStop { .. } => {
+                self.tailscale_state = NetDaemonState::Stopped;
+                self.wifi_state = NetDaemonState::Stopped;
+            }
+            NetworkPolicy::KeepAliveOnExternalPower if !on_external_power => {
+                self.tailscale_state = NetDaemonState::Stopped;
+                self.wifi_state = NetDaemonState::Stopped;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    #[test]
+    fn offline_policy_never_activates_and_ondemand_stops_on_battery() {
+        let mut off = NetworkLifecycleManager::new(NetworkPolicy::OfflineOnly, TailscaleMode::KernelTun);
+        assert!(!off.request_connectivity(false).unwrap());
+        assert_eq!(off.tailscale_state, NetDaemonState::Stopped);
+
+        let mut od = NetworkLifecycleManager::new(
+            NetworkPolicy::KeepAliveOnExternalPower,
+            TailscaleMode::UserspaceSocks5 { port: 1055 },
+        );
+        assert!(od.request_connectivity(false).unwrap());
+        assert_eq!(od.tailscale_state, NetDaemonState::Connected);
+        od.release_connectivity(false); // battery -> stops
+        assert_eq!(od.tailscale_state, NetDaemonState::Stopped);
+        assert!(od.request_connectivity(true).unwrap());
+        od.release_connectivity(true); // external power -> stays alive
+        assert_eq!(od.tailscale_state, NetDaemonState::Connected);
+    }
+}

@@ -1,0 +1,18 @@
+id: EXP-000030
+timestamp: "2026-12-13T02:05:00Z"
+gate: "G3"
+title: "Integrated cosmic-text 0.12 TrueType typography in ultrax-ui"
+hypothesis: "Replacing bitmap text with cosmic-text 0.12 + DejaVuSans.ttf delivers crisp scalable typography while keeping integrated PSS well below 30 MiB and frame render under 5 ms."
+method: "Compiled ultrax-launcher with cosmic-text 0.12 for x86_64 and aarch64-unknown-linux-gnu; ran --integrated-demo inside ultrax-dev:g1 and inspected 4 generated 1024x768 PNG screenshots."
+expected: "Render latency <5 ms, integrated PSS <30 MiB, readable anti-aliased TrueType text, ARM64 binary compatible with Debian 12 glibc 2.36."
+actual: "PASSED: total_ms=124, render_us=2741 (2.74 ms), pss_kib=19408 (19.0 MiB), rss_kib=20276, vm_hwm_kib=20352, threads=5. Visual inspection of 04_card_answer.png confirms crisp anti-aliased DejaVuSans TrueType rendering. ARM64 release binary is 27 MiB; readelf shows two WEAK GLIBC_2.39 symbols (runtime-optional fallback on glibc 2.36)."
+status: "passed"
+artifacts:
+  - "docs/screenshots/g3_cosmic_text/01_deck_select.png"
+  - "docs/screenshots/g3_cosmic_text/02_card_question.png"
+  - "docs/screenshots/g3_cosmic_text/03_card_scrolled.png"
+  - "docs/screenshots/g3_cosmic_text/04_card_answer.png"
+agent: "execution-agent"
+kind: "experiment"
+requirements: ["R07", "R18", "R23"]
+started_utc: "2026-12-13T02:05:00Z"

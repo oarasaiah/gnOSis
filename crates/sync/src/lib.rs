@@ -134,7 +134,7 @@ pub fn run_two_client_sync_test(
         b_audit = b.inspect_revlog_and_cards()?;
         b.close(50)?;
     }
-    if a_audit.total_revlogs != 5 || a_audit.ratings != b_audit.ratings {
+    if a_audit.total_revlogs != 5 || a_audit.ratings != b_audit.ratings || a_audit.card_schedules != b_audit.card_schedules {
         return Err(format!("revlog mismatch: A={:?} vs B={:?}", a_audit, b_audit));
     }
     if a_counts_final.new_count != 5 {

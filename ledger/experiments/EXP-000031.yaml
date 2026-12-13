@@ -1,0 +1,13 @@
+id: EXP-000031
+timestamp: "2026-12-13T02:11:00Z"
+gate: "G3"
+title: "Integrated libjpeg-turbo 1/8 scaled-IDCT decoding on 8640x5227 high-entropy JPEG"
+hypothesis: "Integrating libjpeg-turbo djpeg -scale 1/N into ultrax-media reduces integrated peak VmHWM and latency on 8640x5227 baseline JPEGs compared to zune-jpeg."
+method: "Generated 34.16 MB high-entropy 8640x5227 baseline JPEG via cjpeg -quality 85; ran ultrax-launcher --bench-media-file inside ultrax-dev:g1. Fixed initial stdin/stdout pipe deadlock using std::thread::scope concurrent writer."
+expected: "Decode <500 ms and peak VmHWM substantially below EXP-000028 zune-jpeg 200.2 MiB."
+actual: "PASSED: compressed_bytes=34157889, out=1080x654 (2.69 MiB RGBA), decode_ms=352 (2.14x faster than zune-jpeg 753 ms), vm_hwm_after_kib=71552 (69.9 MiB including 32.6 MiB compressed input buffer; 2.86x lower than zune-jpeg 200.2 MiB). Separate DerivativeCache added in ultrax-media."
+status: "passed"
+agent: "execution-agent"
+kind: "experiment"
+requirements: ["R08", "R18", "R24"]
+started_utc: "2026-12-13T02:11:00Z"
