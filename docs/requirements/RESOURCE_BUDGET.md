@@ -1,0 +1,16 @@
+# Integrated System Resource Budget (Target: 1 GB RAM R36 Ultra X)
+
+Initial benchmarks (`R18`–`R20`): Total active `<=350 MiB`, App PSS `<=150 MiB`, Idle OS `<=150 MiB` (initial targets, not stopping points).
+
+| Subsystem | Normal Budget | Worst-Case Peak | Current Measured (G2) | Status / Notes |
+|---|---:|---:|---|---|
+| Base OS (idle Linux + systemd + ALSA) | `<=100 MiB` | `150 MiB` | `TBD (G4 HW)` | Measure on physical R36 Ultra X at G4. |
+| Anki `26.11` Backend (`rslib` + SQLite) | `<=20 MiB` | `35 MiB` | **`10.1–13.9 MiB` PSS** (1 thread) | Measured across 10k FSRS reviews (`EXP-000009/10`). |
+| Software Framebuffer (`1024x768` RGBA) | `3.0 MiB` | `6.0 MiB` | **`3.00 MiB`** (`6.74 MiB` total UI PSS) | Single backing canvas + dirty rects (`EXP-000016`). |
+| Streaming Image Decode (`8640x5227` PNG) | `<=4 MiB` | `<=12 MiB` | **`+3.00 MiB` VmHWM** (`26 ms`) | Streaming `png 0.18` row-by-row (`EXP-000015`). |
+| Bounded Decoded Media Cache | `<=24 MiB` | `24 MiB` | Enforced (`BoundedByteCache`) | Strict byte-budget LRU eviction (`R06`). |
+| Renderer, Layout, Fonts, SVG & Sandbox JS | `<=35 MiB` | `<=55 MiB` | `ADR-0005` evaluated | Measure as `taffy`/`cosmic-text`/`resvg`/`rquickjs` integrate. |
+| Audio Playback (lazy decode) | `0 MiB` idle | `<=8 MiB` | `TBD (G2/G4)` | Unloaded when no audio playing. |
+| Networking + On-Demand Tailscale | `0 MiB` idle | `<=35 MiB` | `TBD (G4 HW)` | Inactive on battery; activated on demand (`R15`). |
+| OTA Updater (on-demand) | `0 MiB` idle | `<=20 MiB` | Ed25519 verified (`EXP-000017`) | Runs only on user-initiated update (`R22`). |
+| Kernel / DRM / Page Cache / Temp Peaks | `<=60 MiB` | `<=90 MiB` | `TBD (G4 HW)` | Measured separately from App PSS (`R06`). |

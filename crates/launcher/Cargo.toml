@@ -14,3 +14,4 @@ ultrax-platform = { path = "../platform" }
 ultrax-shared-study = { path = "../shared_study" }
 ultrax-storage = { path = "../storage" }
 ultrax-telemetry = { path = "../telemetry" }
+ultrax-ui = { path = "../ui" }

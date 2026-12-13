@@ -49,7 +49,7 @@ impl StudyBackend {
             .db()
             .query_row("SELECT MAX(id) FROM revlog", [], |r| r.get::<_, Option<i64>>(0))
         {
-            clock_guard.sync_durable_revlog_anchor(max_id_ms / 1000);
+            clock_guard.sync_durable_revlog_anchor(max_id_ms / 1000, None);
         }
 
         Ok(Self {

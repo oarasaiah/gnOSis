@@ -1,0 +1,4 @@
+# ADR-0006: Private NAS OTA Update & Atomic Rollback Architecture (`R22`, `R21`)
+- **Decision**: Separate `Application`, `OsRootfs`, and `KernelFirmware` artifact classes; sign manifests with Ed25519 (`ring 0.17.14`, zero new crypto deps) using a rotatable `TrustedKeyring`; enforce SHA-256 payload verification, `2× + 64 MiB` free-space margin, `anti_rollback_epoch` (allowing explicit user-authorized rollback), and `PendingFirstBoot -> ActiveConfirmed / AutomaticRollback` state machine.
+- **Data Separation**: `/data/study` (Anki collection, revlog, media, backups) lives strictly outside replaceable app/OS slots so rollbacks NEVER restore stale study data or lose reviews.
+- **Distribution**: Pull-only over private Tailscale/NAS HTTPS (no public NAS exposure). Final physical partition layout (A/B vs transactional rootfs + atomic app slots) deferred until stock 128 GB SD card and U-Boot `boot.ini` are characterized at Gate G4.

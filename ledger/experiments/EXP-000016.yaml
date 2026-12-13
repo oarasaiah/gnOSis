@@ -1,0 +1,38 @@
+id: EXP-000016
+kind: experiment
+started_utc: "2026-12-13T01:15:00Z"
+ended_utc: "2026-12-13T01:21:00Z"
+agent: ui
+issue: ISS-010
+requirements: [R02, R07, R19]
+gate: G2
+hypothesis: "Event-driven 1024x768 single-buffer dirty-rect framebuffer achieves sub-millisecond partial redraws and minimal idle wakeups."
+prior_entries: [EXP-000012]
+source_refs: []
+commit_before: "cce6afd"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, png 0.18.1, ring 0.17.14)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measurements recorded in ledger."
+actual: "3.00 MiB framebuffer, 6.74 MiB total PSS, 1 thread; question redraw p95=326 us, partial reveal redraw p95=195 us; 2-second blocking idle wait recorded 1 voluntary and 0 non-voluntary context switches."
+metrics: []
+artifacts:
+  - {path: "ledger/benchmarks/ui_framebuffer_baseline.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Zero new external crate bloat; ARM64 release binary remains 18 MiB with GLIBC_2.34."
+owner_approval_ref: "Owner G2 continued authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

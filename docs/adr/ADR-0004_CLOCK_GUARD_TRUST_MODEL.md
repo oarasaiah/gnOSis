@@ -1,0 +1,3 @@
+# ADR-0004: ClockGuard Trust Model & Checkpoint Policy (`R26`)
+- **Decision**: Default to `CheckpointPolicy::MinIntervalSecs(60)` + flush on clean close/suspend + dual-source Anki `revlog` anchor (`crates/clock_guard`), with explicit anomaly filtering for erroneous far-future synced revlog timestamps (`> reference_wall + 1 day` or `> local_floor + 365 days`) and manual/NTP recovery override (`apply_manual_or_ntp_recovery`).
+- **Rationale**: Cuts 10,000-review latency 2.43x (`p95: 9.88 -> 5.96 ms`) and saves 9,666 redundant `clock.ckpt` fsyncs while preserving monotonic clock safety across power loss AND guaranteeing an erroneous future synced timestamp can never permanently brick review recording.

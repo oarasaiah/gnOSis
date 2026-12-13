@@ -1,0 +1,12 @@
+id: ADR-0006
+kind: decision
+started_utc: "2026-12-13T01:15:00Z"
+ended_utc: "2026-12-13T01:21:00Z"
+agent: orchestrator
+requirements: [R11, R13, R21, R22]
+gate: G2
+title: "Private NAS Ed25519 OTA Update & Atomic Rollback Architecture"
+context: "Owner G2 engineering review requirements."
+decision: "Ed25519 signed manifests (ring 0.17) with key rotation, anti-rollback epoch, strict /data/study separation, pull-only NAS distribution."
+rationale: "Balances correctness, 5-year maintainability, zero unnecessary bloat, and bounded 1 GB RAM target."
+status: passed

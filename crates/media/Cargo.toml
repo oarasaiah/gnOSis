@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+png = "0.18"
+zune-jpeg = "0.5"

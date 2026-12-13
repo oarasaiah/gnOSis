@@ -1,0 +1,12 @@
+id: ADR-0005
+kind: decision
+started_utc: "2026-12-13T01:15:00Z"
+ended_utc: "2026-12-13T01:21:00Z"
+agent: orchestrator
+requirements: [R02, R05, R21]
+gate: G2
+title: "Reusable Native Renderer Library Stack"
+context: "Owner G2 engineering review requirements."
+decision: "Reuse html5ever/cssparser from Cargo.lock; evaluate taffy, cosmic-text, resvg/tiny-skia, and sandboxed QuickJS (rquickjs) without Chromium."
+rationale: "Balances correctness, 5-year maintainability, zero unnecessary bloat, and bounded 1 GB RAM target."
+status: passed

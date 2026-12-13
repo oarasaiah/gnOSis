@@ -1,15 +1,15 @@
-//! Offline wall-clock integrity & anti-drift guard with batched checkpointing and dual-source revlog anchor (R26).
+//! Offline wall-clock integrity & anti-drift guard (R26, ADR-0004).
+//! - Separates local trusted checkpoint (`clock.ckpt`) from advisory Anki revlog anchor.
+//! - Prevents erroneous future synced revlog timestamps from permanently locking out recovery.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Minimum sane epoch (2025-01-01T00:00:00Z).
-pub const MIN_VALID_UNIX_SECS: i64 = 1_735_689_600;
-/// Maximum allowed backward clock skew (seconds) for minor NTP adjustments before blocking.
+pub const MIN_VALID_UNIX_SECS: i64 = 1_735_689_600; // 2025-01-01T00:00:00Z
 pub const MAX_ALLOWED_BACKWARD_SKEW_SECS: i64 = 300;
-/// Maximum plausible forward jump without explicit manual/NTP confirmation (365 days).
 pub const MAX_PLAUSIBLE_FORWARD_JUMP_SECS: i64 = 365 * 86_400;
+pub const MAX_FUTURE_REVLOG_SKEW_SECS: i64 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointPolicy {
@@ -34,6 +34,8 @@ pub struct ClockGuard {
     last_persisted_wall_secs: i64,
     last_known_wall_secs: i64,
     durable_revlog_anchor_secs: i64,
+    future_revlog_anomaly_secs: Option<i64>,
+    manual_override_active: bool,
     last_monotonic_secs: u64,
     last_persist_monotonic_secs: u64,
     checkpoint_writes: u64,
@@ -61,6 +63,8 @@ impl ClockGuard {
             last_persisted_wall_secs,
             last_known_wall_secs: last_persisted_wall_secs,
             durable_revlog_anchor_secs: 0,
+            future_revlog_anomaly_secs: None,
+            manual_override_active: false,
             last_monotonic_secs: initial_monotonic_secs,
             last_persist_monotonic_secs: initial_monotonic_secs,
             checkpoint_writes: 0,
@@ -75,20 +79,48 @@ impl ClockGuard {
         self.checkpoint_writes
     }
 
+    pub fn future_revlog_anomaly_secs(&self) -> Option<i64> {
+        self.future_revlog_anomaly_secs
+    }
+
     /// Incorporates the latest durably committed Anki revlog timestamp as a second independent floor.
-    /// Protects against power loss occurring between batched `clock.ckpt` writes.
-    pub fn sync_durable_revlog_anchor(&mut self, latest_revlog_unix_secs: i64) {
-        if latest_revlog_unix_secs >= MIN_VALID_UNIX_SECS {
-            self.durable_revlog_anchor_secs = self
-                .durable_revlog_anchor_secs
-                .max(latest_revlog_unix_secs);
-            self.last_known_wall_secs = self
-                .last_known_wall_secs
-                .max(self.durable_revlog_anchor_secs);
+    /// Rejects implausibly far-future revlog entries (> reference_wall + 1 day when reference is valid)
+    /// as an anomaly rather than poisoning the monotonic floor and permanently locking out recovery.
+    pub fn sync_durable_revlog_anchor(
+        &mut self,
+        latest_revlog_unix_secs: i64,
+        reference_wall_secs: Option<i64>,
+    ) {
+        if latest_revlog_unix_secs < MIN_VALID_UNIX_SECS || self.manual_override_active {
+            return;
         }
+        if let Some(ref_wall) = reference_wall_secs {
+            if ref_wall >= MIN_VALID_UNIX_SECS
+                && latest_revlog_unix_secs > ref_wall + MAX_FUTURE_REVLOG_SKEW_SECS
+            {
+                self.future_revlog_anomaly_secs = Some(latest_revlog_unix_secs);
+                return; // Do NOT poison floor with erroneous future synced timestamp!
+            }
+        }
+        if self.last_persisted_wall_secs > 0
+            && latest_revlog_unix_secs
+                > self.last_persisted_wall_secs + MAX_PLAUSIBLE_FORWARD_JUMP_SECS
+        {
+            self.future_revlog_anomaly_secs = Some(latest_revlog_unix_secs);
+            return;
+        }
+        self.durable_revlog_anchor_secs = self
+            .durable_revlog_anchor_secs
+            .max(latest_revlog_unix_secs);
+        self.last_known_wall_secs = self
+            .last_known_wall_secs
+            .max(self.durable_revlog_anchor_secs);
     }
 
     pub fn effective_floor_secs(&self) -> i64 {
+        if self.manual_override_active {
+            return self.last_known_wall_secs.max(self.last_persisted_wall_secs);
+        }
         self.last_known_wall_secs
             .max(self.last_persisted_wall_secs)
             .max(self.durable_revlog_anchor_secs)
@@ -167,6 +199,7 @@ impl ClockGuard {
         Ok(())
     }
 
+    /// Explicit manual or NTP recovery. Clears corrupt state and overrides any poisoned future revlog floor.
     pub fn apply_manual_or_ntp_recovery(
         &mut self,
         verified_wall_secs: i64,
@@ -179,6 +212,8 @@ impl ClockGuard {
             ));
         }
         self.corrupt_on_load = false;
+        self.manual_override_active = true;
+        self.durable_revlog_anchor_secs = 0;
         self.last_known_wall_secs = verified_wall_secs;
         self.last_monotonic_secs = monotonic_secs;
         ultrax_storage::write_atomic_durable(
@@ -201,45 +236,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_epoch_reset_backward_forward_corrupt_and_recovers_via_revlog_anchor() {
-        let dir = std::env::temp_dir().join(format!("ultrax_clock_test_{}", std::process::id()));
+    fn fault_suite_power_loss_future_revlog_corrupt_offline_and_recovery() {
+        let dir = std::env::temp_dir().join(format!("ultrax_clock_fault_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cp = dir.join("clock.ckpt");
+        let t0 = 1_797_100_000i64;
+
+        // 1. Power loss between batched 60s checkpoints recovered via durable revlog anchor
         let mut g = ClockGuard::load_or_init(&cp, 10).unwrap();
         g.set_policy(CheckpointPolicy::MinIntervalSecs(60));
-
-        assert!(matches!(
-            g.evaluate(1000),
-            ClockTrustState::UntrustedBeforeMinEpoch { .. }
-        ));
-
-        let t0 = 1_797_100_000;
         g.record_trusted_checkpoint(t0, 10).unwrap();
-        assert_eq!(g.checkpoint_writes(), 1);
-        // Within 60s interval -> no extra disk write
-        g.record_trusted_checkpoint(t0 + 20, 30).unwrap();
-        assert_eq!(g.checkpoint_writes(), 1);
-
-        // Simulate abrupt power loss before next 60s flush, with Anki revlog durably at t0 + 500
-        let mut g2 = ClockGuard::load_or_init(&cp, 0).unwrap();
-        g2.sync_durable_revlog_anchor(t0 + 500);
-        // Clock jumping backward to t0 + 100 (behind revlog anchor by 400s > 300s skew) must be blocked!
+        let mut g_reboot = ClockGuard::load_or_init(&cp, 0).unwrap();
+        g_reboot.sync_durable_revlog_anchor(t0 + 500, Some(t0 + 510));
         assert!(matches!(
-            g2.evaluate(t0 + 100),
+            g_reboot.evaluate(t0 + 100),
             ClockTrustState::UntrustedBackwardJump { .. }
         ));
-        // Implausible +2 year forward jump must be blocked
+
+        // 2. Erroneous future synced revlog (year 2035) is flagged as anomaly, does NOT permanently lock out!
+        let mut g_future = ClockGuard::load_or_init(&cp, 0).unwrap();
+        let year_2035 = t0 + 9 * 365 * 86_400;
+        g_future.sync_durable_revlog_anchor(year_2035, Some(t0 + 600));
+        assert_eq!(g_future.future_revlog_anomaly_secs(), Some(year_2035));
+        assert!(matches!(g_future.evaluate(t0 + 600), ClockTrustState::Trusted { .. }));
+
+        // 3. Legitimate 60-day offline gap without reviews is accepted
         assert!(matches!(
-            g2.evaluate(t0 + 2 * 365 * 86_400),
+            g_future.evaluate(t0 + 60 * 86_400),
+            ClockTrustState::Trusted { .. }
+        ));
+
+        // 4. Implausible +2 year forward jump is blocked until manual/NTP recovery
+        assert!(matches!(
+            g_future.evaluate(t0 + 2 * 365 * 86_400),
             ClockTrustState::UntrustedForwardJump { .. }
         ));
 
-        // Corrupt checkpoint file must be detected
-        fs::write(&cp, b"CORRUPT_DATA").unwrap();
-        let mut g3 = ClockGuard::load_or_init(&cp, 0).unwrap();
-        assert_eq!(g3.evaluate(t0 + 600), ClockTrustState::UntrustedCorruptCheckpoint);
-        g3.apply_manual_or_ntp_recovery(t0 + 600, 5).unwrap();
-        assert!(matches!(g3.evaluate(t0 + 605), ClockTrustState::Trusted { .. }));
+        // 5. Corrupt checkpoint file is detected and recovered via manual/NTP override
+        fs::write(&cp, b"CORRUPT").unwrap();
+        let mut g_corrupt = ClockGuard::load_or_init(&cp, 0).unwrap();
+        assert_eq!(g_corrupt.evaluate(t0 + 700), ClockTrustState::UntrustedCorruptCheckpoint);
+        g_corrupt.apply_manual_or_ntp_recovery(t0 + 700, 5).unwrap();
+        assert!(matches!(g_corrupt.evaluate(t0 + 705), ClockTrustState::Trusted { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

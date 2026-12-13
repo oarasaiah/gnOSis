@@ -9,6 +9,7 @@ use ultrax_input::{InputMapper, KeyState, RawInputEvent, StudyAction};
 use ultrax_media::decode_bounded_rgba;
 use ultrax_platform::HardwareProfile;
 use ultrax_telemetry::{sample_proc_metrics, summarize_latencies_us};
+use ultrax_ui::StudyUiPrototype;
 
 fn run_self_check() {
     let profile = HardwareProfile::provisional_r36_ultra_x();
@@ -227,6 +228,67 @@ fn run_bench_media(dir: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+
+fn run_bench_media_file(path: PathBuf) -> Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let data = fs::read(&path).map_err(|e| e.to_string())?;
+    let before = sample_proc_metrics();
+    let t0 = Instant::now();
+    let dec = decode_bounded_rgba(&data, 1024, 768);
+    let ms = t0.elapsed().as_millis();
+    let after = sample_proc_metrics();
+    match dec {
+        Ok((w, h, buf)) => println!(
+            r#"{{"file":"{}","compressed_bytes":{},"status":"ok","out_w":{},"out_h":{},"out_rgba_bytes":{},"decode_ms":{},"vm_hwm_before_kib":{},"vm_hwm_after_kib":{},"delta_hwm_kib":{}}}"#,
+            name, data.len(), w, h, buf.len(), ms, before.vm_hwm_kib, after.vm_hwm_kib,
+            after.vm_hwm_kib.saturating_sub(before.vm_hwm_kib)
+        ),
+        Err(e) => println!(
+            r#"{{"file":"{}","compressed_bytes":{},"status":"rejected","error":"{}","decode_ms":{},"vm_hwm_after_kib":{}}}"#,
+            name, data.len(), e.replace('"', "'"), ms, after.vm_hwm_kib
+        ),
+    }
+    Ok(())
+}
+
+fn run_bench_ui() -> Result<(), String> {
+    let mut ui = StudyUiPrototype::new();
+    let _ = ui.fb.take_dirty();
+    let mut reveal_us = Vec::with_capacity(100);
+    let mut full_q_us = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let _ = ui.render_question();
+        full_q_us.push(t0.elapsed().as_micros() as u64);
+        let t1 = Instant::now();
+        let _ = ui.render_reveal();
+        reveal_us.push(t1.elapsed().as_micros() as u64);
+    }
+    // Measure actual 2-second blocking idle wait (channel recv_timeout)
+    let before_idle = sample_proc_metrics();
+    let (_tx, rx) = std::sync::mpsc::channel::<()>();
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    let after_idle = sample_proc_metrics();
+
+    let q_sum = summarize_latencies_us(&mut full_q_us);
+    let r_sum = summarize_latencies_us(&mut reveal_us);
+    println!(
+        r#"{{"mode":"bench-ui","arch":"{}","fb_bytes":{},"question_p50_us":{},"question_p95_us":{},"reveal_p50_us":{},"reveal_p95_us":{},"idle_2s_vol_ctxt_delta":{},"idle_2s_nonvol_ctxt_delta":{},"pss_kib":{},"vm_hwm_kib":{},"threads":{}}}"#,
+        env::consts::ARCH,
+        ui.fb.byte_len(),
+        q_sum.p50_us,
+        q_sum.p95_us,
+        r_sum.p50_us,
+        r_sum.p95_us,
+        after_idle.voluntary_ctxt_switches.saturating_sub(before_idle.voluntary_ctxt_switches),
+        after_idle.nonvoluntary_ctxt_switches.saturating_sub(before_idle.nonvoluntary_ctxt_switches),
+        after_idle.pss_kib,
+        after_idle.vm_hwm_kib,
+        after_idle.threads
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
@@ -244,6 +306,10 @@ fn main() {
             let policy = args.get(4).map(|s| s.as_str()).unwrap_or("interval60");
             run_soak(dir, count, policy)
         }
+        Some("--bench-media-file") => {
+            match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
+        }
+        Some("--bench-ui") => run_bench_ui(),
         Some("--bench-media") => {
             let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_media"));
             run_bench_media(dir)

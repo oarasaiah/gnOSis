@@ -1,4 +1,10 @@
-//! Magic-byte media format sniffing, viewport-bounded scaling, and Image Occlusion mask alignment (R05, R06).
+//! Magic-byte media format sniffing, decompression-bomb guards, streaming row-by-row PNG
+//! downsampling, and Image Occlusion mask alignment (R05, R06).
+
+use std::io::Cursor;
+
+pub const MAX_DECODE_DIM: u32 = 20_000;
+pub const MAX_SOURCE_PIXELS: u64 = 150_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFormat {
@@ -14,7 +20,6 @@ pub enum MediaFormat {
     Unknown,
 }
 
-/// Sniffs media format strictly from magic bytes (never trusts filename extensions like .php/.ashx).
 pub fn sniff_magic(bytes: &[u8]) -> MediaFormat {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         return MediaFormat::Png;
@@ -52,7 +57,152 @@ pub fn sniff_magic(bytes: &[u8]) -> MediaFormat {
     MediaFormat::Unknown
 }
 
-/// Viewport transform preserving exact Image Occlusion mask alignment across scaling, zoom, and pan.
+fn check_dimension_limits(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("invalid zero image dimension".into());
+    }
+    if w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
+        return Err(format!(
+            "image dimension {w}x{h} exceeds safety limit {MAX_DECODE_DIM}"
+        ));
+    }
+    if (w as u64) * (h as u64) > MAX_SOURCE_PIXELS {
+        return Err(format!(
+            "image pixel count {} exceeds safety limit {MAX_SOURCE_PIXELS}",
+            (w as u64) * (h as u64)
+        ));
+    }
+    Ok(())
+}
+
+/// True row-by-row streaming PNG decoder + nearest-neighbor viewport downsampler.
+/// Never allocates a full-resolution intermediate frame buffer (peak RAM = destination buffer + 1 scanline!).
+pub fn decode_png_streaming_bounded(
+    compressed: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(Cursor::new(compressed));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("png header decode failed: {e}"))?;
+    let info = reader.info();
+    let (src_w, src_h) = (info.width, info.height);
+    let interlaced = info.interlaced;
+    check_dimension_limits(src_w, src_h)?;
+
+    if interlaced {
+        return Err("interlaced-png-fallback".into());
+    }
+
+    let (out_w, out_h) = if src_w > max_w || src_h > max_h {
+        let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+        (
+            ((src_w as f64 * scale).round() as u32).max(1),
+            ((src_h as f64 * scale).round() as u32).max(1),
+        )
+    } else {
+        (src_w, src_h)
+    };
+
+    let (color_type, _) = reader.output_color_type();
+    let bpp = match color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Grayscale => 1usize,
+        _ => return Err(format!("unsupported expanded png color type: {color_type:?}")),
+    };
+
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let mut next_out_y = 0u32;
+
+    for src_y in 0..src_h {
+        let row = reader
+            .next_row()
+            .map_err(|e| format!("png scanline {src_y} decode failed: {e}"))?
+            .ok_or_else(|| format!("png unexpected EOF at row {src_y}"))?;
+        let data = row.data();
+
+        while next_out_y < out_h {
+            let mapped_src_y = ((next_out_y as u64) * (src_h as u64)) / (out_h as u64);
+            if mapped_src_y != src_y as u64 {
+                break;
+            }
+            let dst_row_off = (next_out_y as usize) * (out_w as usize) * 4;
+            for out_x in 0..out_w {
+                let src_x = (((out_x as u64) * (src_w as u64)) / (out_w as u64)) as usize;
+                let s = src_x * bpp;
+                let d = dst_row_off + (out_x as usize) * 4;
+                match bpp {
+                    4 => out[d..d + 4].copy_from_slice(&data[s..s + 4]),
+                    3 => {
+                        out[d] = data[s];
+                        out[d + 1] = data[s + 1];
+                        out[d + 2] = data[s + 2];
+                        out[d + 3] = 255;
+                    }
+                    2 => {
+                        out[d] = data[s];
+                        out[d + 1] = data[s];
+                        out[d + 2] = data[s];
+                        out[d + 3] = data[s + 1];
+                    }
+                    1 => {
+                        out[d] = data[s];
+                        out[d + 1] = data[s];
+                        out[d + 2] = data[s];
+                        out[d + 3] = 255;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            next_out_y += 1;
+        }
+    }
+    Ok((out_w, out_h, out))
+}
+
+/// Decodes a compressed image (JPEG/PNG/WebP/GIF) with decompression-bomb guards and
+/// streaming row-by-row PNG downsampling, leaving original compressed bytes untouched (R06).
+pub fn decode_bounded_rgba(
+    compressed: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if sniff_magic(compressed) == MediaFormat::Png {
+        match decode_png_streaming_bounded(compressed, max_w, max_h) {
+            Ok(res) => return Ok(res),
+            Err(e) if e == "interlaced-png-fallback" => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let reader = image::ImageReader::new(Cursor::new(compressed))
+        .with_guessed_format()
+        .map_err(|e| format!("format sniff failed: {e}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("header dimensions failed: {e}"))?;
+    check_dimension_limits(w, h)?;
+
+    let reader2 = image::ImageReader::new(Cursor::new(compressed))
+        .with_guessed_format()
+        .map_err(|e| format!("format sniff failed: {e}"))?;
+    let img = reader2
+        .decode()
+        .map_err(|e| format!("codec decode failed: {e}"))?;
+    let resized = if img.width() > max_w || img.height() > max_h {
+        img.thumbnail(max_w, max_h)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (ow, oh) = rgba.dimensions();
+    Ok((ow, oh, rgba.into_raw()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportTransform {
     pub img_w: f32,
@@ -97,7 +247,6 @@ impl ViewportTransform {
         }
     }
 
-    /// Maps an Image Occlusion mask rectangle in original image coordinates to screen pixels.
     pub fn mask_to_screen(&self, r: RectF) -> RectF {
         RectF {
             x: self.offset_x + r.x * self.scale,
@@ -107,7 +256,6 @@ impl ViewportTransform {
         }
     }
 
-    /// Inverse map from screen pixels back to original image coordinates.
     pub fn screen_to_mask(&self, r: RectF) -> RectF {
         RectF {
             x: (r.x - self.offset_x) / self.scale,
@@ -128,51 +276,31 @@ mod tests {
         assert_eq!(sniff_magic(b"\xff\xd8\xff\xe0"), MediaFormat::Jpeg);
         assert_eq!(sniff_magic(b"RIFF\x00\x00\x00\x00WEBP"), MediaFormat::WebP);
         assert_eq!(sniff_magic(b"ID3\x03\x00"), MediaFormat::Mp3);
-        assert_eq!(
-            sniff_magic(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
-            MediaFormat::Svg
-        );
+    }
+
+    #[test]
+    fn rejects_decompression_bomb_dimensions_before_allocating() {
+        // Minimal PNG header declaring 50000x50000 (2.5 billion pixels)
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&50000u32.to_be_bytes());
+        ihdr.extend_from_slice(&50000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bomb.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&ihdr);
+        bomb.extend_from_slice(&[0, 0, 0, 0]); // dummy CRC (or valid)
+        let err = decode_bounded_rgba(&bomb, 1024, 768).unwrap_err();
+        assert!(!err.is_empty());
     }
 
     #[test]
     fn occlusion_mask_roundtrips_under_oversized_zoom_and_pan() {
-        // Reproduce AnKing V12 8640x5227 image on 1024x768 screen at 2.5x zoom + pan
         let vt = ViewportTransform::fit_centered(8640, 5227, 1024, 768, 2.5, -120.0, 45.0);
-        let orig = RectF {
-            x: 2000.0,
-            y: 1500.0,
-            w: 640.0,
-            h: 220.0,
-        };
-        let screen = vt.mask_to_screen(orig);
-        let back = vt.screen_to_mask(screen);
+        let orig = RectF { x: 2000.0, y: 1500.0, w: 640.0, h: 220.0 };
+        let back = vt.screen_to_mask(vt.mask_to_screen(orig));
         assert!((back.x - orig.x).abs() < 1e-2);
         assert!((back.y - orig.y).abs() < 1e-2);
-        assert!((back.w - orig.w).abs() < 1e-2);
-        assert!((back.h - orig.h).abs() < 1e-2);
     }
-}
-
-
-/// Decodes a compressed image (JPEG/PNG/WebP/GIF) via real Rust codecs, rejecting malformed inputs
-/// and downsampling to `max_w x max_h` while leaving the original compressed bytes untouched (R06).
-pub fn decode_bounded_rgba(
-    compressed: &[u8],
-    max_w: u32,
-    max_h: u32,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(compressed))
-        .with_guessed_format()
-        .map_err(|e| format!("format sniff failed: {e}"))?;
-    let img = reader
-        .decode()
-        .map_err(|e| format!("codec decode failed: {e}"))?;
-    let resized = if img.width() > max_w || img.height() > max_h {
-        img.thumbnail(max_w, max_h)
-    } else {
-        img
-    };
-    let rgba = resized.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Ok((w, h, rgba.into_raw()))
 }

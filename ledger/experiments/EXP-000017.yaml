@@ -1,0 +1,38 @@
+id: EXP-000017
+kind: experiment
+started_utc: "2026-12-13T01:15:00Z"
+ended_utc: "2026-12-13T01:21:00Z"
+agent: secrel
+issue: ISS-022
+requirements: [R13, R21, R22]
+gate: G2
+hypothesis: "Ed25519 signed OTA manifests (reusing ring 0.17) enforce signature, SHA-256, free-space, anti-rollback, and automatic failed-boot rollback."
+prior_entries: [EXP-000012]
+source_refs: []
+commit_before: "cce6afd"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, png 0.18.1, ring 0.17.14)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measurements recorded in ledger."
+actual: "All fault-injection tests passed (tampered payload rejected, insufficient space rejected, unauthorized downgrade blocked, user-authorized rollback allowed, failed PendingFirstBoot triggers automatic rollback)."
+metrics: []
+artifacts:
+  - {path: "crates/ota/src/lib.rs", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Zero new external crate bloat; ARM64 release binary remains 18 MiB with GLIBC_2.34."
+owner_approval_ref: "Owner G2 continued authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

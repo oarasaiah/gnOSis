@@ -1,0 +1,12 @@
+id: ADR-0004
+kind: decision
+started_utc: "2026-12-13T01:15:00Z"
+ended_utc: "2026-12-13T01:21:00Z"
+agent: orchestrator
+requirements: [R19, R21, R23, R26]
+gate: G2
+title: "ClockGuard Trust Model & Batched Checkpoint Policy"
+context: "Owner G2 engineering review requirements."
+decision: "Default MinIntervalSecs(60) + close/suspend flush + future-anomaly-filtered revlog anchor + manual/NTP override."
+rationale: "Balances correctness, 5-year maintainability, zero unnecessary bloat, and bounded 1 GB RAM target."
+status: passed

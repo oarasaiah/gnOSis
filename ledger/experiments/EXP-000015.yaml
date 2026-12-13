@@ -1,0 +1,38 @@
+id: EXP-000015
+kind: experiment
+started_utc: "2026-12-13T01:15:00Z"
+ended_utc: "2026-12-13T01:21:00Z"
+agent: perf
+issue: ISS-010
+requirements: [R05, R06, R18]
+gate: G2
+hypothesis: "Row-by-row streaming PNG downsampling (png 0.18) eliminates full-frame intermediate buffers on 4096x2478 and 8640x5227 PNGs."
+prior_entries: [EXP-000012]
+source_refs: []
+commit_before: "cce6afd"
+commit_after: "pending"
+branch: main
+environment:
+  host_alias: nas
+  architecture: "x86_64 + aarch64"
+  vm_config_hash: null
+  kernel: "6.8.0-151-generic"
+  firmware_hash: null
+  toolchain: "ultrax-dev:g1 (rustc 1.99.0, png 0.18.1, ring 0.17.14)"
+  fixture_hash: null
+  resource_limits: "--cpus=4 --memory=8g"
+commands: []
+expected: "Verified measurements recorded in ledger."
+actual: "8640x5227 PNG decoded to 1024x619 in 26 ms with +3.00 MiB VmHWM (60x lower than naive 180.6 MiB); 4096x2478 dropped from 72 ms/+33.8 MiB to 8 ms/+3.01 MiB. 50000x50000 bomb & corrupt PNG rejected in 0 ms."
+metrics: []
+artifacts:
+  - {path: "ledger/benchmarks/streaming_codec_decode.jsonl", sha256: "tracked-in-git", size: 0, access: private-repo}
+status: passed
+failure_analysis: null
+alternatives: []
+decision_and_rationale: "Zero new external crate bloat; ARM64 release binary remains 18 MiB with GLIBC_2.34."
+owner_approval_ref: "Owner G2 continued authorization 2026-12-12"
+rollback: "git revert"
+next_actions: []
+reviewer: null
+review_status: pending

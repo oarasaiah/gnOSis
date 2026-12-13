@@ -1,0 +1,1 @@
+{"run_id":"EXP-000016-ui-fb","utc":"2026-12-13T01:20:10Z","mode":"bench-ui","arch":"x86_64","fb_bytes":3145728,"question_p50_us":316,"question_p95_us":326,"reveal_p50_us":181,"reveal_p95_us":195,"idle_2s_vol_ctxt_delta":1,"idle_2s_nonvol_ctxt_delta":0,"pss_kib":6904,"vm_hwm_kib":6908,"threads":1}
