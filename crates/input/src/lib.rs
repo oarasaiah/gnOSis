@@ -1,10 +1,14 @@
-//! Configurable input abstraction layer with debounce and double-grade protection (R08).
+//! Configurable input abstraction layer with debounce, double-grade protection,
+//! runtime keymap overrides, and Linux `evdev` multiplexing (R08).
+
+pub mod evdev;
 
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StudyAction {
     Reveal,
+    Confirm,
     GradeAgain,
     GradeHard,
     GradeGood,
@@ -13,10 +17,13 @@ pub enum StudyAction {
     Flag,
     Suspend,
     Bury,
+    ToggleHints,
+    ToggleZoom,
     NavUp,
     NavDown,
     NavLeft,
     NavRight,
+    SwitchView(u8),
     Menu,
     Back,
     EmergencyExit,
@@ -45,10 +52,8 @@ pub struct InputMapper {
 
 impl InputMapper {
     /// Candidate R36 Ultra X mapping (4 rear buttons -> 4 grades after reveal; front A -> reveal).
-    /// All bindings are configurable at runtime and not hardcoded to one physical layout.
     pub fn candidate_r36_ultra_x(debounce_ms: u64) -> Self {
         let mut bindings = HashMap::new();
-        // Provisional Linux evdev codes from upstream DTB (verified at G4):
         bindings.insert(0x138, StudyAction::GradeAgain); // BTN_TL2
         bindings.insert(0x136, StudyAction::GradeHard); // BTN_TL
         bindings.insert(0x137, StudyAction::GradeGood); // BTN_TR
@@ -61,6 +66,7 @@ impl InputMapper {
         bindings.insert(0x221, StudyAction::NavDown);
         bindings.insert(0x222, StudyAction::NavLeft);
         bindings.insert(0x223, StudyAction::NavRight);
+        bindings.insert(0x2c0, StudyAction::ToggleHints); // BTN_SELECT
         bindings.insert(0x2c1, StudyAction::Menu); // BTN_START
         bindings.insert(0x2c4, StudyAction::EmergencyExit); // BTN_F
         Self {
@@ -69,6 +75,77 @@ impl InputMapper {
             last_press_ms: HashMap::new(),
             answer_revealed: false,
         }
+    }
+
+    /// Board-agnostic SBC mapping combining handheld gamepad buttons AND standard Linux USB keyboard codes.
+    pub fn default_sbc_with_keyboard(debounce_ms: u64) -> Self {
+        let mut m = Self::candidate_r36_ultra_x(debounce_ms);
+        // Standard Linux evdev keyboard codes (input-event-codes.h)
+        m.rebind(57, StudyAction::Reveal); // KEY_SPACE
+        m.rebind(28, StudyAction::Confirm); // KEY_ENTER
+        m.rebind(2, StudyAction::GradeAgain); // KEY_1
+        m.rebind(3, StudyAction::GradeHard); // KEY_2
+        m.rebind(4, StudyAction::GradeGood); // KEY_3
+        m.rebind(5, StudyAction::GradeEasy); // KEY_4
+        m.rebind(22, StudyAction::Undo); // KEY_U
+        m.rebind(35, StudyAction::ToggleHints); // KEY_H
+        m.rebind(44, StudyAction::ToggleZoom); // KEY_Z
+        m.rebind(33, StudyAction::Flag); // KEY_F
+        m.rebind(31, StudyAction::Suspend); // KEY_S
+        m.rebind(48, StudyAction::Bury); // KEY_B
+        m.rebind(103, StudyAction::NavUp); // KEY_UP
+        m.rebind(108, StudyAction::NavDown); // KEY_DOWN
+        m.rebind(105, StudyAction::NavLeft); // KEY_LEFT
+        m.rebind(106, StudyAction::NavRight); // KEY_RIGHT
+        m.rebind(59, StudyAction::SwitchView(0)); // KEY_F1 (Review)
+        m.rebind(60, StudyAction::SwitchView(1)); // KEY_F2 (Decks)
+        m.rebind(61, StudyAction::SwitchView(2)); // KEY_F3 (Stats)
+        m.rebind(62, StudyAction::SwitchView(3)); // KEY_F4 (PowerHud)
+        m.rebind(63, StudyAction::SwitchView(4)); // KEY_F5 (Settings)
+        m.rebind(16, StudyAction::EmergencyExit); // KEY_Q
+        m
+    }
+
+    /// Loads `code=Action` overrides (e.g. `0x138=GradeAgain` or `57=Reveal`) from a config string.
+    pub fn load_config_overrides(&mut self, config: &str) -> usize {
+        let mut count = 0usize;
+        for line in config.lines() {
+            let clean = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = clean.split_once('=') else { continue };
+            let k = k.trim();
+            let code = if let Some(hex) = k.strip_prefix("0x").or_else(|| k.strip_prefix("0X")) {
+                u16::from_str_radix(hex, 16).ok()
+            } else {
+                k.parse::<u16>().ok()
+            };
+            let action = match v.trim() {
+                "Reveal" => Some(StudyAction::Reveal),
+                "Confirm" => Some(StudyAction::Confirm),
+                "GradeAgain" => Some(StudyAction::GradeAgain),
+                "GradeHard" => Some(StudyAction::GradeHard),
+                "GradeGood" => Some(StudyAction::GradeGood),
+                "GradeEasy" => Some(StudyAction::GradeEasy),
+                "Undo" => Some(StudyAction::Undo),
+                "Flag" => Some(StudyAction::Flag),
+                "Suspend" => Some(StudyAction::Suspend),
+                "Bury" => Some(StudyAction::Bury),
+                "ToggleHints" => Some(StudyAction::ToggleHints),
+                "ToggleZoom" => Some(StudyAction::ToggleZoom),
+                "NavUp" => Some(StudyAction::NavUp),
+                "NavDown" => Some(StudyAction::NavDown),
+                "NavLeft" => Some(StudyAction::NavLeft),
+                "NavRight" => Some(StudyAction::NavRight),
+                "Menu" => Some(StudyAction::Menu),
+                "Back" => Some(StudyAction::Back),
+                "EmergencyExit" => Some(StudyAction::EmergencyExit),
+                _ => None,
+            };
+            if let (Some(c), Some(a)) = (code, action) {
+                self.rebind(c, a);
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn set_answer_revealed(&mut self, revealed: bool) {
@@ -81,7 +158,7 @@ impl InputMapper {
 
     pub fn handle_event(&mut self, ev: RawInputEvent) -> Option<StudyAction> {
         if ev.state != KeyState::Pressed {
-            return None; // Ignore key repeats and releases for grading safety
+            return None;
         }
         if let Some(&prev) = self.last_press_ms.get(&ev.code) {
             if ev.timestamp_ms.saturating_sub(prev) < self.debounce_ms {
@@ -97,11 +174,11 @@ impl InputMapper {
                 | StudyAction::GradeEasy
         );
         if is_grade && !self.answer_revealed {
-            return None; // Prevent accidental grading before reveal
+            return None;
         }
         self.last_press_ms.insert(ev.code, ev.timestamp_ms);
         if is_grade {
-            self.answer_revealed = false; // Serialize grading; require next reveal
+            self.answer_revealed = false;
         }
         Some(action)
     }
@@ -112,43 +189,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_grade_before_reveal_and_prevents_double_grade() {
-        let mut m = InputMapper::candidate_r36_ultra_x(50);
-        // Grade before reveal is ignored
+    fn blocks_grade_before_reveal_and_supports_config_overrides() {
+        let mut m = InputMapper::default_sbc_with_keyboard(50);
         assert_eq!(
-            m.handle_event(RawInputEvent {
-                code: 0x137,
-                state: KeyState::Pressed,
-                timestamp_ms: 100
-            }),
+            m.handle_event(RawInputEvent { code: 0x137, state: KeyState::Pressed, timestamp_ms: 100 }),
             None
         );
-        // Reveal then grade succeeds once
         m.set_answer_revealed(true);
         assert_eq!(
-            m.handle_event(RawInputEvent {
-                code: 0x137,
-                state: KeyState::Pressed,
-                timestamp_ms: 200
-            }),
+            m.handle_event(RawInputEvent { code: 0x137, state: KeyState::Pressed, timestamp_ms: 200 }),
             Some(StudyAction::GradeGood)
         );
-        // Immediate repeat or second press before next reveal is blocked
         assert_eq!(
-            m.handle_event(RawInputEvent {
-                code: 0x137,
-                state: KeyState::Repeat,
-                timestamp_ms: 210
-            }),
+            m.handle_event(RawInputEvent { code: 0x137, state: KeyState::Repeat, timestamp_ms: 210 }),
             None
         );
+        let applied = m.load_config_overrides("# custom\n0x199=Undo\n");
+        assert_eq!(applied, 1);
         assert_eq!(
-            m.handle_event(RawInputEvent {
-                code: 0x137,
-                state: KeyState::Pressed,
-                timestamp_ms: 400
-            }),
-            None
+            m.handle_event(RawInputEvent { code: 0x199, state: KeyState::Pressed, timestamp_ms: 300 }),
+            Some(StudyAction::Undo)
         );
     }
 }

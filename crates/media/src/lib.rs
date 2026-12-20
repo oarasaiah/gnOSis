@@ -1,6 +1,8 @@
 //! Magic-byte media format sniffing, decompression-bomb guards, streaming row-by-row PNG
 //! downsampling, and Image Occlusion mask alignment (R05, R06).
 
+pub mod audio;
+
 use std::io::Cursor;
 
 pub const MAX_DECODE_DIM: u32 = 20_000;

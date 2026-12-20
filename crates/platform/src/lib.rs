@@ -1,5 +1,7 @@
 //! Hardware abstraction, board-agnostic Linux SBC auto-detection, and configurable power/network profiles (R24, R15).
 
+pub mod power;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

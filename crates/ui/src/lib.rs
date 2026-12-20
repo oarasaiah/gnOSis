@@ -1,6 +1,8 @@
 //! Board-agnostic software framebuffer UI with `cosmic-text` TrueType rendering,
 //! Porter-Duff alpha compositing, measured layout, bounded media caching, and PNG export (R02, R05, R07).
 
+pub mod fbdev;
+
 use std::path::Path;
 
 use ultrax_media::encode_rgba_png;

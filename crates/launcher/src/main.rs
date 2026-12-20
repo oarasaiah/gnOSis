@@ -301,11 +301,94 @@ fn run_interactive(col_dir: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Real event-driven Linux SBC handheld loop: `/dev/fb0` + `/dev/input/event*` `poll(2)` + RAM-buffered telemetry.
+fn run_handheld(
+    col_dir: PathBuf,
+    fb_path: PathBuf,
+    telemetry_log: Option<PathBuf>,
+    keymap_path: Option<PathBuf>,
+) -> Result<(), String> {
+    use ultrax_input::evdev::EvdevMultiplexer;
+    use ultrax_ui::fbdev::{DisplayPresenter, FbdevPresenter};
+
+    let mut presenter = FbdevPresenter::open(&fb_path)?;
+    let mut app = app::StudyApp::open_with_size(
+        &col_dir,
+        Box::new(ultrax_anki_adapter::SystemStudyClock::new()),
+        presenter.width(),
+        presenter.height(),
+    )?;
+    presenter.present(&mut app.fb)?;
+
+    let mut evdev = EvdevMultiplexer::open_all()?;
+    let mut mapper = InputMapper::default_sbc_with_keyboard(50);
+    if let Some(kp) = keymap_path {
+        if let Ok(cfg) = std::fs::read_to_string(&kp) {
+            let _ = mapper.load_config_overrides(&cfg);
+        }
+    }
+
+    let mut logger = telemetry_log.map(|p| ultrax_telemetry::TelemetryLogger::new(p, 30));
+    if let Some(l) = &mut logger {
+        let _ = l.record(&ultrax_telemetry::sample_system_telemetry());
+    }
+
+    let mut running = true;
+    while running {
+        let events = evdev.poll_events(1000)?;
+        for ev in events {
+            mapper.set_answer_revealed(app.revealed);
+            let Some(act) = mapper.handle_event(ev) else { continue };
+            let app_act = match act {
+                StudyAction::EmergencyExit => {
+                    running = false;
+                    break;
+                }
+                StudyAction::Reveal => Some(app::AppAction::Reveal),
+                StudyAction::Confirm => Some(app::AppAction::Confirm),
+                StudyAction::GradeAgain => Some(app::AppAction::Grade(StudyGrade::Again)),
+                StudyAction::GradeHard => Some(app::AppAction::Grade(StudyGrade::Hard)),
+                StudyAction::GradeGood => Some(app::AppAction::Grade(StudyGrade::Good)),
+                StudyAction::GradeEasy => Some(app::AppAction::Grade(StudyGrade::Easy)),
+                StudyAction::Undo => Some(app::AppAction::Undo),
+                StudyAction::Flag => Some(app::AppAction::Flag(1)),
+                StudyAction::Suspend => Some(app::AppAction::Suspend),
+                StudyAction::Bury => Some(app::AppAction::Bury),
+                StudyAction::ToggleHints => Some(app::AppAction::ToggleHints),
+                StudyAction::ToggleZoom => Some(app::AppAction::ToggleZoom),
+                StudyAction::NavUp => Some(app::AppAction::NavUp),
+                StudyAction::NavDown => Some(app::AppAction::NavDown),
+                StudyAction::NavLeft => Some(app::AppAction::PanLeft),
+                StudyAction::NavRight => Some(app::AppAction::PanRight),
+                StudyAction::Menu => Some(app::AppAction::SwitchActivity(app::Activity::DeckSelect)),
+                StudyAction::Back => Some(app::AppAction::SwitchActivity(app::Activity::AnkiReview)),
+                StudyAction::SwitchView(0) => Some(app::AppAction::SwitchActivity(app::Activity::AnkiReview)),
+                StudyAction::SwitchView(1) => Some(app::AppAction::SwitchActivity(app::Activity::DeckSelect)),
+                StudyAction::SwitchView(2) => Some(app::AppAction::SwitchActivity(app::Activity::Stats)),
+                StudyAction::SwitchView(3) => Some(app::AppAction::SwitchActivity(app::Activity::PowerHud)),
+                StudyAction::SwitchView(_) => Some(app::AppAction::SwitchActivity(app::Activity::Settings)),
+            };
+            if let Some(a) = app_act {
+                let _ = app.handle_action(a);
+                presenter.present(&mut app.fb)?;
+                if let Some(l) = &mut logger {
+                    let _ = l.record(&ultrax_telemetry::sample_system_telemetry());
+                }
+            }
+        }
+    }
+    if let Some(l) = &mut logger {
+        let _ = l.flush();
+    }
+    app.close()
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
         Some("--help") | Some("-h") => {
-            println!("ultrax-launcher — Native Rust Study OS\n\nUsage:\n  --self-check\n  --interactive <col_dir>\n  --web-preview [port] [col_dir] [--seed-demo]\n  --gui-preview <col_dir>   (requires --features desktop-preview)\n  --run-e2e-corpus [shot_dir]\n  --vertical-slice [dir]\n  --soak [dir] [count] [every|interval60|close-only]\n  --test-local-sync <endpoint> <user> <pass> [dir_a] [dir_b]\n  --bench-media [dir] | --bench-media-file <path> | --bench-jpeg-compare <path>\n  --bench-typography | --bench-progressive-derivative <path> | --bench-long-session [dir]");
+            println!("ultrax-launcher — Native Rust Study OS\n\nUsage:\n  --self-check\n  --handheld <col_dir> [--fb /dev/fb0] [--telemetry-log <path>] [--keymap <path>]\n  --interactive <col_dir>\n  --web-preview [port] [col_dir] [--seed-demo]\n  --gui-preview <col_dir>   (requires --features desktop-preview)\n  --run-e2e-corpus [shot_dir]\n  --vertical-slice [dir]\n  --soak [dir] [count] [every|interval60|close-only]\n  --test-local-sync <endpoint> <user> <pass> [dir_a] [dir_b]\n  --bench-media [dir] | --bench-media-file <path> | --bench-jpeg-compare <path>\n  --bench-typography | --bench-progressive-derivative <path> | --bench-long-session [dir]");
             Ok(())
         }
         None | Some("--self-check") => {
@@ -325,6 +408,24 @@ fn main() {
         Some("--bench-media-file") => {
             match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
         }
+        Some("--handheld") => match args.get(2).map(PathBuf::from) {
+            Some(col_dir) => {
+                let mut fb = PathBuf::from("/dev/fb0");
+                let mut tlog = None;
+                let mut kmap = None;
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--fb" if i + 1 < args.len() => { fb = PathBuf::from(&args[i + 1]); i += 2; }
+                        "--telemetry-log" if i + 1 < args.len() => { tlog = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                        "--keymap" if i + 1 < args.len() => { kmap = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                        _ => { i += 1; }
+                    }
+                }
+                run_handheld(col_dir, fb, tlog, kmap)
+            }
+            None => Err("usage: --handheld <col_dir> [--fb /dev/fb0] [--telemetry-log <path>] [--keymap <path>]".into()),
+        },
         Some("--interactive") => {
             let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_interactive"));
             run_interactive(w)

@@ -89,8 +89,18 @@ pub struct StudyApp {
 }
 
 impl StudyApp {
-    /// Opens a real or disposable Anki collection without ever auto-seeding it.
+    /// Opens a real or disposable Anki collection at default 1024x768 without ever auto-seeding it.
     pub fn open(col_dir: &Path, clock: Box<dyn StudyClock>) -> Result<Self, String> {
+        Self::open_with_size(col_dir, clock, 1024, 768)
+    }
+
+    /// Opens a real or disposable Anki collection sized to any Linux SBC framebuffer `(width, height)`.
+    pub fn open_with_size(
+        col_dir: &Path,
+        clock: Box<dyn StudyClock>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
         let col_path = col_dir.join("collection.anki2");
         let ckpt_path = col_dir.join("clock.ckpt");
         let media_dir = col_dir.join("collection.media");
@@ -134,7 +144,7 @@ impl StudyApp {
             latencies_us: Vec::new(),
             review_start: Instant::now(),
             last_telemetry: sample_system_telemetry(),
-            fb: Framebuffer::new(),
+            fb: Framebuffer::with_size(width, height),
             tt: TrueTypeRenderer::load_default(),
         };
         app.rebuild_cached_doc();

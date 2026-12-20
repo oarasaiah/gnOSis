@@ -1,0 +1,196 @@
+//! Real Linux sysfs hardware power controls: backlight, CPU governor, LED kill-switch,
+//! Wi-Fi rfkill soft-block, and safe suspend-to-RAM (R07, R15).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::PowerProfile;
+
+pub struct SysfsPowerControl {
+    sys_root: PathBuf,
+}
+
+impl SysfsPowerControl {
+    pub fn system_default() -> Self {
+        Self {
+            sys_root: PathBuf::from("/sys"),
+        }
+    }
+
+    pub fn with_sys_root(sys_root: PathBuf) -> Self {
+        Self { sys_root }
+    }
+
+    fn first_backlight_dir(&self) -> Result<PathBuf, String> {
+        let bl = self.sys_root.join("class/backlight");
+        let rd = fs::read_dir(&bl).map_err(|e| format!("read {}: {e}", bl.display()))?;
+        rd.flatten()
+            .next()
+            .map(|e| e.path())
+            .ok_or_else(|| "no backlight device found in sysfs".into())
+    }
+
+    pub fn get_backlight_pct(&self) -> Result<u8, String> {
+        let dir = self.first_backlight_dir()?;
+        let cur: u32 = fs::read_to_string(dir.join("brightness"))
+            .map_err(|e| e.to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid brightness".to_string())?;
+        let max: u32 = fs::read_to_string(dir.join("max_brightness"))
+            .map_err(|e| e.to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid max_brightness".to_string())?;
+        if max == 0 {
+            return Ok(100);
+        }
+        Ok(((cur as u64 * 100) / max as u64).min(100) as u8)
+    }
+
+    /// Sets backlight percentage clamped to `5..=100%` so the screen is never accidentally blinded.
+    pub fn set_backlight_pct(&self, pct: u8) -> Result<(), String> {
+        let dir = self.first_backlight_dir()?;
+        let max: u32 = fs::read_to_string(dir.join("max_brightness"))
+            .map_err(|e| e.to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid max_brightness".to_string())?;
+        let safe_pct = pct.clamp(5, 100) as u64;
+        let raw = ((max as u64 * safe_pct) / 100).max(1).min(max as u64);
+        fs::write(dir.join("brightness"), raw.to_string())
+            .map_err(|e| format!("write brightness: {e}"))
+    }
+
+    pub fn set_cpu_governor(&self, governor: &str) -> Result<usize, String> {
+        let cpu_root = self.sys_root.join("devices/system/cpu");
+        let rd = fs::read_dir(&cpu_root).map_err(|e| format!("read {}: {e}", cpu_root.display()))?;
+        let mut updated = 0usize;
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("cpu") && name[3..].chars().all(|c| c.is_ascii_digit()) {
+                let gov_path = ent.path().join("cpufreq/scaling_governor");
+                if gov_path.exists() {
+                    fs::write(&gov_path, governor)
+                        .map_err(|e| format!("write {}: {e}", gov_path.display()))?;
+                    updated += 1;
+                }
+            }
+        }
+        if updated == 0 {
+            return Err("no cpufreq scaling_governor nodes found".into());
+        }
+        Ok(updated)
+    }
+
+    pub fn apply_power_profile(&self, profile: PowerProfile) -> Result<String, String> {
+        let avail_path = self
+            .sys_root
+            .join("devices/system/cpu/cpu0/cpufreq/scaling_available_governors");
+        let avail = fs::read_to_string(&avail_path).unwrap_or_default();
+        let candidates: &[&str] = match profile {
+            PowerProfile::BatterySaving => &["powersave", "conservative", "schedutil", "ondemand"],
+            PowerProfile::Balanced | PowerProfile::ExternalPower | PowerProfile::Custom => {
+                &["schedutil", "ondemand", "interactive", "conservative"]
+            }
+            PowerProfile::Performance => &["performance", "schedutil", "ondemand"],
+        };
+        let chosen = candidates
+            .iter()
+            .find(|g| avail.split_whitespace().any(|a| a == **g))
+            .copied()
+            .unwrap_or(candidates[0]);
+        self.set_cpu_governor(chosen)?;
+        Ok(chosen.to_string())
+    }
+
+    /// Writes `0` to all `/sys/class/leds/*/brightness` nodes (disables distracting/power-draining LEDs).
+    pub fn set_all_leds_off(&self) -> Result<usize, String> {
+        let leds_dir = self.sys_root.join("class/leds");
+        if !leds_dir.exists() {
+            return Ok(0);
+        }
+        let mut off_count = 0usize;
+        for ent in fs::read_dir(&leds_dir).map_err(|e| e.to_string())?.flatten() {
+            let b = ent.path().join("brightness");
+            if b.exists() && fs::write(&b, "0").is_ok() {
+                off_count += 1;
+            }
+        }
+        Ok(off_count)
+    }
+
+    /// Soft-blocks or unblocks all WLAN rfkill switches in `/sys/class/rfkill/rfkill*`.
+    pub fn set_wifi_soft_block(&self, blocked: bool) -> Result<usize, String> {
+        let rf_dir = self.sys_root.join("class/rfkill");
+        if !rf_dir.exists() {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        for ent in fs::read_dir(&rf_dir).map_err(|e| e.to_string())?.flatten() {
+            let p = ent.path();
+            let rtype = fs::read_to_string(p.join("type")).unwrap_or_default();
+            if rtype.trim().eq_ignore_ascii_case("wlan") {
+                fs::write(p.join("soft"), if blocked { "1" } else { "0" })
+                    .map_err(|e| format!("write rfkill soft: {e}"))?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn suspend_to_ram(&self) -> Result<(), String> {
+        let state = Path::new(&self.sys_root).join("power/state");
+        fs::write(&state, "mem").map_err(|e| format!("suspend_to_ram: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysfs_power_control_backlight_governor_leds_and_rfkill() {
+        let root = std::env::temp_dir().join(format!("ultrax_sysfs_pwr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Mock backlight
+        let bl = root.join("class/backlight/backlight");
+        fs::create_dir_all(&bl).unwrap();
+        fs::write(bl.join("max_brightness"), "255").unwrap();
+        fs::write(bl.join("brightness"), "128").unwrap();
+
+        // Mock cpufreq
+        let cpu0 = root.join("devices/system/cpu/cpu0/cpufreq");
+        fs::create_dir_all(&cpu0).unwrap();
+        fs::write(cpu0.join("scaling_available_governors"), "conservative ondemand powersave performance").unwrap();
+        fs::write(cpu0.join("scaling_governor"), "performance").unwrap();
+
+        // Mock LED & rfkill
+        let led = root.join("class/leds/joystick_rgb");
+        fs::create_dir_all(&led).unwrap();
+        fs::write(led.join("brightness"), "255").unwrap();
+
+        let rf = root.join("class/rfkill/rfkill0");
+        fs::create_dir_all(&rf).unwrap();
+        fs::write(rf.join("type"), "wlan\n").unwrap();
+        fs::write(rf.join("soft"), "0\n").unwrap();
+
+        let ctrl = SysfsPowerControl::with_sys_root(root.clone());
+        assert_eq!(ctrl.get_backlight_pct().unwrap(), 50);
+        ctrl.set_backlight_pct(0).unwrap(); // clamped to 5%
+        assert!(ctrl.get_backlight_pct().unwrap() >= 4);
+
+        let chosen = ctrl.apply_power_profile(PowerProfile::BatterySaving).unwrap();
+        assert_eq!(chosen, "powersave");
+        assert_eq!(fs::read_to_string(cpu0.join("scaling_governor")).unwrap(), "powersave");
+
+        assert_eq!(ctrl.set_all_leds_off().unwrap(), 1);
+        assert_eq!(fs::read_to_string(led.join("brightness")).unwrap(), "0");
+
+        assert_eq!(ctrl.set_wifi_soft_block(true).unwrap(), 1);
+        assert_eq!(fs::read_to_string(rf.join("soft")).unwrap(), "1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
