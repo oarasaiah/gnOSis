@@ -1,0 +1,279 @@
+//! Canonical StudyOS Light ("Warm Paper") and Dark ("Low-Glare Charcoal") design tokens
+//! ported directly from `assets/design/tokens.json`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Light => "Warm Paper",
+            ThemeMode::Dark => "Charcoal",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextScale {
+    Small,
+    Default,
+    Large,
+}
+
+impl TextScale {
+    pub fn factor(self) -> f32 {
+        match self {
+            TextScale::Small => 1.0,
+            TextScale::Default => 1.15,
+            TextScale::Large => 1.30,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextScale::Small => "Small (100%)",
+            TextScale::Default => "Default (115%)",
+            TextScale::Large => "Large (130%)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            TextScale::Small => TextScale::Default,
+            TextScale::Default => TextScale::Large,
+            TextScale::Large => TextScale::Small,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionPolicy {
+    Standard,
+    Reduced,
+    Off,
+}
+
+impl MotionPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            MotionPolicy::Standard => "Standard",
+            MotionPolicy::Reduced => "Reduced",
+            MotionPolicy::Off => "Off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            MotionPolicy::Standard => MotionPolicy::Reduced,
+            MotionPolicy::Reduced => MotionPolicy::Off,
+            MotionPolicy::Off => MotionPolicy::Standard,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeRole {
+    Heading,
+    Prompt,
+    Body,
+    Row,
+    Label,
+    Meta,
+    Cap,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TypeMetrics {
+    pub px: f32,
+    pub line_h: f32,
+    pub weight: u16,
+}
+
+impl TypeMetrics {
+    pub fn for_role(role: TypeRole, scale: TextScale) -> Self {
+        let (base_px, base_line, weight) = match role {
+            TypeRole::Heading => (40.0, 48.0, 600),
+            TypeRole::Prompt => (30.0, 44.0, 400),
+            TypeRole::Body => (28.0, 40.0, 400),
+            TypeRole::Row => (26.0, 36.0, 400),
+            TypeRole::Label => (22.0, 28.0, 600),
+            TypeRole::Meta => (20.0, 26.0, 400),
+            TypeRole::Cap => (18.0, 24.0, 600),
+        };
+        let f = scale.factor();
+        Self {
+            px: (base_px * f).max(16.0),
+            line_h: (base_line * f).max(20.0),
+            weight,
+        }
+    }
+}
+
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 12.0;
+pub const RADIUS_LG: f32 = 18.0;
+pub const FOCUS_STROKE_PX: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub mode: ThemeMode,
+    pub bg_canvas: [u8; 4],
+    pub bg_surface: [u8; 4],
+    pub bg_elevated: [u8; 4],
+    pub bg_card: [u8; 4],
+    pub bg_scrim: [u8; 4],
+    pub border_subtle: [u8; 4],
+    pub border_strong: [u8; 4],
+    pub focus_ring: [u8; 4],
+    pub focus_fill: [u8; 4],
+    pub accent_solid: [u8; 4],
+    pub text_primary: [u8; 4],
+    pub text_secondary: [u8; 4],
+    pub text_muted: [u8; 4],
+    pub text_on_accent: [u8; 4],
+    pub anki_new: [u8; 4],
+    pub anki_learn: [u8; 4],
+    pub anki_review: [u8; 4],
+    pub cloze_bg: [u8; 4],
+    pub cloze_text: [u8; 4],
+    pub grade_again: [u8; 4],
+    pub grade_again_bg: [u8; 4],
+    pub grade_hard: [u8; 4],
+    pub grade_hard_bg: [u8; 4],
+    pub grade_good: [u8; 4],
+    pub grade_good_bg: [u8; 4],
+    pub grade_easy: [u8; 4],
+    pub grade_easy_bg: [u8; 4],
+    pub flags: [[u8; 4]; 7],
+    pub status_ok: [u8; 4],
+    pub status_warn: [u8; 4],
+    pub status_error: [u8; 4],
+    pub plot_grid: [u8; 4],
+    pub plot_wash: [u8; 4],
+    pub plot_line: [u8; 4],
+    pub media_paper: [u8; 4],
+    pub media_ink: [u8; 4],
+}
+
+pub const fn hex_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    [r, g, b, a]
+}
+
+impl ThemePalette {
+    pub const fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Dark => Self::dark(),
+        }
+    }
+
+    pub const fn light() -> Self {
+        Self {
+            mode: ThemeMode::Light,
+            bg_canvas: hex_rgba(0xF8, 0xF6, 0xEF, 0xFF),
+            bg_surface: hex_rgba(0xF1, 0xEF, 0xE6, 0xFF),
+            bg_elevated: hex_rgba(0xFF, 0xFD, 0xF7, 0xFF),
+            bg_card: hex_rgba(0xF8, 0xF6, 0xEF, 0xFF),
+            bg_scrim: hex_rgba(0x15, 0x1B, 0x19, 0xA3),
+            border_subtle: hex_rgba(0xDA, 0xD9, 0xCF, 0xFF),
+            border_strong: hex_rgba(0x79, 0x7D, 0x72, 0xFF),
+            focus_ring: hex_rgba(0x20, 0x60, 0x4E, 0xFF),
+            focus_fill: hex_rgba(0xDC, 0xEB, 0xE0, 0xFF),
+            accent_solid: hex_rgba(0x21, 0x5A, 0x48, 0xFF),
+            text_primary: hex_rgba(0x22, 0x2F, 0x2B, 0xFF),
+            text_secondary: hex_rgba(0x47, 0x56, 0x4F, 0xFF),
+            text_muted: hex_rgba(0x56, 0x63, 0x5C, 0xFF),
+            text_on_accent: hex_rgba(0xFF, 0xFD, 0xF6, 0xFF),
+            anki_new: hex_rgba(0x30, 0x5C, 0x85, 0xFF),
+            anki_learn: hex_rgba(0x91, 0x45, 0x27, 0xFF),
+            anki_review: hex_rgba(0x21, 0x60, 0x49, 0xFF),
+            cloze_bg: hex_rgba(0xF6, 0xE4, 0xC6, 0xFF),
+            cloze_text: hex_rgba(0x80, 0x42, 0x16, 0xFF),
+            grade_again: hex_rgba(0x91, 0x3D, 0x35, 0xFF),
+            grade_again_bg: hex_rgba(0xF5, 0xE3, 0xDC, 0xFF),
+            grade_hard: hex_rgba(0x75, 0x4B, 0x14, 0xFF),
+            grade_hard_bg: hex_rgba(0xF4, 0xEA, 0xD4, 0xFF),
+            grade_good: hex_rgba(0x1F, 0x59, 0x45, 0xFF),
+            grade_good_bg: hex_rgba(0xDF, 0xED, 0xE0, 0xFF),
+            grade_easy: hex_rgba(0x2D, 0x52, 0x7F, 0xFF),
+            grade_easy_bg: hex_rgba(0xE1, 0xEA, 0xF4, 0xFF),
+            flags: [
+                hex_rgba(0xB2, 0x3C, 0x37, 0xFF),
+                hex_rgba(0xA8, 0x51, 0x10, 0xFF),
+                hex_rgba(0x36, 0x73, 0x45, 0xFF),
+                hex_rgba(0x37, 0x5F, 0xAA, 0xFF),
+                hex_rgba(0xB5, 0x35, 0x72, 0xFF),
+                hex_rgba(0x08, 0x72, 0x6F, 0xFF),
+                hex_rgba(0x75, 0x46, 0x9E, 0xFF),
+            ],
+            status_ok: hex_rgba(0x21, 0x60, 0x49, 0xFF),
+            status_warn: hex_rgba(0x84, 0x4D, 0x15, 0xFF),
+            status_error: hex_rgba(0x96, 0x3D, 0x37, 0xFF),
+            plot_grid: hex_rgba(0xEB, 0xDD, 0xD1, 0xFF),
+            plot_wash: hex_rgba(0xCF, 0xE6, 0xD9, 0xFF),
+            plot_line: hex_rgba(0x20, 0x4E, 0x43, 0xFF),
+            media_paper: hex_rgba(0xFD, 0xF9, 0xF1, 0xFF),
+            media_ink: hex_rgba(0x20, 0x4E, 0x43, 0xFF),
+        }
+    }
+
+    pub const fn dark() -> Self {
+        Self {
+            mode: ThemeMode::Dark,
+            bg_canvas: hex_rgba(0x21, 0x24, 0x20, 0xFF),
+            bg_surface: hex_rgba(0x2B, 0x2E, 0x29, 0xFF),
+            bg_elevated: hex_rgba(0x32, 0x36, 0x2F, 0xFF),
+            bg_card: hex_rgba(0x21, 0x24, 0x20, 0xFF),
+            bg_scrim: hex_rgba(0x08, 0x0B, 0x09, 0xAD),
+            border_subtle: hex_rgba(0x45, 0x4A, 0x41, 0xFF),
+            border_strong: hex_rgba(0x9D, 0xA5, 0x98, 0xFF),
+            focus_ring: hex_rgba(0xA2, 0xD5, 0xB8, 0xFF),
+            focus_fill: hex_rgba(0x30, 0x4A, 0x40, 0xFF),
+            accent_solid: hex_rgba(0xAD, 0xD9, 0xBF, 0xFF),
+            text_primary: hex_rgba(0xF4, 0xF0, 0xE6, 0xFF),
+            text_secondary: hex_rgba(0xD6, 0xD6, 0xCA, 0xFF),
+            text_muted: hex_rgba(0xC2, 0xC7, 0xB9, 0xFF),
+            text_on_accent: hex_rgba(0x18, 0x2C, 0x23, 0xFF),
+            anki_new: hex_rgba(0x9C, 0xCD, 0xF7, 0xFF),
+            anki_learn: hex_rgba(0xF9, 0xB4, 0x90, 0xFF),
+            anki_review: hex_rgba(0xA4, 0xE0, 0xB9, 0xFF),
+            cloze_bg: hex_rgba(0x54, 0x43, 0x2D, 0xFF),
+            cloze_text: hex_rgba(0xFF, 0xDC, 0xAB, 0xFF),
+            grade_again: hex_rgba(0xFF, 0xB6, 0xB0, 0xFF),
+            grade_again_bg: hex_rgba(0x43, 0x2E, 0x2C, 0xFF),
+            grade_hard: hex_rgba(0xFF, 0xDA, 0x98, 0xFF),
+            grade_hard_bg: hex_rgba(0x43, 0x3B, 0x2A, 0xFF),
+            grade_good: hex_rgba(0xB7, 0xEB, 0xC8, 0xFF),
+            grade_good_bg: hex_rgba(0x2D, 0x44, 0x37, 0xFF),
+            grade_easy: hex_rgba(0xBC, 0xD9, 0xFF, 0xFF),
+            grade_easy_bg: hex_rgba(0x2C, 0x3C, 0x4D, 0xFF),
+            flags: [
+                hex_rgba(0xFD, 0x95, 0x8C, 0xFF),
+                hex_rgba(0xFF, 0xB3, 0x72, 0xFF),
+                hex_rgba(0xA7, 0xDC, 0x86, 0xFF),
+                hex_rgba(0x9E, 0xC0, 0xFF, 0xFF),
+                hex_rgba(0xF7, 0x9A, 0xC8, 0xFF),
+                hex_rgba(0x78, 0xD6, 0xCC, 0xFF),
+                hex_rgba(0xCD, 0xA6, 0xFC, 0xFF),
+            ],
+            status_ok: hex_rgba(0xA4, 0xE0, 0xB9, 0xFF),
+            status_warn: hex_rgba(0xFF, 0xD0, 0x8C, 0xFF),
+            status_error: hex_rgba(0xFF, 0xA8, 0x9D, 0xFF),
+            plot_grid: hex_rgba(0x40, 0x3A, 0x34, 0xFF),
+            plot_wash: hex_rgba(0x35, 0x4F, 0x44, 0xFF),
+            plot_line: hex_rgba(0xB7, 0xDF, 0xCA, 0xFF),
+            media_paper: hex_rgba(0xFD, 0xF9, 0xF1, 0xFF),
+            media_ink: hex_rgba(0x20, 0x4E, 0x43, 0xFF),
+        }
+    }
+}

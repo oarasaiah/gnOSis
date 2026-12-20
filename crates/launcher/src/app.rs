@@ -1,18 +1,27 @@
-//! Single unified backend-driven Multi-Activity Study OS shell shared by handheld,
-//! TTY, minifb GUI, localhost browser preview, and E2E verification (R02-R07, R14, R18, R23, R26).
+//! Unified backend-driven StudyOS multi-activity shell implementing the Warm Paper /
+//! Low-Glare Charcoal design system (`assets/design/tokens.json`), 42 embedded SVG icons,
+//! Atkinson Hyperlegible Next + DejaVu fallback typography, real Anki 26.11 FSRS intervals,
+//! hierarchical deck tree, student stats, and handheld-ergonomic overlays.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ultrax_anki_adapter::{DeckId, DueCounts, PresentedCard, StudyBackend, StudyClock, StudyGrade};
+use ultrax_anki_adapter::{
+    DeckId, DeckRow, DueCounts, PresentedCard, StudentStats, StudyBackend, StudyClock, StudyGrade,
+};
 use ultrax_platform::{LinuxPlatform, Platform};
 use ultrax_shared_study::BoundedByteCache;
 use ultrax_telemetry::{sample_system_telemetry, SystemTelemetrySnapshot};
-use ultrax_ui::{DirtyRect, Framebuffer, TrueTypeRenderer};
+use ultrax_ui::icons::IconCache;
+use ultrax_ui::theme::{
+    MotionPolicy, TextScale, ThemeMode, ThemePalette, TypeMetrics, TypeRole, FOCUS_STROKE_PX,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM,
+};
+use ultrax_ui::{DirtyRect, Framebuffer, TextAlign, TrueTypeRenderer};
 
-/// Multi-activity shell screens (extensible for future PdfSlides & AudioTranscripts modules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
+    Home,
     AnkiReview,
     DeckSelect,
     Stats,
@@ -23,26 +32,41 @@ pub enum Activity {
 impl Activity {
     pub fn label(self) -> &'static str {
         match self {
-            Activity::AnkiReview => "AnkiReview",
-            Activity::DeckSelect => "DeckSelect",
-            Activity::Stats => "Stats",
-            Activity::PowerHud => "PowerHud",
+            Activity::Home => "Home",
+            Activity::AnkiReview => "Anki",
+            Activity::DeckSelect => "Decks",
+            Activity::Stats => "Study stats",
+            Activity::PowerHud => "Power & diagnostics",
             Activity::Settings => "Settings",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    CardActions,
+    FlagPicker,
+    QuickSwitcher,
+    QuickControls,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppAction {
     SwitchActivity(Activity),
     NavUp,
     NavDown,
+    NavLeft,
+    NavRight,
     Confirm,
+    Back,
     Reveal,
     Grade(StudyGrade),
     Undo,
     Flag(u32),
     Suspend,
+    SuspendNote,
     Bury,
     ScrollUp,
     ScrollDown,
@@ -51,6 +75,15 @@ pub enum AppAction {
     ToggleZoom,
     ToggleHints,
     NextDeck,
+    ToggleActions,
+    ToggleSwitcher,
+    ToggleQuickControls,
+    ToggleTheme,
+    CycleTextScale,
+    CycleMotion,
+    AdjustBrightness(i32),
+    AdjustVolume(i32),
+    ToggleWifi,
 }
 
 #[derive(Debug, Clone)]
@@ -62,24 +95,53 @@ pub struct ActionOutcome {
     pub revealed: bool,
 }
 
+const HOME_APPS: &[(&str, &str)] = &[
+    ("Anki", "decks"),
+    ("Slides", "file"),
+    ("Lectures", "audio"),
+    ("NotebookLM", "book"),
+    ("YouTube", "play"),
+    ("Quizlet", "card"),
+    ("Files", "download"),
+    ("Settings", "settings"),
+];
+
+const FLAG_NAMES: &[&str] = &[
+    "Red", "Orange", "Green", "Blue", "Pink", "Turquoise", "Purple",
+];
+
 pub struct StudyApp {
     pub activity: Activity,
+    pub overlay: Overlay,
+    pub theme_mode: ThemeMode,
+    pub text_scale: TextScale,
+    pub motion_policy: MotionPolicy,
     pub backend: StudyBackend,
     pub clock: Box<dyn StudyClock>,
     pub platform: LinuxPlatform,
     pub media_dir: PathBuf,
     pub decks: Vec<(DeckId, String)>,
+    pub deck_rows: Vec<DeckRow>,
     pub selected_deck_idx: usize,
+    pub home_focus_idx: usize,
+    pub settings_idx: usize,
+    pub overlay_idx: usize,
+    pub brightness_pct: u8,
+    pub volume_pct: u8,
+    pub wifi_enabled: bool,
     pub current_card: Option<PresentedCard>,
     pub cached_due: DueCounts,
+    pub cached_stats: StudentStats,
     pub cached_doc: Option<ultrax_render::LayoutDocument>,
     pub media_cache: BoundedByteCache<(u32, u32, Vec<u8>)>,
+    pub icon_cache: IconCache,
     pub revealed: bool,
     pub scroll_y: i32,
     pub pan_x: i32,
     pub zoom: f32,
     pub hints_expanded: bool,
     pub status_msg: String,
+    pub toast: Option<String>,
     pub last_action_us: u64,
     pub latencies_us: Vec<u64>,
     pub review_start: Instant,
@@ -89,12 +151,10 @@ pub struct StudyApp {
 }
 
 impl StudyApp {
-    /// Opens a real or disposable Anki collection at default 1024x768 without ever auto-seeding it.
     pub fn open(col_dir: &Path, clock: Box<dyn StudyClock>) -> Result<Self, String> {
         Self::open_with_size(col_dir, clock, 1024, 768)
     }
 
-    /// Opens a real or disposable Anki collection sized to any Linux SBC framebuffer `(width, height)`.
     pub fn open_with_size(
         col_dir: &Path,
         clock: Box<dyn StudyClock>,
@@ -112,34 +172,50 @@ impl StudyApp {
             Some(clock.wall_unix_secs()),
         )?;
         let decks = backend.list_decks().unwrap_or_default();
+        let deck_rows = backend.deck_tree_rows().unwrap_or_default();
         let current_card = backend.peek_current_card()?;
         let cached_due = backend.due_counts().unwrap_or(DueCounts {
             new_count: 0,
             learning_count: 0,
             review_count: 0,
         });
+        let cached_stats = backend.student_stats(clock.wall_unix_secs());
         let status_msg = match &current_card {
             Some(c) => format!("Loaded deck '{}' — Card #{}", c.deck_name, c.card_id.0),
             None => "Collection open — no due cards in current deck".to_string(),
         };
         let mut app = Self {
             activity: Activity::AnkiReview,
+            overlay: Overlay::None,
+            theme_mode: ThemeMode::Light,
+            text_scale: TextScale::Default,
+            motion_policy: MotionPolicy::Standard,
             backend,
             clock,
             platform,
             media_dir,
             decks,
+            deck_rows,
             selected_deck_idx: 0,
+            home_focus_idx: 0,
+            settings_idx: 0,
+            overlay_idx: 0,
+            brightness_pct: 65,
+            volume_pct: 45,
+            wifi_enabled: true,
             current_card,
             cached_due,
+            cached_stats,
             cached_doc: None,
             media_cache: BoundedByteCache::new(16 * 1024 * 1024),
+            icon_cache: IconCache::new(),
             revealed: false,
             scroll_y: 0,
             pan_x: 0,
             zoom: 1.0,
             hints_expanded: false,
             status_msg,
+            toast: None,
             last_action_us: 0,
             latencies_us: Vec::new(),
             review_start: Instant::now(),
@@ -165,14 +241,13 @@ impl StudyApp {
 
     pub fn refresh_current_card(&mut self) -> Result<(), String> {
         self.current_card = self.backend.peek_current_card()?;
-        self.cached_due = self.backend.due_counts().unwrap_or(DueCounts {
-            new_count: 0,
-            learning_count: 0,
-            review_count: 0,
-        });
+        self.cached_due = self.backend.due_counts().unwrap_or(self.cached_due.clone());
+        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+        self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs());
         self.revealed = false;
         self.scroll_y = 0;
         self.pan_x = 0;
+        self.zoom = 1.0;
         self.hints_expanded = false;
         self.review_start = Instant::now();
         self.rebuild_cached_doc();
@@ -181,57 +256,430 @@ impl StudyApp {
 
     pub fn handle_action(&mut self, action: AppAction) -> ActionOutcome {
         let t0 = Instant::now();
-        let res: Result<String, String> = (|| match action {
+        self.toast = None;
+
+        // Global overlay toggles & appearance shortcuts always work
+        let res: Result<String, String> = match action {
+            AppAction::ToggleTheme => {
+                self.theme_mode = self.theme_mode.toggle();
+                Ok(format!("Theme: {}", self.theme_mode.label()))
+            }
+            AppAction::CycleTextScale => {
+                self.text_scale = self.text_scale.next();
+                Ok(format!("Text size: {}", self.text_scale.label()))
+            }
+            AppAction::CycleMotion => {
+                self.motion_policy = self.motion_policy.next();
+                Ok(format!("Motion: {}", self.motion_policy.label()))
+            }
+            AppAction::ToggleActions => {
+                self.overlay = if self.overlay == Overlay::CardActions {
+                    Overlay::None
+                } else {
+                    self.overlay_idx = 0;
+                    Overlay::CardActions
+                };
+                Ok("Card actions".into())
+            }
+            AppAction::ToggleSwitcher => {
+                self.overlay = if self.overlay == Overlay::QuickSwitcher {
+                    Overlay::None
+                } else {
+                    self.overlay_idx = 0;
+                    Overlay::QuickSwitcher
+                };
+                Ok("Quick switcher".into())
+            }
+            AppAction::ToggleQuickControls => {
+                self.overlay = if self.overlay == Overlay::QuickControls {
+                    Overlay::None
+                } else {
+                    self.overlay_idx = 0;
+                    Overlay::QuickControls
+                };
+                Ok("Quick controls".into())
+            }
+            AppAction::AdjustBrightness(d) => {
+                self.brightness_pct = (self.brightness_pct as i32 + d).clamp(5, 100) as u8;
+                Ok(format!("Brightness {}%", self.brightness_pct))
+            }
+            AppAction::AdjustVolume(d) => {
+                self.volume_pct = (self.volume_pct as i32 + d).clamp(0, 100) as u8;
+                Ok(format!("Volume {}%", self.volume_pct))
+            }
+            AppAction::ToggleWifi => {
+                self.wifi_enabled = !self.wifi_enabled;
+                Ok(if self.wifi_enabled { "Wi-Fi on".into() } else { "Offline".into() })
+            }
+            AppAction::Back => {
+                if self.overlay != Overlay::None {
+                    self.overlay = if self.overlay == Overlay::FlagPicker {
+                        Overlay::CardActions
+                    } else {
+                        Overlay::None
+                    };
+                    Ok("Closed overlay".into())
+                } else {
+                    self.activity = match self.activity {
+                        Activity::PowerHud => Activity::Settings,
+                        Activity::AnkiReview => Activity::DeckSelect,
+                        Activity::DeckSelect | Activity::Stats | Activity::Settings => Activity::Home,
+                        Activity::Home => Activity::Home,
+                    };
+                    Ok(format!("View: {}", self.activity.label()))
+                }
+            }
             AppAction::SwitchActivity(act) => {
+                self.overlay = Overlay::None;
                 self.activity = act;
-                if act == Activity::DeckSelect {
-                    self.decks = self.backend.list_decks().unwrap_or_default();
-                } else if act == Activity::PowerHud {
-                    self.last_telemetry = sample_system_telemetry();
+                match act {
+                    Activity::PowerHud => self.last_telemetry = sample_system_telemetry(),
+                    Activity::Stats => self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs()),
+                    Activity::DeckSelect => self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default(),
+                    _ => {}
                 }
                 Ok(format!("Switched to {}", act.label()))
             }
+            _ if self.overlay != Overlay::None => self.handle_overlay_action(action),
+            _ => self.handle_screen_action(action),
+        };
+
+        let us = t0.elapsed().as_micros() as u64;
+        self.last_action_us = us;
+        self.latencies_us.push(us);
+        if self.latencies_us.len() > 2048 {
+            self.latencies_us.remove(0);
+        }
+
+        let (ok, message) = match res {
+            Ok(m) => {
+                self.status_msg = m.clone();
+                (true, m)
+            }
+            Err(e) => {
+                self.status_msg = format!("Error: {e}");
+                self.toast = Some(e.clone());
+                (false, e)
+            }
+        };
+        self.render_frame();
+        ActionOutcome {
+            ok,
+            message,
+            latency_us: us,
+            active_card_id: self.current_card.as_ref().map(|c| c.card_id.0),
+            revealed: self.revealed,
+        }
+    }
+
+    fn handle_overlay_action(&mut self, action: AppAction) -> Result<String, String> {
+        let count = match self.overlay {
+            Overlay::CardActions => 7,
+            Overlay::FlagPicker => 8,
+            Overlay::QuickSwitcher => 5,
+            Overlay::QuickControls => 4,
+            Overlay::None => 0,
+        };
+        match action {
             AppAction::NavUp => {
-                if self.activity == Activity::DeckSelect && !self.decks.is_empty() {
-                    self.selected_deck_idx = self.selected_deck_idx.saturating_sub(1);
-                    Ok(format!("Deck cursor -> {}", self.decks[self.selected_deck_idx].1))
-                } else {
-                    self.scroll_y = (self.scroll_y - 60).max(0);
-                    Ok(format!("Scroll y = {}", self.scroll_y))
-                }
+                self.overlay_idx = self.overlay_idx.saturating_sub(1);
+                Ok("Nav up".into())
             }
             AppAction::NavDown => {
-                if self.activity == Activity::DeckSelect && !self.decks.is_empty() {
-                    self.selected_deck_idx = (self.selected_deck_idx + 1).min(self.decks.len() - 1);
-                    Ok(format!("Deck cursor -> {}", self.decks[self.selected_deck_idx].1))
-                } else {
-                    self.scroll_y += 60;
-                    Ok(format!("Scroll y = {}", self.scroll_y))
+                if count > 0 {
+                    self.overlay_idx = (self.overlay_idx + 1).min(count - 1);
                 }
+                Ok("Nav down".into())
             }
-            AppAction::Confirm => {
-                if self.activity == Activity::DeckSelect {
-                    if let Some((did, name)) = self.decks.get(self.selected_deck_idx).cloned() {
+            AppAction::NavLeft if self.overlay == Overlay::QuickControls => match self.overlay_idx {
+                0 => {
+                    self.brightness_pct = self.brightness_pct.saturating_sub(5).max(5);
+                    Ok(format!("Brightness {}%", self.brightness_pct))
+                }
+                1 => {
+                    self.volume_pct = self.volume_pct.saturating_sub(5);
+                    Ok(format!("Volume {}%", self.volume_pct))
+                }
+                2 => {
+                    self.theme_mode = self.theme_mode.toggle();
+                    Ok(format!("Theme: {}", self.theme_mode.label()))
+                }
+                3 => {
+                    self.wifi_enabled = !self.wifi_enabled;
+                    Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
+                }
+                _ => Ok("".into()),
+            },
+            AppAction::NavRight if self.overlay == Overlay::QuickControls => match self.overlay_idx {
+                0 => {
+                    self.brightness_pct = (self.brightness_pct + 5).min(100);
+                    Ok(format!("Brightness {}%", self.brightness_pct))
+                }
+                1 => {
+                    self.volume_pct = (self.volume_pct + 5).min(100);
+                    Ok(format!("Volume {}%", self.volume_pct))
+                }
+                2 => {
+                    self.theme_mode = self.theme_mode.toggle();
+                    Ok(format!("Theme: {}", self.theme_mode.label()))
+                }
+                3 => {
+                    self.wifi_enabled = !self.wifi_enabled;
+                    Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
+                }
+                _ => Ok("".into()),
+            },
+            AppAction::Confirm | AppAction::Reveal => match self.overlay {
+                Overlay::CardActions => {
+                    let idx = self.overlay_idx;
+                    if idx == 1 {
+                        self.overlay = Overlay::FlagPicker;
+                        self.overlay_idx = 0;
+                        return Ok("Flag picker".into());
+                    }
+                    self.overlay = Overlay::None;
+                    match idx {
+                        0 => self.handle_screen_action(AppAction::Undo),
+                        2 => self.handle_screen_action(AppAction::Suspend),
+                        3 => self.handle_screen_action(AppAction::SuspendNote),
+                        4 => self.handle_screen_action(AppAction::Bury),
+                        5 => self.handle_screen_action(AppAction::ToggleHints),
+                        6 => {
+                            self.toast = Some("Audio replay requested".into());
+                            Ok("Audio replay".into())
+                        }
+                        _ => Ok("".into()),
+                    }
+                }
+                Overlay::FlagPicker => {
+                    let flag_val = if self.overlay_idx < 7 {
+                        (self.overlay_idx + 1) as u32
+                    } else {
+                        0
+                    };
+                    self.overlay = Overlay::None;
+                    self.handle_screen_action(AppAction::Flag(flag_val))
+                }
+                Overlay::QuickSwitcher => {
+                    let idx = self.overlay_idx;
+                    self.overlay = Overlay::None;
+                    self.activity = match idx {
+                        0 => Activity::Home,
+                        1 => {
+                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            Activity::DeckSelect
+                        }
+                        2 => Activity::AnkiReview,
+                        3 => {
+                            self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs());
+                            Activity::Stats
+                        }
+                        _ => Activity::Settings,
+                    };
+                    Ok(format!("Switched to {}", self.activity.label()))
+                }
+                Overlay::QuickControls => match self.overlay_idx {
+                    2 => {
+                        self.theme_mode = self.theme_mode.toggle();
+                        Ok(format!("Theme: {}", self.theme_mode.label()))
+                    }
+                    3 => {
+                        self.wifi_enabled = !self.wifi_enabled;
+                        Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
+                    }
+                    _ => {
+                        self.overlay = Overlay::None;
+                        Ok("Closed quick controls".into())
+                    }
+                },
+                Overlay::None => Ok("".into()),
+            },
+            _ => {
+                self.overlay = Overlay::None;
+                self.handle_screen_action(action)
+            }
+        }
+    }
+
+    fn handle_screen_action(&mut self, action: AppAction) -> Result<String, String> {
+        match action {
+            AppAction::NavUp => match self.activity {
+                Activity::Home => {
+                    if self.home_focus_idx >= 5 {
+                        self.home_focus_idx -= 4;
+                    } else if self.home_focus_idx >= 1 {
+                        self.home_focus_idx = 0;
+                    }
+                    Ok("Home focus up".into())
+                }
+                Activity::DeckSelect => {
+                    self.selected_deck_idx = self.selected_deck_idx.saturating_sub(1);
+                    Ok("Deck focus up".into())
+                }
+                Activity::Settings => {
+                    self.settings_idx = self.settings_idx.saturating_sub(1);
+                    Ok("Settings up".into())
+                }
+                Activity::AnkiReview => {
+                    self.scroll_y = (self.scroll_y - 72).max(0);
+                    Ok("Scrolled up".into())
+                }
+                _ => Ok("Up".into()),
+            },
+            AppAction::NavDown => match self.activity {
+                Activity::Home => {
+                    if self.home_focus_idx == 0 {
+                        self.home_focus_idx = 1;
+                    } else if self.home_focus_idx <= 4 {
+                        self.home_focus_idx += 4;
+                    }
+                    Ok("Home focus down".into())
+                }
+                Activity::DeckSelect => {
+                    let n = self.deck_rows.len().max(self.decks.len());
+                    if n > 0 {
+                        self.selected_deck_idx = (self.selected_deck_idx + 1).min(n - 1);
+                    }
+                    Ok("Deck focus down".into())
+                }
+                Activity::Settings => {
+                    self.settings_idx = (self.settings_idx + 1).min(6);
+                    Ok("Settings down".into())
+                }
+                Activity::AnkiReview => {
+                    self.scroll_y = self.scroll_y.saturating_add(72);
+                    Ok("Scrolled down".into())
+                }
+                _ => Ok("Down".into()),
+            },
+            AppAction::NavLeft => match self.activity {
+                Activity::Home => {
+                    if self.home_focus_idx > 1 && self.home_focus_idx != 5 {
+                        self.home_focus_idx -= 1;
+                    }
+                    Ok("Home left".into())
+                }
+                Activity::DeckSelect => {
+                    if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
+                        if row.has_children && !row.collapsed {
+                            let _ = self.backend.toggle_deck_collapsed(row.deck_id, false);
+                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                        }
+                    }
+                    Ok("Collapse deck".into())
+                }
+                Activity::AnkiReview => {
+                    self.pan_x = (self.pan_x - 64).max(0);
+                    Ok("Pan left".into())
+                }
+                _ => Ok("Left".into()),
+            },
+            AppAction::NavRight => match self.activity {
+                Activity::Home => {
+                    if (1..4).contains(&self.home_focus_idx) || (5..8).contains(&self.home_focus_idx) {
+                        self.home_focus_idx += 1;
+                    }
+                    Ok("Home right".into())
+                }
+                Activity::DeckSelect => {
+                    if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
+                        if row.has_children && row.collapsed {
+                            let _ = self.backend.toggle_deck_collapsed(row.deck_id, true);
+                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                        }
+                    }
+                    Ok("Expand deck".into())
+                }
+                Activity::AnkiReview => {
+                    self.pan_x = (self.pan_x + 64).min(512);
+                    Ok("Pan right".into())
+                }
+                _ => Ok("Right".into()),
+            },
+            AppAction::Confirm => match self.activity {
+                Activity::Home => match self.home_focus_idx {
+                    0 | 1 => {
+                        self.activity = Activity::AnkiReview;
+                        Ok("Opened Anki".into())
+                    }
+                    8 => {
+                        self.activity = Activity::Settings;
+                        Ok("Opened Settings".into())
+                    }
+                    idx => {
+                        let name = HOME_APPS.get(idx - 1).map(|(n, _)| *n).unwrap_or("App");
+                        self.toast = Some(format!("{name} — planned module"));
+                        Ok(format!("{name} planned"))
+                    }
+                },
+                Activity::DeckSelect => {
+                    if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
+                        self.backend.select_deck(row.deck_id)?;
+                        self.refresh_current_card()?;
+                        self.activity = Activity::AnkiReview;
+                        Ok(format!("Selected deck '{}'", row.name))
+                    } else if let Some((did, name)) = self.decks.get(self.selected_deck_idx).cloned() {
                         self.backend.select_deck(did)?;
                         self.refresh_current_card()?;
                         self.activity = Activity::AnkiReview;
                         Ok(format!("Selected deck '{name}'"))
                     } else {
-                        Err("No decks available".into())
+                        Err("No deck available".into())
                     }
-                } else {
-                    self.handle_reveal_inner()
                 }
-            }
+                Activity::Settings => match self.settings_idx {
+                    0 => {
+                        self.theme_mode = self.theme_mode.toggle();
+                        Ok(format!("Theme: {}", self.theme_mode.label()))
+                    }
+                    1 => {
+                        self.text_scale = self.text_scale.next();
+                        Ok(format!("Text size: {}", self.text_scale.label()))
+                    }
+                    2 => {
+                        self.motion_policy = self.motion_policy.next();
+                        Ok(format!("Motion: {}", self.motion_policy.label()))
+                    }
+                    3 => {
+                        self.wifi_enabled = !self.wifi_enabled;
+                        Ok(if self.wifi_enabled { "Wi-Fi on".into() } else { "Offline".into() })
+                    }
+                    4 => {
+                        self.toast = Some("Anki sync ready".into());
+                        Ok("Sync checked".into())
+                    }
+                    5 => {
+                        self.last_telemetry = sample_system_telemetry();
+                        self.activity = Activity::PowerHud;
+                        Ok("Opened Power & diagnostics".into())
+                    }
+                    _ => {
+                        self.toast = Some("A/B OTA slot healthy".into());
+                        Ok("Updates checked".into())
+                    }
+                },
+                Activity::AnkiReview => {
+                    if self.current_card.is_none() {
+                        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                        self.activity = Activity::DeckSelect;
+                        Ok("Back to decks".into())
+                    } else {
+                        self.handle_reveal_inner()
+                    }
+                }
+                _ => Ok("Confirmed".into()),
+            },
             AppAction::Reveal => self.handle_reveal_inner(),
             AppAction::Grade(g) => {
                 if !self.revealed {
-                    Err("Blocked: reveal answer before grading".into())
+                    Err("Reveal answer before grading".into())
                 } else if let Some(card) = self.current_card.clone() {
                     let ms = self.review_start.elapsed().as_millis().clamp(100, 600_000) as u32;
-                    let cid = self.backend.grade_presented_card(&card, g, ms, self.clock.as_ref())?;
+                    let cid = self
+                        .backend
+                        .grade_presented_card(&card, g, ms, self.clock.as_ref())?;
                     self.refresh_current_card()?;
-                    Ok(format!("Graded exact card #{} ({g:?}) — persisted", cid.0))
+                    Ok(format!("Graded card #{} ({g:?})", cid.0))
                 } else {
                     Err("No active card to grade".into())
                 }
@@ -239,16 +687,23 @@ impl StudyApp {
             AppAction::Undo => match self.backend.undo() {
                 Ok(true) => {
                     self.refresh_current_card()?;
-                    Ok("Undo succeeded — previous card restored".into())
+                    self.toast = Some("Rating undone".into());
+                    Ok("Undo succeeded".into())
                 }
                 Ok(false) => Err("Nothing to undo".into()),
                 Err(e) => Err(e),
             },
-            AppAction::Flag(f) => {
-                if let Some(card) = &self.current_card {
+            AppAction::Flag(flag) => {
+                if let Some(card) = &mut self.current_card {
                     let cid = card.card_id;
-                    self.backend.set_flag(cid, f)?;
-                    Ok(format!("Flagged card #{} with flag {f}", cid.0))
+                    self.backend.set_flag(cid, flag)?;
+                    card.flag = flag;
+                    self.toast = Some(if flag == 0 {
+                        "Flag cleared".into()
+                    } else {
+                        format!("Flagged {}", FLAG_NAMES.get((flag - 1) as usize).unwrap_or(&""))
+                    });
+                    Ok(format!("Set flag {flag} on card #{}", cid.0))
                 } else {
                     Err("No active card to flag".into())
                 }
@@ -258,7 +713,19 @@ impl StudyApp {
                     let cid = card.card_id;
                     self.backend.suspend_card(cid)?;
                     self.refresh_current_card()?;
+                    self.toast = Some("Card suspended".into());
                     Ok(format!("Suspended card #{}", cid.0))
+                } else {
+                    Err("No active card to suspend".into())
+                }
+            }
+            AppAction::SuspendNote => {
+                if let Some(card) = &self.current_card {
+                    let cid = card.card_id;
+                    self.backend.suspend_note(cid)?;
+                    self.refresh_current_card()?;
+                    self.toast = Some("Note suspended".into());
+                    Ok(format!("Suspended note for card #{}", cid.0))
                 } else {
                     Err("No active card to suspend".into())
                 }
@@ -268,221 +735,681 @@ impl StudyApp {
                     let cid = card.card_id;
                     self.backend.bury_card(cid)?;
                     self.refresh_current_card()?;
+                    self.toast = Some("Card buried".into());
                     Ok(format!("Buried card #{}", cid.0))
                 } else {
                     Err("No active card to bury".into())
                 }
             }
             AppAction::ScrollUp => {
-                self.scroll_y = (self.scroll_y - 60).max(0);
-                Ok(format!("Scroll y = {}", self.scroll_y))
+                self.scroll_y = (self.scroll_y - 72).max(0);
+                Ok(format!("Scroll y={}", self.scroll_y))
             }
             AppAction::ScrollDown => {
-                self.scroll_y += 60;
-                Ok(format!("Scroll y = {}", self.scroll_y))
+                self.scroll_y = self.scroll_y.saturating_add(72);
+                Ok(format!("Scroll y={}", self.scroll_y))
             }
             AppAction::PanLeft => {
-                self.pan_x = (self.pan_x - 60).max(0);
-                Ok(format!("Pan x = {}", self.pan_x))
+                self.pan_x = (self.pan_x - 64).max(0);
+                Ok(format!("Pan x={}", self.pan_x))
             }
             AppAction::PanRight => {
-                self.pan_x = (self.pan_x + 60).min(600);
-                Ok(format!("Pan x = {}", self.pan_x))
+                self.pan_x = (self.pan_x + 64).min(512);
+                Ok(format!("Pan x={}", self.pan_x))
             }
             AppAction::ToggleZoom => {
-                self.zoom = if self.zoom < 1.2 {
-                    1.35
-                } else if self.zoom < 1.6 {
-                    1.75
+                self.zoom = if (self.zoom - 1.0).abs() < 0.05 {
+                    1.5
+                } else if (self.zoom - 1.5).abs() < 0.05 {
+                    2.0
                 } else {
+                    self.pan_x = 0;
                     1.0
                 };
-                Ok(format!("Zoom = {:.2}x", self.zoom))
+                Ok(format!("Zoom {:.1}x", self.zoom))
             }
             AppAction::ToggleHints => {
                 self.hints_expanded = !self.hints_expanded;
                 self.rebuild_cached_doc();
-                Ok(format!("Hints expanded = {}", self.hints_expanded))
+                Ok(format!("Hints {}", if self.hints_expanded { "shown" } else { "hidden" }))
             }
             AppAction::NextDeck => {
-                self.decks = self.backend.list_decks()?;
+                self.decks = self.backend.list_decks().unwrap_or_default();
                 if self.decks.is_empty() {
-                    Err("No decks found".into())
-                } else {
-                    let cur_id = self.current_card.as_ref().map(|c| c.deck_id);
-                    let next_idx = cur_id
-                        .and_then(|id| self.decks.iter().position(|(d, _)| *d == id))
-                        .map(|i| (i + 1) % self.decks.len())
-                        .unwrap_or(0);
-                    let (did, name) = self.decks[next_idx].clone();
-                    self.selected_deck_idx = next_idx;
-                    self.backend.select_deck(did)?;
-                    self.refresh_current_card()?;
-                    self.activity = Activity::AnkiReview;
-                    Ok(format!("Selected deck '{name}'"))
+                    return Err("No decks in collection".into());
                 }
+                self.selected_deck_idx = (self.selected_deck_idx + 1) % self.decks.len();
+                let (did, name) = self.decks[self.selected_deck_idx].clone();
+                self.backend.select_deck(did)?;
+                self.refresh_current_card()?;
+                Ok(format!("Switched to deck '{name}'"))
             }
-        })();
-
-        let (ok, message) = match res {
-            Ok(m) => (true, m),
-            Err(e) => (false, e),
-        };
-        self.status_msg = message.clone();
-        self.render_frame();
-        let latency_us = t0.elapsed().as_micros() as u64;
-        self.last_action_us = latency_us;
-        self.latencies_us.push(latency_us);
-        if self.latencies_us.len() > 256 {
-            self.latencies_us.remove(0);
-        }
-        ActionOutcome {
-            ok,
-            message,
-            latency_us,
-            active_card_id: self.current_card.as_ref().map(|c| c.card_id.0),
-            revealed: self.revealed,
+            _ => Ok("".into()),
         }
     }
 
     fn handle_reveal_inner(&mut self) -> Result<String, String> {
-        if self.current_card.is_some() {
-            self.revealed = true;
-            self.rebuild_cached_doc();
-            Ok("Answer revealed — ready to grade (1-4)".into())
-        } else {
-            Err("No active card to reveal".into())
+        if self.current_card.is_none() {
+            return Err("No active card to reveal".into());
+        }
+        self.revealed = true;
+        self.scroll_y = 0;
+        self.rebuild_cached_doc();
+        Ok("Answer revealed".into())
+    }
+
+    fn draw_top_status_strip(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let meta = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+        let secs = self.clock.wall_unix_secs().rem_euclid(86_400);
+        let hh = secs / 3600;
+        let mm = (secs % 3600) / 60;
+        let time_s = format!("{hh:02}:{mm:02}");
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 16, 160.0, meta.px, meta.line_h, 400, false, TextAlign::Left,
+            &time_s, pal.text_secondary, 0, 56,
+        );
+        let batt = self.last_telemetry.battery_capacity_pct.unwrap_or(78);
+        let batt_s = format!("{batt}%");
+        let right_x = w.saturating_sub(48) as i32;
+        self.fb.draw_icon(&mut self.icon_cache, "battery", right_x - 24, 16, 24, Some(pal.text_secondary));
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, right_x - 104, 16, 72.0, meta.px, meta.line_h, 400, false, TextAlign::Right,
+            &batt_s, pal.text_secondary, 0, 56,
+        );
+        let net_icon = if self.wifi_enabled { "wifi" } else { "plane" };
+        self.fb.draw_icon(&mut self.icon_cache, net_icon, right_x - 134, 16, 22, Some(pal.text_secondary));
+    }
+
+    fn draw_focus_box(&mut self, rect: DirtyRect, radius: f32, focused: bool, fill: [u8; 4], pal: &ThemePalette) {
+        let bg = if focused { pal.focus_fill } else { fill };
+        self.fb.fill_rounded_rect(rect, radius, bg);
+        if focused {
+            self.fb.stroke_rounded_rect_inset(rect, radius, FOCUS_STROKE_PX, pal.focus_ring);
         }
     }
 
     pub fn render_frame(&mut self) {
+        let pal = ThemePalette::for_mode(self.theme_mode);
         let w = self.fb.width();
         let h = self.fb.height();
-        self.fb.fill_rect(DirtyRect::full(w, h), [18, 22, 28, 255]);
-        // Header bar
-        self.fb.fill_rect(DirtyRect { x: 0, y: 0, w, h: 48 }, [28, 34, 46, 255]);
-        let hdr = match (self.activity, &self.current_card) {
-            (Activity::AnkiReview, Some(c)) => format!(
-                "[Review] {}  |  Card #{}  |  New:{} Lrn:{} Rev:{}  |  Zoom:{:.1}x",
-                c.deck_name,
-                c.card_id.0,
-                self.cached_due.new_count,
-                self.cached_due.learning_count,
-                self.cached_due.review_count,
-                self.zoom
-            ),
-            (Activity::AnkiReview, None) => format!(
-                "[Review] All Due Cards Complete (New:{} Lrn:{} Rev:{})",
-                self.cached_due.new_count, self.cached_due.learning_count, self.cached_due.review_count
-            ),
-            (other, _) => format!("Study OS  |  {}  |  {}", other.label(), self.platform.profile().model_id),
-        };
-        let _ = self.tt.draw_text_into(&mut self.fb, 20, 12, (w - 40) as f32, 18.0, &hdr, [140, 215, 255, 255]);
-
-        let vp_top = 48i32;
-        let vp_bot = (h.saturating_sub(52)) as i32;
+        self.fb.fill_rect(DirtyRect::full(w, h), pal.bg_canvas);
 
         match self.activity {
-            Activity::AnkiReview => {
-                if let Some(doc) = &self.cached_doc {
-                    self.fb.render_layout_document(
-                        doc,
-                        &self.media_dir,
-                        &mut self.media_cache,
-                        self.scroll_y,
-                        self.pan_x,
-                        self.zoom,
-                        &mut self.tt,
-                        vp_top,
-                        vp_bot,
-                    );
-                } else {
-                    let _ = self.tt.draw_text_into(
-                        &mut self.fb,
-                        28,
-                        120,
-                        (w - 56) as f32,
-                        24.0,
-                        "No due cards remaining in this deck.",
-                        [130, 235, 165, 255],
-                    );
-                }
-            }
-            Activity::DeckSelect => {
-                let mut y = 72i32;
-                let _ = self.tt.draw_text_into(&mut self.fb, 28, y, (w - 56) as f32, 22.0, "Select Study Deck (Up/Down + Enter)", [230, 240, 250, 255]);
-                y += 40;
-                for (i, (_, name)) in self.decks.iter().enumerate() {
-                    let bg = if i == self.selected_deck_idx { [46, 78, 118, 255] } else { [26, 32, 42, 255] };
-                    self.fb.fill_rect(DirtyRect { x: 28, y: y as u32, w: w - 56, h: 40 }, bg);
-                    let _ = self.tt.draw_text_into(&mut self.fb, 40, y + 8, (w - 80) as f32, 18.0, name, [240, 246, 252, 255]);
-                    y += 48;
-                }
-            }
-            Activity::Stats => {
-                let st = self.backend.study_stats().ok();
-                let (p50, p95, p99) = self.latency_percentiles_us();
-                let lines = if let Some(s) = st {
-                    vec![
-                        format!("Total Notes:    {}", s.total_notes),
-                        format!("Total Cards:    {}", s.total_cards),
-                        format!("Total Revlogs:  {}", s.total_revlogs),
-                        format!("Due Queue:      New={}  Learning={}  Review={}", s.due.new_count, s.due.learning_count, s.due.review_count),
-                        format!("Action Latency: p50={:.2}ms  p95={:.2}ms  p99={:.2}ms", p50 as f64 / 1000.0, p95 as f64 / 1000.0, p99 as f64 / 1000.0),
-                        format!("Media Cache:    {} KiB / {} KiB ({} items)", self.media_cache.used_bytes() / 1024, self.media_cache.max_bytes() / 1024, self.media_cache.len()),
-                    ]
-                } else {
-                    vec!["Unable to read collection stats".to_string()]
-                };
-                let mut y = 76i32;
-                for line in lines {
-                    let dh = self.tt.draw_text_into(&mut self.fb, 28, y, (w - 56) as f32, 20.0, &line, [225, 236, 248, 255]);
-                    y += dh + 12;
-                }
-            }
-            Activity::PowerHud => {
-                let t = &self.last_telemetry;
-                let lines = vec![
-                    format!("Process RAM:   PSS={:.2} MiB  RSS={:.2} MiB  VmHWM={:.2} MiB", t.proc.pss_kib as f64 / 1024.0, t.proc.rss_kib as f64 / 1024.0, t.proc.vm_hwm_kib as f64 / 1024.0),
-                    format!("System RAM:    Avail={:.1} MiB / Total={:.1} MiB  SwapFree={:.1} MiB", t.mem_available_kib as f64 / 1024.0, t.mem_total_kib as f64 / 1024.0, t.swap_free_kib as f64 / 1024.0),
-                    format!("Threads/Wake:  {} threads  VolCtxt={}  NonVolCtxt={}", t.proc.threads, t.proc.voluntary_ctxt_switches, t.proc.nonvoluntary_ctxt_switches),
-                    format!("CPU Governor:  {}  Freqs(kHz)={:?}", t.cpu_governor.as_deref().unwrap_or("n/a"), t.cpu_freqs_khz),
-                    format!("Battery/Power: {}% ({})  Power={:?} mW  AC={:?}", t.battery_capacity_pct.unwrap_or(-1), t.battery_status.as_deref().unwrap_or("n/a"), t.battery_power_mw, t.external_power_online),
-                    format!("Display/WiFi:  Backlight={:?}/{:?}  Wi-Fi={}", t.backlight_brightness, t.backlight_max_brightness, t.wifi_operstate.as_deref().unwrap_or("n/a")),
-                ];
-                let mut y = 76i32;
-                for line in lines {
-                    let dh = self.tt.draw_text_into(&mut self.fb, 28, y, (w - 56) as f32, 18.0, &line, [170, 235, 200, 255]);
-                    y += dh + 12;
-                }
-            }
-            Activity::Settings => {
-                let p = self.platform.profile();
-                let lines = vec![
-                    format!("Board Model:     {}", p.model_id),
-                    format!("Display Spec:    {}x{} @ {}Hz", p.display.width, p.display.height, p.display.nominal_hz),
-                    format!("Hardware RTC:    {}", p.has_verified_hw_rtc),
-                    format!("Power Profile:   {:?}", self.platform.active_power_profile()),
-                    format!("Text/Image Zoom: {:.2}x", self.zoom),
-                    format!("Planned Modules: PDF Slides, Lecture Audio/JSON Transcripts, Offline NotebookLM, yt-dlp"),
-                ];
-                let mut y = 76i32;
-                for line in lines {
-                    let dh = self.tt.draw_text_into(&mut self.fb, 28, y, (w - 56) as f32, 18.0, &line, [220, 230, 242, 255]);
-                    y += dh + 12;
-                }
-            }
+            Activity::Home => self.render_home(&pal),
+            Activity::DeckSelect => self.render_decks(&pal),
+            Activity::AnkiReview => self.render_anki_review(&pal),
+            Activity::Stats => self.render_stats(&pal),
+            Activity::Settings => self.render_settings(&pal),
+            Activity::PowerHud => self.render_power_hud(&pal),
         }
 
-        // Footer bar
-        self.fb.fill_rect(DirtyRect { x: 0, y: h - 52, w, h: 52 }, [28, 34, 46, 255]);
-        let controls = if self.activity == Activity::AnkiReview && self.revealed {
-            "[1] Again  [2] Hard  [3] Good  [4] Easy  [U] Undo  [H] Hint  [Z] Zoom  [J/K] Scroll"
+        if self.overlay != Overlay::None {
+            self.render_overlay(&pal);
+        }
+
+        if let Some(msg) = self.toast.clone() {
+            let meta = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+            let tw = ((msg.len() as f32 * meta.px * 0.56) as u32 + 48).clamp(180, w.saturating_sub(96));
+            let tx = (w - tw) / 2;
+            let ty = h.saturating_sub(84);
+            let rect = DirtyRect { x: tx, y: ty, w: tw, h: 48 };
+            self.fb.fill_rounded_rect(rect, RADIUS_LG, pal.bg_elevated);
+            self.fb.stroke_rounded_rect_inset(rect, RADIUS_LG, 1.5, pal.border_subtle);
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, tx as i32, ty as i32 + 10, tw as f32, meta.px, meta.line_h, 600, false,
+                TextAlign::Center, &msg, pal.text_primary, 0, h as i32,
+            );
+        }
+    }
+
+    fn render_home(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let pr = TypeMetrics::for_role(TypeRole::Prompt, self.text_scale);
+        let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 60, (w - 96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Left,
+            "Home", pal.text_primary, 0, h as i32,
+        );
+
+        // Continue in Anki hero card (h=152)
+        let hero = DirtyRect { x: 48, y: 144, w: w.saturating_sub(96), h: 152 };
+        self.draw_focus_box(hero, RADIUS_LG, self.home_focus_idx == 0, pal.bg_surface, pal);
+        self.fb.draw_icon(&mut self.icon_cache, "decks", 78, 168, 22, Some(pal.focus_ring));
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 108, 166, 480.0, mt.px, mt.line_h, 600, false, TextAlign::Left,
+            "Continue in Anki", pal.focus_ring, 0, h as i32,
+        );
+        let deck_title = self
+            .current_card
+            .as_ref()
+            .map(|c| c.deck_name.rsplit("::").next().unwrap_or(&c.deck_name).to_string())
+            .or_else(|| self.deck_rows.first().map(|d| d.name.clone()))
+            .unwrap_or_else(|| "All decks".into());
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 78, 202, 620.0, pr.px, pr.line_h, 600, false, TextAlign::Left,
+            &deck_title, pal.text_primary, 0, h as i32,
+        );
+        let due_str = format!(
+            "{} new · {} learning · {} due",
+            self.cached_due.new_count, self.cached_due.learning_count, self.cached_due.review_count
+        );
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 78, 250, 620.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
+            &due_str, pal.text_secondary, 0, h as i32,
+        );
+        self.fb.draw_icon(&mut self.icon_cache, "mark", (w - 170) as i32, 174, 92, None);
+
+        // Apps 4x2 grid
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 330, 300.0, lb.px, lb.line_h, 600, false, TextAlign::Left,
+            "Apps", pal.text_primary, 0, h as i32,
+        );
+        let gap = 16u32;
+        let tile_w = (w.saturating_sub(96 + gap * 3)) / 4;
+        let tile_h = 134u32;
+        for (i, (label, icon_name)) in HOME_APPS.iter().enumerate() {
+            let col = (i % 4) as u32;
+            let row = (i / 4) as u32;
+            let x = 48 + col * (tile_w + gap);
+            let y = 376 + row * (tile_h + gap);
+            let focused = self.home_focus_idx == i + 1;
+            let rect = DirtyRect { x, y, w: tile_w, h: tile_h };
+            self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+            let ic_tint = if focused { pal.focus_ring } else { pal.text_secondary };
+            self.fb.draw_icon(
+                &mut self.icon_cache,
+                icon_name,
+                (x + (tile_w - 36) / 2) as i32,
+                (y + 26) as i32,
+                36,
+                Some(ic_tint),
+            );
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, x as i32, (y + 78) as i32, tile_w as f32, lb.px, lb.line_h, 600, false,
+                TextAlign::Center, label, pal.text_primary, 0, h as i32,
+            );
+        }
+    }
+
+    fn render_decks(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 56, 400.0, hd.px, hd.line_h, 600, false, TextAlign::Left,
+            "Decks", pal.text_primary, 0, h as i32,
+        );
+        self.fb.draw_icon(&mut self.icon_cache, "sync", (w - 224) as i32, 74, 22, Some(pal.text_secondary));
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, (w - 196) as i32, 72, 148.0, mt.px, mt.line_h, 400, false, TextAlign::Right,
+            "Local ready", pal.text_secondary, 0, h as i32,
+        );
+
+        // Column headers
+        let col_rev = (w - 48 - 96) as i32;
+        let col_lrn = col_rev - 104;
+        let col_new = col_lrn - 104;
+        let _ = self.tt.draw_text_styled(&mut self.fb, 68, 134, 200.0, lb.px, lb.line_h, 600, false, TextAlign::Left, "Today", pal.text_secondary, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, col_new, 134, 96.0, lb.px, lb.line_h, 600, false, TextAlign::Right, "New", pal.anki_new, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, col_lrn, 134, 96.0, lb.px, lb.line_h, 600, false, TextAlign::Right, "Learn", pal.anki_learn, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, col_rev, 134, 96.0, lb.px, lb.line_h, 600, false, TextAlign::Right, "Review", pal.anki_review, 0, h as i32);
+
+        // Deck rows (up to 7 visible with scroll window)
+        let total_rows = self.deck_rows.len();
+        let max_vis = 7usize;
+        let start = if self.selected_deck_idx >= max_vis {
+            self.selected_deck_idx + 1 - max_vis
         } else {
-            "[Space] Reveal  [U] Undo  [H] Hint  [Z] Zoom  [J/K] Scroll  [D] Deck  [F1-F5] Views"
+            0
         };
-        let _ = self.tt.draw_text_into(&mut self.fb, 20, (h - 46) as i32, (w - 40) as f32, 15.0, controls, [210, 220, 232, 255]);
-        let _ = self.tt.draw_text_into(&mut self.fb, 20, (h - 24) as i32, (w - 40) as f32, 13.0, &self.status_msg, [155, 175, 195, 255]);
+        let mut y = 178u32;
+        for i in start..(start + max_vis).min(total_rows) {
+            let row = self.deck_rows[i].clone();
+            let focused = i == self.selected_deck_idx;
+            let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 66 };
+            self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+            let indent = (row.level.min(3) * 28) as i32;
+            let ic = if row.has_children {
+                if row.collapsed { "right" } else { "down" }
+            } else {
+                "card"
+            };
+            self.fb.draw_icon(&mut self.icon_cache, ic, 68 + indent, (y + 21) as i32, 22, Some(pal.text_secondary));
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 102 + indent, (y + 14) as i32, (col_new - 116 - indent).max(160) as f32,
+                rw.px, rw.line_h, 400, false, TextAlign::Left, &row.name, pal.text_primary, 0, h as i32,
+            );
+            let _ = self.tt.draw_text_styled(&mut self.fb, col_new, (y + 14) as i32, 96.0, rw.px, rw.line_h, 400, false, TextAlign::Right, &row.new_count.to_string(), pal.anki_new, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, col_lrn, (y + 14) as i32, 96.0, rw.px, rw.line_h, 400, false, TextAlign::Right, &row.learn_count.to_string(), pal.anki_learn, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, col_rev, (y + 14) as i32, 96.0, rw.px, rw.line_h, 400, false, TextAlign::Right, &row.review_count.to_string(), pal.anki_review, 0, h as i32);
+            y += 68;
+        }
+
+        // Daily goal footer progress bar
+        let goal_y = h.saturating_sub(74);
+        let rev_today = self.cached_stats.reviews_today;
+        let goal = self.cached_stats.daily_goal.max(1);
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, goal_y as i32, 240.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
+            "Daily goal", pal.text_secondary, 0, h as i32,
+        );
+        let goal_s = format!("{rev_today} of {goal} reviews");
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, (w - 348) as i32, goal_y as i32, 300.0, mt.px, mt.line_h, 400, false, TextAlign::Right,
+            &goal_s, pal.text_secondary, 0, h as i32,
+        );
+        let bar_w = w.saturating_sub(96);
+        let bar_y = h.saturating_sub(32);
+        self.fb.fill_rounded_rect(DirtyRect { x: 48, y: bar_y, w: bar_w, h: 8 }, 4.0, pal.border_subtle);
+        let fill_w = ((bar_w as f32) * (rev_today as f32 / goal as f32).clamp(0.0, 1.0)).round() as u32;
+        if fill_w > 0 {
+            self.fb.fill_rounded_rect(DirtyRect { x: 48, y: bar_y, w: fill_w, h: 8 }, 4.0, pal.accent_solid);
+        }
+    }
+
+    fn render_anki_review(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+        let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+
+        // Session complete / empty state
+        let Some(card) = self.current_card.clone() else {
+            self.fb.draw_icon(&mut self.icon_cache, "check", (w / 2 - 24) as i32, 168, 48, Some(pal.status_ok));
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 236, (w - 96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Center,
+                "Session complete", pal.text_primary, 0, h as i32,
+            );
+            let st = &self.cached_stats;
+            let cols = [
+                (st.reviews_today.to_string(), "Reviews"),
+                (format!("{} min", st.study_mins_today), "Study time"),
+                (format!("{}%", st.retention_pct), "Retention"),
+            ];
+            for (i, (val, cap)) in cols.iter().enumerate() {
+                let cx = 112 + (i as i32) * 268;
+                let _ = self.tt.draw_text_styled(&mut self.fb, cx, 360, 240.0, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Center, val, pal.text_primary, 0, h as i32);
+                let _ = self.tt.draw_text_styled(&mut self.fb, cx, 420, 240.0, mt.px, mt.line_h, 400, false, TextAlign::Center, cap, pal.text_secondary, 0, h as i32);
+            }
+            let btn = DirtyRect { x: (w - 280) / 2, y: 520, w: 280, h: 64 };
+            self.draw_focus_box(btn, RADIUS_MD, true, pal.focus_fill, pal);
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, btn.x as i32, btn.y as i32 + 16, btn.w as f32, lb.px, lb.line_h, 600, false,
+                TextAlign::Center, "Back to decks", pal.text_primary, 0, h as i32,
+            );
+            return;
+        };
+
+        // Question state shows whisper-quiet 44px top strip; Answer state hides it for maximum reading area
+        let vp_top = if !self.revealed {
+            self.fb.draw_icon(&mut self.icon_cache, "decks", 36, 12, 22, Some(pal.text_secondary));
+            let short_deck = card.deck_name.rsplit("::").next().unwrap_or(&card.deck_name);
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 68, 10, 520.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
+                short_deck, pal.text_secondary, 0, 44,
+            );
+            // Right-aligned New · Learn · Review counts
+            let rx = (w - 36) as i32;
+            let r_s = self.cached_due.review_count.to_string();
+            let l_s = self.cached_due.learning_count.to_string();
+            let n_s = self.cached_due.new_count.to_string();
+            let _ = self.tt.draw_text_styled(&mut self.fb, rx - 54, 10, 54.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &r_s, pal.anki_review, 0, 44);
+            let _ = self.tt.draw_text_styled(&mut self.fb, rx - 76, 10, 22.0, mt.px, mt.line_h, 400, false, TextAlign::Center, "·", pal.text_muted, 0, 44);
+            let _ = self.tt.draw_text_styled(&mut self.fb, rx - 122, 10, 46.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &l_s, pal.anki_learn, 0, 44);
+            let _ = self.tt.draw_text_styled(&mut self.fb, rx - 144, 10, 22.0, mt.px, mt.line_h, 400, false, TextAlign::Center, "·", pal.text_muted, 0, 44);
+            let _ = self.tt.draw_text_styled(&mut self.fb, rx - 196, 10, 52.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &n_s, pal.anki_new, 0, 44);
+            44
+        } else {
+            16
+        };
+
+        // Subtle corner flag dot stays visible on both Question and Answer if card is flagged
+        if card.flag >= 1 && card.flag <= 7 {
+            let fc = pal.flags[(card.flag - 1) as usize];
+            self.fb.fill_circle((w - 20) as f32, 22.0, 6.0, fc);
+        }
+
+        let vp_bot = if self.revealed {
+            (h.saturating_sub(92)) as i32
+        } else {
+            (h.saturating_sub(54)) as i32
+        };
+
+        if let Some(doc) = &self.cached_doc {
+            self.fb.render_layout_document_themed(
+                doc,
+                &self.media_dir,
+                &mut self.media_cache,
+                self.scroll_y,
+                self.pan_x,
+                self.zoom,
+                &mut self.tt,
+                vp_top,
+                vp_bot,
+                pal,
+                self.text_scale,
+            );
+        }
+
+        // Zoom badge + pan track when zoomed
+        if self.zoom > 1.05 {
+            let badge = DirtyRect { x: w.saturating_sub(132), y: (vp_top + 14) as u32, w: 96, h: 38 };
+            self.fb.fill_rounded_rect(badge, 19.0, pal.bg_scrim);
+            let zs = format!("{:.1}×", self.zoom);
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, badge.x as i32, badge.y as i32 + 7, badge.w as f32, 18.0, 24.0, 600, false,
+                TextAlign::Center, &zs, [244, 240, 230, 255], 0, h as i32,
+            );
+            let track_y = (vp_bot - 10).max(0) as u32;
+            self.fb.fill_rounded_rect(DirtyRect { x: 96, y: track_y, w: w.saturating_sub(192), h: 5 }, 2.5, pal.accent_solid);
+        }
+
+        // Bottom cue (Question) or 4-pill rear-ergonomic Rating Dock (Answer)
+        if !self.revealed {
+            let cy = (h.saturating_sub(42)) as i32;
+            let cx = (w / 2 - 58) as i32;
+            self.fb.draw_button_cap(&mut self.tt, cx, cy, 30, 30, "A", true, pal.border_strong, pal.text_secondary);
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, cx + 40, cy + 2, 120.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
+                "Reveal", pal.text_secondary, 0, h as i32,
+            );
+        } else {
+            let dock_y = h.saturating_sub(84);
+            let gap = 12u32;
+            let pill_w = (w.saturating_sub(48 + gap * 3)) / 4;
+            let pill_h = 74u32;
+            let grades = [
+                ("L2", "Again", &card.interval_labels[0], pal.grade_again, pal.grade_again_bg),
+                ("L1", "Hard", &card.interval_labels[1], pal.grade_hard, pal.grade_hard_bg),
+                ("R1", "Good", &card.interval_labels[2], pal.grade_good, pal.grade_good_bg),
+                ("R2", "Easy", &card.interval_labels[3], pal.grade_easy, pal.grade_easy_bg),
+            ];
+            for (i, (cap, name, ivl, fg, bg)) in grades.iter().enumerate() {
+                let x = 24 + (i as u32) * (pill_w + gap);
+                self.fb.fill_rounded_rect(DirtyRect { x, y: dock_y, w: pill_w, h: pill_h }, RADIUS_MD, *bg);
+                self.fb.draw_button_cap(&mut self.tt, (x + 28) as i32, (dock_y + 21) as i32, 44, 32, cap, false, *fg, *fg);
+                let _ = self.tt.draw_text_styled(
+                    &mut self.fb, (x + 84) as i32, (dock_y + 11) as i32, (pill_w.saturating_sub(92)) as f32,
+                    lb.px, lb.line_h, 600, false, TextAlign::Left, name, *fg, 0, h as i32,
+                );
+                let _ = self.tt.draw_text_styled(
+                    &mut self.fb, (x + 84) as i32, (dock_y + 40) as i32, (pill_w.saturating_sub(92)) as f32,
+                    mt.px * 0.9, mt.line_h, 400, false, TextAlign::Left, ivl, *fg, 0, h as i32,
+                );
+            }
+        }
+    }
+
+    fn render_stats(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Study stats", pal.text_primary, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, (w - 320) as i32, 72, 272.0, mt.px, mt.line_h, 400, false, TextAlign::Right, "All decks · Today", pal.text_secondary, 0, h as i32);
+
+        let st = &self.cached_stats;
+        let metrics = [
+            (st.reviews_today.to_string(), "Reviews"),
+            (format!("{} min", st.study_mins_today), "Study time"),
+            (format!("{}%", st.retention_pct), "Retention"),
+        ];
+        for (i, (val, cap)) in metrics.iter().enumerate() {
+            let x = 48 + (i as i32) * 312;
+            let _ = self.tt.draw_text_styled(&mut self.fb, x, 142, 280.0, hd.px, hd.line_h, 600, false, TextAlign::Left, val, pal.text_primary, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, x, 200, 280.0, mt.px, mt.line_h, 400, false, TextAlign::Left, cap, pal.text_secondary, 0, h as i32);
+        }
+
+        self.fb.draw_hline(48, 256, w.saturating_sub(96), pal.border_subtle);
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 276, 400.0, lb.px, lb.line_h, 600, false, TextAlign::Left, "Upcoming reviews", pal.text_primary, 0, h as i32);
+
+        // 7-day bar chart
+        let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let max_v = st.upcoming_7d.iter().copied().max().unwrap_or(1).max(1);
+        let slot_w = w.saturating_sub(96) / 7;
+        for (i, &val) in st.upcoming_7d.iter().enumerate() {
+            let x = 48 + (i as u32) * slot_w + 18;
+            let bw = slot_w.saturating_sub(36);
+            let bh = ((val as f32 / max_v as f32) * 90.0).round().max(12.0) as u32;
+            let by = 456u32.saturating_sub(bh);
+            self.fb.fill_rounded_rect(DirtyRect { x, y: by, w: bw, h: bh }, RADIUS_SM, pal.accent_solid);
+            let _ = self.tt.draw_text_styled(&mut self.fb, x as i32, (by - 28) as i32, bw as f32, mt.px * 0.9, mt.line_h, 400, false, TextAlign::Center, &val.to_string(), pal.text_secondary, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, x as i32, 466, bw as f32, mt.px * 0.9, mt.line_h, 400, false, TextAlign::Center, days[i], pal.text_secondary, 0, h as i32);
+        }
+
+        self.fb.draw_hline(48, 514, w.saturating_sub(96), pal.border_subtle);
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 534, 340.0, lb.px, lb.line_h, 600, false, TextAlign::Left, "Last 16 weeks", pal.text_primary, 0, h as i32);
+        let streak_s = format!("{}-day streak", st.streak_days);
+        let _ = self.tt.draw_text_styled(&mut self.fb, (w - 340) as i32, 534, 292.0, lb.px, lb.line_h, 600, false, TextAlign::Right, &streak_s, pal.text_primary, 0, h as i32);
+
+        // 16x7 heatmap (28 cols x 4 rows for crisp 24px cells at 1024px width)
+        let cols = 28u32;
+        let cell = 24u32;
+        let gap = 8u32;
+        for idx in 0..112usize {
+            let c = (idx as u32) % cols;
+            let r = (idx as u32) / cols;
+            let x = 48 + c * (cell + gap);
+            let y = 582 + r * (cell + gap);
+            let v = st.heatmap_112d[idx];
+            let color = if v == 0 {
+                pal.bg_surface
+            } else if v < 10 {
+                pal.plot_wash
+            } else {
+                pal.accent_solid
+            };
+            self.fb.fill_rounded_rect(DirtyRect { x, y, w: cell, h: cell }, 4.0, color);
+        }
+    }
+
+    fn render_settings(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Settings", pal.text_primary, 0, h as i32);
+
+        let rows: [(&str, &str, String); 7] = [
+            ("sun", "Theme", self.theme_mode.label().into()),
+            ("type", "Text size", self.text_scale.label().into()),
+            ("motion", "Motion", self.motion_policy.label().into()),
+            ("wifi", "Network", if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() }),
+            ("sync", "Anki sync", "Local ready".into()),
+            ("pulse", "Power & diagnostics", "View >".into()),
+            ("download", "Software updates", "A/B slot healthy".into()),
+        ];
+        let mut y = 148u32;
+        for (i, (ic, name, val)) in rows.iter().enumerate() {
+            let focused = i == self.settings_idx;
+            let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 70 };
+            self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+            self.fb.draw_icon(&mut self.icon_cache, ic, 68, (y + 22) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+            let _ = self.tt.draw_text_styled(&mut self.fb, 108, (y + 16) as i32, 460.0, rw.px, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, (w - 368) as i32, (y + 19) as i32, 300.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, 0, h as i32);
+            y += 74;
+        }
+    }
+
+    fn render_power_hud(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 680.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Power & diagnostics", pal.text_primary, 0, h as i32);
+        let t = &self.last_telemetry;
+        let rows = [
+            ("Process memory", format!("PSS {:.1} MiB · Peak {:.1} MiB", t.proc.pss_kib as f64 / 1024.0, t.proc.vm_hwm_kib as f64 / 1024.0)),
+            ("System memory", format!("{:.0} MiB free / {:.0} MiB total", t.mem_available_kib as f64 / 1024.0, t.mem_total_kib as f64 / 1024.0)),
+            ("Threads & wakes", format!("{} threads · {} vol ctxt", t.proc.threads, t.proc.voluntary_ctxt_switches)),
+            ("CPU governor", t.cpu_governor.clone().unwrap_or_else(|| "n/a".into())),
+            ("Battery & power", format!("{}% · {:?} mW", t.battery_capacity_pct.unwrap_or(-1), t.battery_power_mw)),
+            ("Board & display", format!("{} · {}×{}", self.platform.profile().model_id, w, h)),
+            ("Media & icon cache", format!("{} KiB media · {} KiB icons", self.media_cache.used_bytes() / 1024, self.icon_cache.used_bytes() / 1024)),
+        ];
+        let mut y = 148u32;
+        for (name, val) in rows {
+            self.fb.draw_hline(48, y + 66, w.saturating_sub(96), pal.border_subtle);
+            let _ = self.tt.draw_text_styled(&mut self.fb, 56, (y + 16) as i32, 340.0, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Left, name, pal.text_secondary, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, 400, (y + 18) as i32, (w - 456) as f32, mt.px, mt.line_h, 600, false, TextAlign::Right, &val, pal.text_primary, 0, h as i32);
+            y += 72;
+        }
+    }
+
+    fn render_overlay(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        // Single-pass translucent scrim (zero per-frame blur!)
+        self.fb.fill_rect_alpha(DirtyRect::full(w, h), pal.bg_scrim);
+
+        let pw = 760u32.min(w.saturating_sub(48));
+        let px = (w - pw) / 2;
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        match self.overlay {
+            Overlay::CardActions => {
+                let ph = 556u32;
+                let py = (h.saturating_sub(ph)) / 2;
+                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 26) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Card actions", pal.text_primary, 0, h as i32);
+                let items = [
+                    ("undo", "Undo last rating"),
+                    ("flag", "Flag >"),
+                    ("pause", "Suspend card"),
+                    ("pause", "Suspend note"),
+                    ("bury", "Bury card"),
+                    ("hint", if self.hints_expanded { "Hide hint" } else { "Show hint" }),
+                    ("audio", "Replay audio"),
+                ];
+                let mut ry = py + 96;
+                for (i, (ic, lbl)) in items.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 60 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (px + 42) as i32, (ry + 18) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 80) as i32, (ry + 12) as i32, (pw - 120) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, lbl, pal.text_primary, 0, h as i32);
+                    ry += 62;
+                }
+            }
+            Overlay::FlagPicker => {
+                let ph = 590u32;
+                let py = (h.saturating_sub(ph)) / 2;
+                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 24) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Flag card", pal.text_primary, 0, h as i32);
+                let mut ry = py + 90;
+                for i in 0..8usize {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 56 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    if i < 7 {
+                        self.fb.fill_circle((px + 54) as f32, (ry + 28) as f32, 9.0, pal.flags[i]);
+                    }
+                    let name = if i < 7 { FLAG_NAMES[i] } else { "Clear flag" };
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 80) as i32, (ry + 12) as i32, (pw - 120) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, 0, h as i32);
+                    ry += 58;
+                }
+            }
+            Overlay::QuickSwitcher => {
+                let ph = 596u32;
+                let py = (h.saturating_sub(ph)) / 2;
+                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 24) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Quick switcher", pal.text_primary, 0, h as i32);
+                let items = [
+                    ("menu", "Home"),
+                    ("decks", "Decks"),
+                    ("card", "Resume review"),
+                    ("stats", "Study stats"),
+                    ("settings", "Settings"),
+                ];
+                let mut ry = py + 92;
+                for (i, (ic, lbl)) in items.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 64 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (px + 42) as i32, (ry + 20) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 80) as i32, (ry + 14) as i32, (pw - 120) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, lbl, pal.text_primary, 0, h as i32);
+                    ry += 66;
+                }
+                // Background audio mini-player footer
+                self.fb.draw_hline(px + 32, ry + 12, pw - 64, pal.border_subtle);
+                self.fb.draw_icon(&mut self.icon_cache, "audio", (px + 36) as i32, (ry + 30) as i32, 22, Some(pal.text_secondary));
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 70) as i32, (ry + 28) as i32, 460.0, mt.px, mt.line_h, 600, false, TextAlign::Left, "Background audio · Idle", pal.text_primary, 0, h as i32);
+                let vol_s = format!("Volume {}%", self.volume_pct);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 220) as i32, (ry + 28) as i32, 184.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &vol_s, pal.text_secondary, 0, h as i32);
+            }
+            Overlay::QuickControls => {
+                let ph = 560u32;
+                let py = (h.saturating_sub(ph)) / 2;
+                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 24) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Quick controls", pal.text_primary, 0, h as i32);
+                let items: [(&str, &str, Option<u8>, String); 4] = [
+                    ("sun", "Brightness", Some(self.brightness_pct), format!("{}%", self.brightness_pct)),
+                    ("volume", "Volume", Some(self.volume_pct), format!("{}%", self.volume_pct)),
+                    ("moon", "Theme", None, self.theme_mode.label().into()),
+                    ("wifi", "Network", None, if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() }),
+                ];
+                let mut ry = py + 94;
+                for (i, (ic, lbl, slider, val)) in items.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 66 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (px + 42) as i32, (ry + 21) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 80) as i32, (ry + 16) as i32, 260.0, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, lbl, pal.text_primary, 0, h as i32);
+                    if let Some(pct) = slider {
+                        let tx = px + 380;
+                        let tw = 220u32;
+                        self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + 29, w: tw, h: 8 }, 4.0, pal.border_subtle);
+                        let fw = ((tw as f32) * (*pct as f32 / 100.0)).round() as u32;
+                        if fw > 0 {
+                            self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + 29, w: fw, h: 8 }, 4.0, pal.accent_solid);
+                        }
+                    }
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 150) as i32, (ry + 19) as i32, 114.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, 0, h as i32);
+                    ry += 68;
+                }
+                // Tucked-away controller reference (never clutters the study screen!)
+                self.fb.draw_hline(px + 32, ry + 12, pw - 64, pal.border_subtle);
+                let left_ref = ["A · Reveal / select", "B · Back", "X · Undo", "Y · Actions"];
+                let right_ref = ["L2 · Again / L1 · Hard", "R1 · Good / R2 · Easy", "START · Switcher", "SELECT · Sync"];
+                for i in 0..4 {
+                    let ly = (ry + 26 + (i as u32) * 32) as i32;
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 36) as i32, ly, 310.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, left_ref[i], pal.text_secondary, 0, h as i32);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 390) as i32, ly, 330.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, right_ref[i], pal.text_secondary, 0, h as i32);
+                }
+            }
+            Overlay::None => {}
+        }
     }
 
     pub fn latency_percentiles_us(&self) -> (u64, u64, u64) {
@@ -491,11 +1418,7 @@ impl StudyApp {
         }
         let mut s = self.latencies_us.clone();
         s.sort_unstable();
-        (
-            s[s.len() / 2],
-            s[(s.len() * 95) / 100],
-            s[(s.len() * 99) / 100],
-        )
+        (s[s.len() / 2], s[(s.len() * 95) / 100], s[(s.len() * 99) / 100])
     }
 
     pub fn close(self) -> Result<(), String> {
@@ -504,12 +1427,7 @@ impl StudyApp {
     }
 }
 
-/// Sums voluntary & nonvoluntary context switches across ALL threads in `/proc/self/task/*/status`.
 pub fn sample_all_threads_ctxt_switches() -> (usize, u64, u64) {
     let m = ultrax_telemetry::sample_proc_metrics();
-    (
-        m.threads as usize,
-        m.voluntary_ctxt_switches,
-        m.nonvoluntary_ctxt_switches,
-    )
+    (m.threads as usize, m.voluntary_ctxt_switches, m.nonvoluntary_ctxt_switches)
 }

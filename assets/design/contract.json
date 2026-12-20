@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "tokens": "../tokens.json",
+  "referencePx": [1024, 768],
+  "globalRoles": {
+    "page": "bg.canvas", "inset": "bg.surface", "overlay": "bg.elevated",
+    "backdrop": "bg.scrim", "ink": "text.primary", "detail": "text.secondary",
+    "caption": "text.muted", "selection": "focus.fill", "outline": "focus.ring",
+    "action": "accent.solid", "onAction": "text.on_accent", "rule": "border.subtle",
+    "success": "status.ok", "warning": "status.warn", "error": "status.error"
+  },
+  "components": {
+    "page": {"inset":48, "statusHeight":56, "titleHeight":68, "titleStyle":"heading"},
+    "row": {"height":72, "padding":20, "icon":26, "gap":16, "radius":"md", "titleStyle":"row", "detailStyle":"meta"},
+    "focus": {"stroke":3, "inset":true, "motion":"focus"},
+    "reader": {"measure":812, "titleStyle":"prompt", "bodyStyle":"body", "motion":"scroll"},
+    "media": {"zoomStep":0.5, "minZoom":1, "maxZoom":3, "motion":"zoom"},
+    "sheet": {"width":760, "paddingX":32, "paddingY":28, "rowHeight":62, "radius":"lg", "motion":"sheet"},
+    "player": {"seekSeconds":15, "volumeStepPercent":5, "motion":"control"},
+    "appGrid": {"columns":4, "rows":2, "gap":16, "height":134, "icon":40, "titleStyle":"label", "radius":"md"},
+    "resume": {"height":152, "radius":"lg", "titleStyle":"prompt", "detailStyle":"meta"}
+  },
+  "routes": {
+    "home": ["page","resume","appGrid","focus"],
+    "library": ["page","row","focus"],
+    "reading": ["reader","sheet"],
+    "document": ["media","sheet"],
+    "playback": ["media","player","sheet"],
+    "review": ["reader","media","sheet"],
+    "preferences": ["page","row","focus","sheet"]
+  },
+  "inputs": {"A":"activate","B":"back","Y":"context","X":"secondary","START":"switcher","Fn":"quickControls","holdFnMs":350},
+  "effects": {
+    "defaultBackdrop":"scrim", "availableBackdrops":["scrim"],
+    "motion":["Standard","Reduced","Off"], "idleAnimation":false,
+    "futureSnapshot":{"enabled":false,"downsample":4,"fallback":"scrim","maxCapturesPerOpen":1}
+  }
+}

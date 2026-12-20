@@ -1,0 +1,10 @@
+[
+  {"id":"anki","resumeDetail":"12 new · 4 learning · 38 due","label":"Anki","icon":"decks","route":"review","items":["Cardiac physiology","Renal physiology","Clinical skills"]},
+  {"id":"slides","label":"Slides","icon":"file","route":"document","items":["The cardiac cycle","Membrane transport","Neural pathways"]},
+  {"id":"lectures","label":"Lectures","icon":"audio","route":"playback","items":["Lecture 04 · Cardiac cycle","Lecture 03 · Blood flow","Lecture 02 · Heart sounds"]},
+  {"id":"notebooks","label":"NotebookLM","icon":"book","route":"reading","items":["Lab notes","Physiology notes","Exam outline"]},
+  {"id":"video","label":"YouTube","icon":"play","route":"playback","items":["Saved lectures","Watch later","Offline videos"]},
+  {"id":"sets","label":"Quizlet","icon":"card","route":"review","items":["Anatomy terms","Medical prefixes","Spanish vocabulary"]},
+  {"id":"files","label":"Files","icon":"download","route":"library","items":["On this device","USB storage","Recent imports"]},
+  {"id":"settings","label":"Settings","icon":"settings","route":"preferences","items":["Theme","Text size","Motion"]}
+]

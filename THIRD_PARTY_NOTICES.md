@@ -18,3 +18,7 @@ This project (`r36-ultra-x-study-os`) is licensed under the **GNU Affero General
 6. **Hardware Device Tree References (`arkos4clone` commit `e00ef420`)**:
    - Referenced externally for static DTB inspection (`rk3326-r36ultrax-linux.dtb`, Linux kernel **GPL-2.0**).
    - **Zero proprietary firmware blobs, stock SD images, or personal study decks are committed to this repository.**
+7. **Atkinson Hyperlegible Next (`assets/fonts/atkinson-hyperlegible-next/*.ttf`, v2.001)**:
+   - Copyright (c) 2020, 2024 Braille Institute of America, Inc., a 501(c)(3) Charitable Organization.
+   - Provided by Braille Institute of America, Inc. for use, **without derivatives or alteration**, to the public free of charge for all non-commercial and commercial work (`https://www.BrailleInstitute.org/`).
+   - Bundled as unmodified static TTF files (`Regular`, `RegularItalic`, `SemiBold`, `Bold`) distinct from the AGPL-3.0-or-later project source code.

@@ -10,7 +10,7 @@ A dedicated, distraction-free, offline-first study OS built in Rust for affordab
 
 ### Available Now (Core Study OS)
 - **Anki Flashcards**: Powered by Anki's official scheduling engine (FSRS), with full offline reviews, deck switching, undo, flags, suspend/bury, study stats, and Anki sync support.
-- **Rich Card Display**: TrueType typography, HTML/CSS card styling, Cloze deletions, SVG and Canvas Image Occlusion, interactive hints, zoom/pan, and memory-bounded image decoding for large diagrams.
+- **Native StudyOS UI & Rich Card Display**: Light (*Warm Paper*) and Dark (*Low-Glare Charcoal*) themes, Atkinson Hyperlegible Next typography (with DejaVu symbol fallback), 42 embedded SVG icons, Home / Deck Browser / Card Reviewer with real FSRS intervals / Action Sheet / Quick Switcher / Quick Controls / Study Stats / Settings, plus HTML/CSS styling, Cloze, SVG & Canvas Image Occlusion, hints, zoom/pan, and bounded-memory image decoding.
 - **Handheld Display & Controls**: Direct Linux framebuffer display, gamepad and keyboard input with custom keymaps, and audio playback.
 - **Power & System Telemetry**: Live battery, temperature, CPU, and memory monitoring, along with power profiles, brightness control, and hardware Wi-Fi/LED toggles.
 - **Offline Reliability & Updates**: Clock protection for devices without a real-time clock, crash-safe database writes, signed A/B updates, and optional Tailscale networking.

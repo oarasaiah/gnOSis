@@ -2,6 +2,8 @@
 //! Porter-Duff alpha compositing, measured layout, bounded media caching, and PNG export (R02, R05, R07).
 
 pub mod fbdev;
+pub mod icons;
+pub mod theme;
 
 use std::path::Path;
 
@@ -174,6 +176,199 @@ impl Framebuffer {
         self.mark_dirty(rect);
     }
 
+    #[inline]
+    fn blend_px(&mut self, px: u32, py: u32, rgba: [u8; 4], cov: f32) {
+        if px >= self.width || py >= self.height || cov <= 0.002 {
+            return;
+        }
+        let a = ((rgba[3] as f32 * cov.clamp(0.0, 1.0)).round() as u32).min(255);
+        if a == 0 {
+            return;
+        }
+        let off = (py as usize * self.width as usize + px as usize) * 4;
+        if a == 255 {
+            self.pixels[off..off + 4].copy_from_slice(&[rgba[0], rgba[1], rgba[2], 255]);
+        } else {
+            let inv = 255 - a;
+            self.pixels[off] = ((rgba[0] as u32 * a + self.pixels[off] as u32 * inv) / 255) as u8;
+            self.pixels[off + 1] = ((rgba[1] as u32 * a + self.pixels[off + 1] as u32 * inv) / 255) as u8;
+            self.pixels[off + 2] = ((rgba[2] as u32 * a + self.pixels[off + 2] as u32 * inv) / 255) as u8;
+            self.pixels[off + 3] = 255;
+        }
+    }
+
+    /// Anti-aliased SDF rounded rectangle fill.
+    pub fn fill_rounded_rect(&mut self, rect: DirtyRect, radius: f32, rgba: [u8; 4]) {
+        if rect.w == 0 || rect.h == 0 || rgba[3] == 0 {
+            return;
+        }
+        let r = radius.min(rect.w as f32 * 0.5).min(rect.h as f32 * 0.5).max(0.0);
+        if r <= 0.5 {
+            self.fill_rect_alpha(rect, rgba);
+            return;
+        }
+        let x0 = rect.x.min(self.width);
+        let y0 = rect.y.min(self.height);
+        let x1 = (rect.x + rect.w).min(self.width);
+        let y1 = (rect.y + rect.h).min(self.height);
+        let cx = rect.x as f32 + rect.w as f32 * 0.5;
+        let cy = rect.y as f32 + rect.h as f32 * 0.5;
+        let hx = rect.w as f32 * 0.5 - r;
+        let hy = rect.h as f32 * 0.5 - r;
+        let ri = r.ceil() as u32;
+        for py in y0..y1 {
+            let in_mid_y = py >= rect.y + ri && py < (rect.y + rect.h).saturating_sub(ri);
+            if in_mid_y && rgba[3] == 255 {
+                let row_off = py as usize * self.width as usize;
+                for px in x0..x1 {
+                    let off = (row_off + px as usize) * 4;
+                    self.pixels[off..off + 4].copy_from_slice(&[rgba[0], rgba[1], rgba[2], 255]);
+                }
+                continue;
+            }
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                let dy = (py as f32 + 0.5 - cy).abs() - hy;
+                let sd = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                self.blend_px(px, py, rgba, cov);
+            }
+        }
+        self.mark_dirty(rect);
+    }
+
+    /// Anti-aliased inset rounded-rectangle stroke (exact 3 px inset Pine focus rim).
+    pub fn stroke_rounded_rect_inset(
+        &mut self,
+        rect: DirtyRect,
+        radius: f32,
+        stroke_px: f32,
+        rgba: [u8; 4],
+    ) {
+        if rect.w == 0 || rect.h == 0 || stroke_px <= 0.0 || rgba[3] == 0 {
+            return;
+        }
+        let r = radius.min(rect.w as f32 * 0.5).min(rect.h as f32 * 0.5).max(0.0);
+        let x0 = rect.x.min(self.width);
+        let y0 = rect.y.min(self.height);
+        let x1 = (rect.x + rect.w).min(self.width);
+        let y1 = (rect.y + rect.h).min(self.height);
+        let cx = rect.x as f32 + rect.w as f32 * 0.5;
+        let cy = rect.y as f32 + rect.h as f32 * 0.5;
+        let hx = rect.w as f32 * 0.5 - r;
+        let hy = rect.h as f32 * 0.5 - r;
+        let band = (stroke_px + r + 2.0).ceil() as u32;
+        for py in y0..y1 {
+            let near_y = py < rect.y + band || py >= (rect.y + rect.h).saturating_sub(band);
+            for px in x0..x1 {
+                if !near_y && px >= rect.x + band && px < (rect.x + rect.w).saturating_sub(band) {
+                    continue;
+                }
+                let dx = (px as f32 + 0.5 - cx).abs() - hx;
+                let dy = (py as f32 + 0.5 - cy).abs() - hy;
+                let sd = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
+                // Inset stroke occupies sd in [-stroke_px, 0]
+                let outer = (0.5 - sd).clamp(0.0, 1.0);
+                let inner = (0.5 - (-stroke_px - sd)).clamp(0.0, 1.0);
+                let cov = (outer - inner).clamp(0.0, 1.0);
+                self.blend_px(px, py, rgba, cov);
+            }
+        }
+        self.mark_dirty(rect);
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
+        let x0 = ((cx - r - 1.0).floor().max(0.0) as u32).min(self.width);
+        let y0 = ((cy - r - 1.0).floor().max(0.0) as u32).min(self.height);
+        let x1 = ((cx + r + 1.0).ceil().max(0.0) as u32).min(self.width);
+        let y1 = ((cy + r + 1.0).ceil().max(0.0) as u32).min(self.height);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                self.blend_px(px, py, rgba, cov);
+            }
+        }
+        self.mark_dirty(DirtyRect { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) });
+    }
+
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, stroke_px: f32, rgba: [u8; 4]) {
+        let x0 = ((cx - r - 2.0).floor().max(0.0) as u32).min(self.width);
+        let y0 = ((cy - r - 2.0).floor().max(0.0) as u32).min(self.height);
+        let x1 = ((cx + r + 2.0).ceil().max(0.0) as u32).min(self.width);
+        let y1 = ((cy + r + 2.0).ceil().max(0.0) as u32).min(self.height);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r;
+                let outer = (0.5 - d).clamp(0.0, 1.0);
+                let inner = (0.5 - (-stroke_px - d)).clamp(0.0, 1.0);
+                self.blend_px(px, py, rgba, (outer - inner).clamp(0.0, 1.0));
+            }
+        }
+        self.mark_dirty(DirtyRect { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) });
+    }
+
+    pub fn draw_hline(&mut self, x: u32, y: u32, w: u32, rgba: [u8; 4]) {
+        self.fill_rect_alpha(DirtyRect { x, y, w, h: 1 }, rgba);
+    }
+
+    pub fn draw_icon(
+        &mut self,
+        cache: &mut icons::IconCache,
+        name: &str,
+        x: i32,
+        y: i32,
+        size: u32,
+        tint: Option<[u8; 4]>,
+    ) {
+        if let Some((w, h, rgba)) = cache.get_or_rasterize(name, size, tint) {
+            self.blit_rgba(x, y, w, h, &rgba);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_button_cap(
+        &mut self,
+        tt: &mut TrueTypeRenderer,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        label: &str,
+        circular: bool,
+        border: [u8; 4],
+        fg: [u8; 4],
+    ) {
+        if circular {
+            let r = (w.min(h) as f32) * 0.5;
+            self.stroke_circle(x as f32 + r, y as f32 + r, r, 1.6, border);
+        } else {
+            self.stroke_rounded_rect_inset(
+                DirtyRect { x: x.max(0) as u32, y: y.max(0) as u32, w, h },
+                6.0,
+                1.6,
+                border,
+            );
+        }
+        let font_sz = (h as f32 * 0.54).clamp(16.0, 22.0);
+        let ty = y + ((h as f32 - font_sz * 1.15) * 0.5).round() as i32;
+        let _ = tt.draw_text_styled(
+            self,
+            x,
+            ty,
+            w as f32,
+            font_sz,
+            font_sz * 1.15,
+            600,
+            false,
+            TextAlign::Center,
+            label,
+            fg,
+            0,
+            self.height as i32,
+        );
+    }
+
     pub fn draw_text(&mut self, x: i32, y: i32, scale: u32, text: &str, rgba: [u8; 4]) -> i32 {
         let scale = scale.max(1);
         let step = (6 * scale) as i32;
@@ -341,6 +536,370 @@ impl Framebuffer {
                 }
                 ultrax_render::CanvasDrawOp::FillText { x, y, text, color } => {
                     let _ = tt.draw_text_into(self, ox + *x as i32, oy + *y as i32, 320.0, 16.0, text, *color);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layout_document_themed(
+        &mut self,
+        doc: &ultrax_render::LayoutDocument,
+        media_dir: &Path,
+        media_cache: &mut BoundedByteCache<(u32, u32, Vec<u8>)>,
+        scroll_y: i32,
+        pan_x: i32,
+        zoom: f32,
+        tt: &mut TrueTypeRenderer,
+        viewport_top: i32,
+        viewport_bottom: i32,
+        palette: &theme::ThemePalette,
+        scale: theme::TextScale,
+    ) {
+        let mut y: i32 = viewport_top + 20 - scroll_y;
+        let clamped_zoom = zoom.clamp(0.75, 3.0);
+        let margin_x = if self.width >= 960 { 96 } else { 32 };
+        let pad_x = margin_x - pan_x;
+        let max_w = (self.width as f32 - (margin_x * 2) as f32).max(200.0);
+        let body_m = theme::TypeMetrics::for_role(theme::TypeRole::Body, scale);
+        let prompt_m = theme::TypeMetrics::for_role(theme::TypeRole::Prompt, scale);
+        let heading_m = theme::TypeMetrics::for_role(theme::TypeRole::Heading, scale);
+        let meta_m = theme::TypeMetrics::for_role(theme::TypeRole::Meta, scale);
+
+        for block in &doc.blocks {
+            if y >= viewport_bottom {
+                break;
+            }
+            match block {
+                ultrax_render::LayoutBlock::HorizontalRule => {
+                    if y >= viewport_top && y < viewport_bottom {
+                        self.draw_hline(
+                            margin_x as u32,
+                            y as u32,
+                            self.width.saturating_sub((margin_x * 2) as u32),
+                            palette.border_subtle,
+                        );
+                    }
+                    y += 20;
+                }
+                ultrax_render::LayoutBlock::Heading { level, text, style } => {
+                    let (sz, lh) = match level {
+                        1 => (heading_m.px * 0.85, heading_m.line_h * 0.85),
+                        2 => (prompt_m.px, prompt_m.line_h),
+                        _ => (body_m.px, body_m.line_h),
+                    };
+                    let fg = style.color.unwrap_or(palette.text_primary);
+                    let (_, dh) = tt.draw_text_styled(
+                        self,
+                        pad_x,
+                        y,
+                        max_w,
+                        sz * clamped_zoom.min(1.5),
+                        lh * clamped_zoom.min(1.5),
+                        600,
+                        false,
+                        TextAlign::Left,
+                        text,
+                        fg,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += dh + 14;
+                }
+                ultrax_render::LayoutBlock::Paragraph { text, style } => {
+                    let fg = style.color.unwrap_or(palette.text_primary);
+                    let is_short = text.len() < 72 && !text.contains('\n');
+                    let (sz, lh, align) = if is_short && doc.blocks.len() <= 5 {
+                        (prompt_m.px, prompt_m.line_h, TextAlign::Center)
+                    } else {
+                        (body_m.px, body_m.line_h, TextAlign::Left)
+                    };
+                    if let Some(bg) = style.background_color {
+                        let est_h = (lh * clamped_zoom.min(1.5) + 12.0).round() as u32;
+                        if y + est_h as i32 > viewport_top && y < viewport_bottom {
+                            self.fill_rounded_rect(
+                                DirtyRect {
+                                    x: pad_x.max(0) as u32,
+                                    y: y.max(viewport_top) as u32,
+                                    w: (max_w as u32).min(self.width.saturating_sub(pad_x.max(0) as u32)),
+                                    h: est_h,
+                                },
+                                theme::RADIUS_SM,
+                                bg,
+                            );
+                        }
+                    }
+                    let (_, dh) = tt.draw_text_styled(
+                        self,
+                        pad_x,
+                        y,
+                        max_w,
+                        sz * clamped_zoom.min(1.5),
+                        lh * clamped_zoom.min(1.5),
+                        if style.bold { 600 } else { 400 },
+                        style.italic,
+                        align,
+                        text,
+                        fg,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += dh + 16;
+                }
+                ultrax_render::LayoutBlock::ListItem { text, style } => {
+                    let line = format!("•  {text}");
+                    let fg = style.color.unwrap_or(palette.text_primary);
+                    let (_, dh) = tt.draw_text_styled(
+                        self,
+                        pad_x + 12,
+                        y,
+                        max_w - 12.0,
+                        body_m.px,
+                        body_m.line_h,
+                        if style.bold { 600 } else { 400 },
+                        style.italic,
+                        TextAlign::Left,
+                        &line,
+                        fg,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += dh + 10;
+                }
+                ultrax_render::LayoutBlock::Table { rows } => {
+                    for (ri, row) in rows.iter().enumerate() {
+                        if y >= viewport_bottom {
+                            break;
+                        }
+                        let cols = row.len().max(1) as u32;
+                        let col_w = ((max_w as u32) / cols).max(80);
+                        let row_h = (meta_m.line_h + 16.0).round() as u32;
+                        if y + row_h as i32 > viewport_top {
+                            let bg = if ri == 0 { palette.bg_surface } else { palette.bg_card };
+                            self.fill_rect(
+                                DirtyRect {
+                                    x: pad_x.max(0) as u32,
+                                    y: y.max(viewport_top) as u32,
+                                    w: (max_w as u32).min(self.width),
+                                    h: row_h,
+                                },
+                                bg,
+                            );
+                            self.draw_hline(
+                                pad_x.max(0) as u32,
+                                (y + row_h as i32 - 1).max(0) as u32,
+                                (max_w as u32).min(self.width),
+                                palette.border_subtle,
+                            );
+                        }
+                        for (ci, (cell, is_hdr)) in row.iter().enumerate() {
+                            let _ = tt.draw_text_styled(
+                                self,
+                                pad_x + (ci as u32 * col_w) as i32 + 10,
+                                y + 8,
+                                (col_w - 20) as f32,
+                                meta_m.px,
+                                meta_m.line_h,
+                                if *is_hdr || ri == 0 { 600 } else { 400 },
+                                false,
+                                TextAlign::Left,
+                                cell,
+                                if *is_hdr || ri == 0 { palette.text_primary } else { palette.text_secondary },
+                                viewport_top,
+                                viewport_bottom,
+                            );
+                        }
+                        y += row_h as i32;
+                    }
+                    y += 14;
+                }
+                ultrax_render::LayoutBlock::CollapsibleHint { summary, body, expanded } => {
+                    let h_rect_h = if *expanded { (body_m.line_h * 2.2) as u32 } else { (meta_m.line_h + 20.0) as u32 };
+                    if y + h_rect_h as i32 > viewport_top && y < viewport_bottom {
+                        self.fill_rounded_rect(
+                            DirtyRect {
+                                x: pad_x.max(0) as u32,
+                                y: y.max(viewport_top) as u32,
+                                w: (max_w as u32).min(self.width.saturating_sub(pad_x.max(0) as u32)),
+                                h: h_rect_h,
+                            },
+                            theme::RADIUS_MD,
+                            palette.bg_surface,
+                        );
+                    }
+                    let txt = if *expanded {
+                        format!("{summary}: {body}")
+                    } else {
+                        format!("{summary}  (press H to expand)")
+                    };
+                    let (_, dh) = tt.draw_text_styled(
+                        self,
+                        pad_x + 16,
+                        y + 10,
+                        max_w - 32.0,
+                        meta_m.px,
+                        meta_m.line_h,
+                        if *expanded { 400 } else { 600 },
+                        false,
+                        TextAlign::Left,
+                        &txt,
+                        palette.text_secondary,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += dh.max(h_rect_h as i32) + 14;
+                }
+                ultrax_render::LayoutBlock::Image { src } => {
+                    let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
+                    let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
+                    let cache_key = format!("img:{src}@{target_w}x{target_h}");
+                    let decoded = if let Some(hit) = media_cache.get(&cache_key) {
+                        Some(hit.clone())
+                    } else {
+                        let full = media_dir.join(src);
+                        let res = if src.to_ascii_lowercase().ends_with(".svg") {
+                            std::fs::read_to_string(&full)
+                                .ok()
+                                .and_then(|svg| ultrax_render::rasterize_svg_bounded(&svg, target_w, target_h).ok())
+                        } else {
+                            ultrax_media::decode_file_bounded_rgba(&full, target_w, target_h).ok()
+                        };
+                        if let Some((iw, ih, rgba)) = res {
+                            let b = rgba.len();
+                            media_cache.insert(cache_key, b, (iw, ih, rgba.clone()));
+                            Some((iw, ih, rgba))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((iw, ih, rgba)) = decoded {
+                        let cx = if (iw as i32) < (max_w as i32) {
+                            pad_x + ((max_w as i32 - iw as i32) / 2)
+                        } else {
+                            pad_x
+                        };
+                        if palette.mode == theme::ThemeMode::Dark && y + ih as i32 > viewport_top {
+                            self.fill_rounded_rect(
+                                DirtyRect {
+                                    x: (cx - 8).max(0) as u32,
+                                    y: (y - 8).max(viewport_top) as u32,
+                                    w: (iw + 16).min(self.width),
+                                    h: ih + 16,
+                                },
+                                theme::RADIUS_MD,
+                                palette.media_paper,
+                            );
+                        }
+                        self.blit_rgba_clipped(cx, y, iw, ih, &rgba, viewport_top, viewport_bottom);
+                        y += ih as i32 + 20;
+                    } else {
+                        let (_, dh) = tt.draw_text_styled(
+                            self,
+                            pad_x,
+                            y,
+                            max_w,
+                            meta_m.px,
+                            meta_m.line_h,
+                            400,
+                            true,
+                            TextAlign::Left,
+                            &format!("[Image: {src}]"),
+                            palette.text_muted,
+                            viewport_top,
+                            viewport_bottom,
+                        );
+                        y += dh + 10;
+                    }
+                }
+                ultrax_render::LayoutBlock::Svg { raw_xml } => {
+                    let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
+                    let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
+                    if let Ok((iw, ih, rgba)) = ultrax_render::rasterize_svg_bounded(raw_xml, target_w, target_h) {
+                        let cx = if (iw as i32) < (max_w as i32) {
+                            pad_x + ((max_w as i32 - iw as i32) / 2)
+                        } else {
+                            pad_x
+                        };
+                        if palette.mode == theme::ThemeMode::Dark && y + ih as i32 > viewport_top {
+                            self.fill_rounded_rect(
+                                DirtyRect {
+                                    x: (cx - 8).max(0) as u32,
+                                    y: (y - 8).max(viewport_top) as u32,
+                                    w: (iw + 16).min(self.width),
+                                    h: ih + 16,
+                                },
+                                theme::RADIUS_MD,
+                                palette.media_paper,
+                            );
+                        }
+                        self.blit_rgba_clipped(cx, y, iw, ih, &rgba, viewport_top, viewport_bottom);
+                        y += ih as i32 + 20;
+                    }
+                }
+                ultrax_render::LayoutBlock::ImageOcclusionStack { base_src, mask_svg_src } => {
+                    let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
+                    let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
+                    let mut stack_h = 0i32;
+                    let base_path = media_dir.join(base_src);
+                    if let Ok((iw, ih, rgba)) = ultrax_media::decode_file_bounded_rgba(&base_path, target_w, target_h) {
+                        self.blit_rgba_clipped(pad_x, y, iw, ih, &rgba, viewport_top, viewport_bottom);
+                        stack_h = ih as i32;
+                        if let Ok(svg) = std::fs::read_to_string(media_dir.join(mask_svg_src)) {
+                            if let Ok((mw, mh, mrgba)) = ultrax_render::rasterize_svg_bounded(&svg, iw, ih) {
+                                self.blit_rgba_clipped(pad_x, y, mw, mh, &mrgba, viewport_top, viewport_bottom);
+                            }
+                        }
+                    }
+                    y += stack_h.max(24) + 20;
+                }
+                ultrax_render::LayoutBlock::Canvas { ops } => {
+                    let cw = ((420.0 * clamped_zoom).round() as u32).min(self.width.saturating_sub(40));
+                    let ch = ((220.0 * clamped_zoom).round() as u32).min(360);
+                    if y + ch as i32 > viewport_top && y < viewport_bottom {
+                        self.fill_rounded_rect(
+                            DirtyRect { x: pad_x.max(0) as u32, y: y.max(viewport_top) as u32, w: cw, h: ch },
+                            theme::RADIUS_SM,
+                            palette.media_paper,
+                        );
+                        self.draw_canvas_ops(pad_x, y, ops, tt);
+                    }
+                    y += ch as i32 + 16;
+                }
+                ultrax_render::LayoutBlock::AudioControl { filename } => {
+                    let (_, dh) = tt.draw_text_styled(
+                        self,
+                        pad_x,
+                        y,
+                        max_w,
+                        meta_m.px,
+                        meta_m.line_h,
+                        600,
+                        false,
+                        TextAlign::Left,
+                        &format!("Audio: {filename}"),
+                        palette.accent_solid,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += dh + 12;
+                }
+                ultrax_render::LayoutBlock::UnsupportedNotice { feature, detail } => {
+                    let (_, dh) = tt.draw_text_styled(
+                        self,
+                        pad_x,
+                        y,
+                        max_w,
+                        meta_m.px,
+                        meta_m.line_h,
+                        400,
+                        true,
+                        TextAlign::Left,
+                        &format!("[Unsupported {feature}: {detail}]"),
+                        palette.status_warn,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += dh + 12;
                 }
             }
         }
@@ -657,14 +1216,32 @@ pub struct TrueTypeRenderer {
 impl TrueTypeRenderer {
     pub fn load_default() -> Self {
         let mut font_system = cosmic_text::FontSystem::new();
-        let mut has_font = false;
-        let mut loaded_path = None;
+        let has_font: bool;
+        let loaded_path: Option<String>;
         let mut candidates: Vec<String> = Vec::new();
         if let Ok(env_p) = std::env::var("ULTRAX_FONT_PATH") {
             if !env_p.is_empty() {
                 candidates.push(env_p);
             }
         }
+        // Load unmodified Atkinson Hyperlegible Next v2.001 (Regular, Italic, SemiBold, Bold)
+        // embedded directly so standalone ARM64/VM binaries always have crisp typography.
+        font_system.db_mut().load_font_data(
+            include_bytes!("../../../assets/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-Regular.ttf").to_vec()
+        );
+        font_system.db_mut().load_font_data(
+            include_bytes!("../../../assets/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-RegularItalic.ttf").to_vec()
+        );
+        font_system.db_mut().load_font_data(
+            include_bytes!("../../../assets/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-SemiBold.ttf").to_vec()
+        );
+        font_system.db_mut().load_font_data(
+            include_bytes!("../../../assets/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-Bold.ttf").to_vec()
+        );
+        has_font = true;
+        loaded_path = Some("embedded:AtkinsonHyperlegibleNext".to_string());
+
+        // Also load DejaVuSans (or ULTRAX_FONT_PATH) into the same FontSystem DB for Greek/medical/RTL fallback.
         for c in [
             "./assets/fonts/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -677,8 +1254,6 @@ impl TrueTypeRenderer {
             if Path::new(&candidate).exists()
                 && font_system.db_mut().load_font_file(&candidate).is_ok()
             {
-                has_font = true;
-                loaded_path = Some(candidate);
                 break;
             }
         }
@@ -787,6 +1362,96 @@ impl TrueTypeRenderer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl TrueTypeRenderer {
+    /// Styled Atkinson Hyperlegible Next + DejaVu fallback text renderer returning `(measured_w, measured_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_styled(
+        &mut self,
+        fb: &mut Framebuffer,
+        x: i32,
+        y: i32,
+        max_w: f32,
+        font_size: f32,
+        line_h: f32,
+        weight: u16,
+        italic: bool,
+        align: TextAlign,
+        text: &str,
+        rgba: [u8; 4],
+        clip_top: i32,
+        clip_bottom: i32,
+    ) -> (i32, i32) {
+        self.maybe_evict_swash_cache(text.len().saturating_mul((font_size as usize).max(12) * 8));
+        if !self.has_font {
+            let h = fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
+            return (max_w as i32, h);
+        }
+        use cosmic_text::{Align, Attrs, Buffer, Color, Family, Metrics, Shaping, Style, Weight};
+        let metrics = Metrics::new(font_size, line_h.max(font_size * 1.1));
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(&mut self.font_system, Some(max_w.max(16.0)), None);
+        let attrs = Attrs::new()
+            .family(Family::Name("Atkinson Hyperlegible Next"))
+            .weight(Weight(weight))
+            .style(if italic { Style::Italic } else { Style::Normal });
+        let ct_align = match align {
+            TextAlign::Left => Some(Align::Left),
+            TextAlign::Center => Some(Align::Center),
+            TextAlign::Right => Some(Align::Right),
+        };
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        for line in buffer.lines.iter_mut() {
+            line.set_align(ct_align);
+        }
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut max_line_w = 0.0f32;
+        let mut run_count = 0usize;
+        for run in buffer.layout_runs() {
+            run_count += 1;
+            if run.line_w > max_line_w {
+                max_line_w = run.line_w;
+            }
+        }
+        let measured_h = (run_count.max(1) as f32 * line_h.max(font_size * 1.1)).ceil() as i32;
+        let top = clip_top.max(0);
+        let bottom = clip_bottom.min(fb.height as i32);
+        let fb_w = fb.width as i32;
+        let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+        buffer.draw(&mut self.font_system, &mut self.swash_cache, color, |gx, gy, w, h, c| {
+            if w == 0 || h == 0 || c.a() == 0 {
+                return;
+            }
+            let px = x + gx;
+            let py = y + gy;
+            if px < 0 || py < top || px >= fb_w || py >= bottom {
+                return;
+            }
+            let off = (py as usize * fb.width as usize + px as usize) * 4;
+            let a = c.a() as u32;
+            let inv = 255 - a;
+            fb.pixels[off] = ((c.r() as u32 * a + fb.pixels[off] as u32 * inv) / 255) as u8;
+            fb.pixels[off + 1] = ((c.g() as u32 * a + fb.pixels[off + 1] as u32 * inv) / 255) as u8;
+            fb.pixels[off + 2] = ((c.b() as u32 * a + fb.pixels[off + 2] as u32 * inv) / 255) as u8;
+            fb.pixels[off + 3] = 255;
+        });
+        fb.mark_dirty(DirtyRect {
+            x: x.max(0) as u32,
+            y: y.max(top) as u32,
+            w: (max_w as u32).min(fb.width),
+            h: (measured_h.max(1) as u32).min(fb.height),
+        });
+        (max_line_w.ceil() as i32, measured_h)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +1494,33 @@ mod glyph_verification_tests {
         let _ = tt.draw_text_into(&mut fb, 20, 100, 960.0, 24.0, "الطب القلبي", [240, 245, 250, 255]);
         let rtl_px = fb.count_non_bg_pixels(DirtyRect { x: 20, y: 100, w: 900, h: 48 }, bg);
         assert!(rtl_px > 50, "Arabic RTL rendered too few pixels: {rtl_px}");
+    }
+}
+
+#[cfg(test)]
+mod design_system_tests {
+    use super::*;
+
+    #[test]
+    fn all_42_svg_icons_rasterize_cleanly_in_bounded_cache() {
+        let mut cache = icons::IconCache::new();
+        let pal = theme::ThemePalette::light();
+        for name in icons::ALL_ICON_NAMES {
+            let tint = if *name == "mark" { None } else { Some(pal.text_primary) };
+            let (w, h, rgba) = cache.get_or_rasterize(name, 24, tint).unwrap_or_else(|| panic!("icon {name} failed"));
+            assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+        }
+        assert!(cache.used_bytes() < 512 * 1024);
+    }
+
+    #[test]
+    fn sdf_rounded_rect_and_inset_focus_rim_render_cleanly() {
+        let pal = theme::ThemePalette::light();
+        let mut fb = Framebuffer::with_size(200, 120);
+        fb.fill_rect(DirtyRect::full(200, 120), pal.bg_canvas);
+        fb.fill_rounded_rect(DirtyRect { x: 20, y: 20, w: 160, h: 72 }, theme::RADIUS_MD, pal.focus_fill);
+        fb.stroke_rounded_rect_inset(DirtyRect { x: 20, y: 20, w: 160, h: 72 }, theme::RADIUS_MD, theme::FOCUS_STROKE_PX, pal.focus_ring);
+        let non_bg = fb.count_non_bg_pixels(DirtyRect { x: 20, y: 20, w: 160, h: 72 }, pal.bg_canvas);
+        assert!(non_bg > 5000);
     }
 }

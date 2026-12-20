@@ -403,8 +403,11 @@ impl StudyClock for DeterministicClock {
 #[derive(Debug, Clone)]
 pub struct PresentedCard {
     pub card_id: CardId,
+    pub note_id: i64,
     pub deck_id: DeckId,
     pub deck_name: String,
+    pub flag: u32,
+    pub interval_labels: [String; 4],
     pub question_html: String,
     pub answer_html: String,
     pub css: String,
@@ -413,6 +416,30 @@ pub struct PresentedCard {
     pub hard_state: anki::scheduler::states::CardState,
     pub good_state: anki::scheduler::states::CardState,
     pub easy_state: anki::scheduler::states::CardState,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeckRow {
+    pub deck_id: DeckId,
+    pub name: String,
+    pub full_name: String,
+    pub level: u32,
+    pub has_children: bool,
+    pub collapsed: bool,
+    pub new_count: u32,
+    pub learn_count: u32,
+    pub review_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudentStats {
+    pub reviews_today: u32,
+    pub study_mins_today: u32,
+    pub retention_pct: u32,
+    pub daily_goal: u32,
+    pub upcoming_7d: [u32; 7],
+    pub heatmap_112d: [u32; 112],
+    pub streak_days: u32,
 }
 
 impl StudyBackend {
@@ -447,7 +474,22 @@ impl StudyBackend {
             return Ok(None);
         };
         let card_id = qc.card.id();
+        let note_id = qc.card.note_id().0;
         let deck_id = qc.card.deck_id();
+        let flag: u32 = self
+            .col
+            .storage
+            .db()
+            .query_row("SELECT flags & 7 FROM cards WHERE id = ?1", [card_id.0], |r| r.get::<_, u32>(0))
+            .unwrap_or(0);
+        let labels_vec = self.col.describe_next_states(&qc.states).unwrap_or_default();
+        let defaults = ["<1m", "6m", "10m", "4d"];
+        let interval_labels = [
+            labels_vec.first().cloned().unwrap_or_else(|| defaults[0].to_string()),
+            labels_vec.get(1).cloned().unwrap_or_else(|| defaults[1].to_string()),
+            labels_vec.get(2).cloned().unwrap_or_else(|| defaults[2].to_string()),
+            labels_vec.get(3).cloned().unwrap_or_else(|| defaults[3].to_string()),
+        ];
         let deck_name = self
             .list_decks()
             .ok()
@@ -459,8 +501,11 @@ impl StudyBackend {
             .map_err(|e| format!("render_existing_card failed: {e:?}"))?;
         Ok(Some(PresentedCard {
             card_id,
+            note_id,
             deck_id,
             deck_name,
+            flag,
+            interval_labels,
             question_html: rendered.question().into_owned(),
             answer_html: rendered.answer().into_owned(),
             css: rendered.css,
@@ -520,6 +565,151 @@ impl StudyBackend {
             .set_card_flag(&[card_id], flag)
             .map_err(|e| format!("set_card_flag failed: {e:?}"))?;
         Ok(())
+    }
+
+    pub fn suspend_note(&mut self, card_id: CardId) -> Result<(), String> {
+        let ids: Vec<CardId> = {
+            let db = self.col.storage.db();
+            let mut stmt = db
+                .prepare("SELECT id FROM cards WHERE nid = (SELECT nid FROM cards WHERE id = ?1)")
+                .map_err(|e| format!("suspend_note prepare: {e}"))?;
+            let rows: Vec<CardId> = stmt.query_map([card_id.0], |r| Ok(CardId(r.get::<_, i64>(0)?)))
+                .map_err(|e| format!("suspend_note query: {e}"))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        if !ids.is_empty() {
+            self.col
+                .bury_or_suspend_cards(&ids, BuryOrSuspendMode::Suspend)
+                .map_err(|e| format!("suspend_note failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn deck_tree_rows(&mut self) -> Result<Vec<DeckRow>, String> {
+        let tree = self
+            .col
+            .deck_tree(None)
+            .map_err(|e| format!("deck_tree failed: {e:?}"))?;
+        let mut out = Vec::new();
+        fn walk(
+            node: &anki_proto::decks::DeckTreeNode,
+            prefix: &str,
+            out: &mut Vec<DeckRow>,
+        ) {
+            for ch in &node.children {
+                let full_name = if prefix.is_empty() {
+                    ch.name.clone()
+                } else {
+                    format!("{prefix}::{}", ch.name)
+                };
+                out.push(DeckRow {
+                    deck_id: DeckId(ch.deck_id),
+                    name: ch.name.clone(),
+                    full_name: full_name.clone(),
+                    level: ch.level.saturating_sub(1),
+                    has_children: !ch.children.is_empty(),
+                    collapsed: ch.collapsed,
+                    new_count: ch.new_count,
+                    learn_count: ch.learn_count,
+                    review_count: ch.review_count,
+                });
+                if !ch.collapsed {
+                    walk(ch, &full_name, out);
+                }
+            }
+        }
+        walk(&tree, "", &mut out);
+        Ok(out)
+    }
+
+    pub fn toggle_deck_collapsed(&mut self, deck_id: DeckId, currently_collapsed: bool) -> Result<(), String> {
+        self.col
+            .set_deck_collapsed(
+                deck_id,
+                !currently_collapsed,
+                anki_proto::decks::set_deck_collapsed_request::Scope::Reviewer,
+            )
+            .map_err(|e| format!("set_deck_collapsed failed: {e:?}"))?;
+        Ok(())
+    }
+
+    pub fn student_stats(&self, now_unix_secs: i64) -> StudentStats {
+        let db = self.col.storage.db();
+        let day_secs = 86_400i64;
+        let today_start_ms = (now_unix_secs - (now_unix_secs.rem_euclid(day_secs))) * 1000;
+
+        let (reviews_today, study_ms_today, pass_today): (i64, i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(time), 0), COALESCE(SUM(CASE WHEN ease > 1 THEN 1 ELSE 0 END), 0) FROM revlog WHERE id >= ?1",
+                [today_start_ms],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0, 0));
+
+        let retention_pct = if reviews_today > 0 {
+            ((pass_today as f64 / reviews_today as f64) * 100.0).round() as u32
+        } else {
+            let (tot, pass): (i64, i64) = db
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN ease > 1 THEN 1 ELSE 0 END), 0) FROM revlog",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+            if tot > 0 {
+                ((pass as f64 / tot as f64) * 100.0).round() as u32
+            } else {
+                100
+            }
+        };
+
+        let mut heatmap_112d = [0u32; 112];
+        let start_112_ms = today_start_ms - 111 * day_secs * 1000;
+        if let Ok(mut stmt) = db.prepare("SELECT id FROM revlog WHERE id >= ?1") {
+            if let Ok(rows) = stmt.query_map([start_112_ms], |r| r.get::<_, i64>(0)) {
+                for id_ms in rows.flatten() {
+                    let idx = ((id_ms - start_112_ms) / (day_secs * 1000)).clamp(0, 111) as usize;
+                    heatmap_112d[idx] = heatmap_112d[idx].saturating_add(1);
+                }
+            }
+        }
+        let mut streak_days = 0u32;
+        for &c in heatmap_112d.iter().rev() {
+            if c > 0 {
+                streak_days += 1;
+            } else if streak_days > 0 {
+                break;
+            } else {
+                // Allow streak to still count if user hasn't reviewed today yet
+                continue;
+            }
+        }
+
+        let mut upcoming_7d = [0u32; 7];
+        let crt_secs: i64 = db
+            .query_row("SELECT crt FROM col LIMIT 1", [], |r| r.get(0))
+            .unwrap_or(now_unix_secs);
+        let today_day = ((now_unix_secs - crt_secs) / day_secs).max(0);
+        if let Ok(mut stmt) = db.prepare("SELECT due FROM cards WHERE queue = 2 AND due >= ?1 AND due < ?2") {
+            if let Ok(rows) = stmt.query_map([today_day, today_day + 7], |r| r.get::<_, i64>(0)) {
+                for due in rows.flatten() {
+                    let d = (due - today_day).clamp(0, 6) as usize;
+                    upcoming_7d[d] = upcoming_7d[d].saturating_add(1);
+                }
+            }
+        }
+
+        StudentStats {
+            reviews_today: reviews_today.max(0) as u32,
+            study_mins_today: ((study_ms_today.max(0) + 59_999) / 60_000) as u32,
+            retention_pct,
+            daily_goal: 120,
+            upcoming_7d,
+            heatmap_112d,
+            streak_days,
+        }
     }
 
     /// Explicitly seeds a synthetic compatibility-corpus deck into a disposable collection.
