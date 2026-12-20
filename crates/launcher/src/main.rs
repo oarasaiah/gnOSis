@@ -8,11 +8,9 @@ use std::time::Instant;
 use ultrax_anki_adapter::{StudyBackend, StudyGrade};
 use ultrax_clock_guard::CheckpointPolicy;
 use ultrax_input::{InputMapper, KeyState, RawInputEvent, StudyAction};
-use ultrax_media::{decode_bounded_rgba, encode_rgba_png, RectF};
-use ultrax_render::OcclusionMask;
+use ultrax_media::decode_bounded_rgba;
 use ultrax_platform::HardwareProfile;
 use ultrax_telemetry::{sample_proc_metrics, summarize_latencies_us};
-use ultrax_ui::StudyUiPrototype;
 
 fn run_self_check() {
     let profile = HardwareProfile::provisional_r36_ultra_x();
@@ -254,247 +252,51 @@ fn run_bench_media_file(path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn run_bench_ui() -> Result<(), String> {
-    let mut ui = StudyUiPrototype::new();
-    let _ = ui.fb.take_dirty();
-    let mut reveal_us = Vec::with_capacity(100);
-    let mut full_q_us = Vec::with_capacity(100);
-    for _ in 0..100 {
-        let t0 = Instant::now();
-        let _ = ui.render_question();
-        full_q_us.push(t0.elapsed().as_micros() as u64);
-        let t1 = Instant::now();
-        let _ = ui.render_reveal();
-        reveal_us.push(t1.elapsed().as_micros() as u64);
-    }
-    // Measure actual 2-second blocking idle wait (channel recv_timeout)
-    let before_idle = sample_proc_metrics();
-    let (_tx, rx) = std::sync::mpsc::channel::<()>();
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-    let after_idle = sample_proc_metrics();
-
-    let q_sum = summarize_latencies_us(&mut full_q_us);
-    let r_sum = summarize_latencies_us(&mut reveal_us);
-    println!(
-        r#"{{"mode":"bench-ui","arch":"{}","fb_bytes":{},"question_p50_us":{},"question_p95_us":{},"reveal_p50_us":{},"reveal_p95_us":{},"idle_2s_vol_ctxt_delta":{},"idle_2s_nonvol_ctxt_delta":{},"pss_kib":{},"vm_hwm_kib":{},"threads":{}}}"#,
-        env::consts::ARCH,
-        ui.fb.byte_len(),
-        q_sum.p50_us,
-        q_sum.p95_us,
-        r_sum.p50_us,
-        r_sum.p95_us,
-        after_idle.voluntary_ctxt_switches.saturating_sub(before_idle.voluntary_ctxt_switches),
-        after_idle.nonvoluntary_ctxt_switches.saturating_sub(before_idle.nonvoluntary_ctxt_switches),
-        after_idle.pss_kib,
-        after_idle.vm_hwm_kib,
-        after_idle.threads
-    );
-    Ok(())
-}
-
-
-fn run_integrated_demo(work_dir: PathBuf, shot_dir: PathBuf) -> Result<(), String> {
-    let t_total = Instant::now();
-    let _safe_guard = ultrax_storage::SafeDisposableDir::open_or_create_marked(&work_dir)?;
-    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&shot_dir).map_err(|e| e.to_string())?;
-
-    let col_path = work_dir.join("collection.anki2");
-    let ckpt_path = work_dir.join("clock.ckpt");
-    let base_wall = 1_797_100_000i64;
-
-    // Step 1-2: Open official Anki 26.11 DB (FSRS) & seed synthetic deck
-    let mut backend = StudyBackend::open(&col_path, &ckpt_path, 1)?;
-    let deck_id = backend.seed_synthetic_deck("ANATOMY::CARDIAC", 6)?;
-    backend.configure_deck_limits(deck_id, 9999, 9999, true)?;
-    let before = backend.due_counts()?;
-
-    let mut ui = StudyUiPrototype::new();
-    let _ = ui.render_deck_select("ANATOMY::CARDIAC", before.new_count, before.learning_count, before.review_count);
-    fs::write(shot_dir.join("01_deck_select.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
-
-    // Step 3-4: Generate synthetic medical diagram PNG, decode via streaming PNG decoder, render Question + IO mask
-    let (dw, dh) = (640u32, 300u32);
-    let mut raw_diag = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh {
-        for x in 0..dw {
-            let off = ((y * dw + x) * 4) as usize;
-            let grid = if x % 40 == 0 || y % 40 == 0 { 65 } else { 42 };
-            raw_diag[off] = grid;
-            raw_diag[off + 1] = grid + 10;
-            raw_diag[off + 2] = grid + 25;
-            raw_diag[off + 3] = 255;
-        }
-    }
-    let diag_png = encode_rgba_png(dw, dh, &raw_diag)?;
-    let t_dec = Instant::now();
-    let (iw, ih, decoded) = decode_bounded_rgba(&diag_png, 640, 300)?;
-    let decode_us = t_dec.elapsed().as_micros() as u64;
-
-    let io_masks = vec![
-        OcclusionMask { id: "m1".into(), rect: RectF { x: 80.0, y: 60.0, w: 180.0, h: 64.0 }, active: true },
-        OcclusionMask { id: "m2".into(), rect: RectF { x: 360.0, y: 150.0, w: 190.0, h: 64.0 }, active: false },
-    ];
-
-    let t_ren = Instant::now();
-    let _ = ui.render_study_card(
-        "ANATOMY::CARDIAC",
-        "THE [ORGANELLE] GENERATES ATP VIA OXPHOS",
-        None,
-        Some((iw, ih, &decoded)),
-        &io_masks,
-        0,
-    );
-    let render_us = t_ren.elapsed().as_micros() as u64;
-    fs::write(shot_dir.join("02_card_question.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
-
-    // Step 5: Scroll down
-    let _ = ui.render_study_card(
-        "ANATOMY::CARDIAC",
-        "THE [ORGANELLE] GENERATES ATP VIA OXPHOS",
-        None,
-        Some((iw, ih, &decoded)),
-        &io_masks,
-        60,
-    );
-    fs::write(shot_dir.join("03_card_scrolled.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
-
-    // Step 6: Reveal answer
-    let _ = ui.render_study_card(
-        "ANATOMY::CARDIAC",
-        "THE MITOCHONDRIA GENERATES ATP VIA OXPHOS",
-        Some("ANSWER: MITOCHONDRIA (INNER MEMBRANE)"),
-        Some((iw, ih, &decoded)),
-        &io_masks,
-        0,
-    );
-    fs::write(shot_dir.join("04_card_answer.png"), ui.fb.export_png()?).map_err(|e| e.to_string())?;
-
-    // Step 7-8: Accept all 4 ratings via InputMapper + ClockGuard and commit durably
-    let mut mapper = InputMapper::candidate_r36_ultra_x(0);
-    let t_db = Instant::now();
-    for (idx, (code, grade)) in [
-        (0x138u16, StudyGrade::Again),
-        (0x136u16, StudyGrade::Hard),
-        (0x137u16, StudyGrade::Good),
-        (0x139u16, StudyGrade::Easy),
-    ].iter().enumerate() {
-        mapper.set_answer_revealed(true);
-        let _ = mapper.handle_event(RawInputEvent { code: *code, state: KeyState::Pressed, timestamp_ms: (idx as u64 + 1) * 100 });
-        backend.review_next_card(*grade, 1200, base_wall + (idx as i64) * 5, (idx as u64 + 1) * 5)?;
-    }
-    let db_commit_us = t_db.elapsed().as_micros() as u64;
-    backend.close(30)?;
-
-    // Step 9: Restart and verify persisted scheduling state
-    let mut reopened = StudyBackend::open(&col_path, &ckpt_path, 0)?;
-    let after = reopened.due_counts()?;
-    reopened.close(0)?;
-
-    // Step 10: Integrated resource telemetry (process + whole-system /proc/meminfo)
-    let pm = sample_proc_metrics();
-    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mem_avail_kib: u64 = meminfo
-        .lines()
-        .find(|l| l.starts_with("MemAvailable:"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    println!(
-        r#"{{"mode":"integrated-demo","arch":"{}","status":"ok","total_ms":{},"decode_us":{},"render_us":{},"db_commit_4_reviews_us":{},"before_new":{},"after_new":{},"after_learning":{},"screenshots":4,"pss_kib":{},"rss_kib":{},"vm_hwm_kib":{},"sys_mem_avail_kib":{},"threads":{}}}"#,
-        env::consts::ARCH,
-        t_total.elapsed().as_millis(),
-        decode_us,
-        render_us,
-        db_commit_us,
-        before.new_count,
-        after.new_count,
-        after.learning_count,
-        pm.pss_kib,
-        pm.rss_kib,
-        pm.vm_hwm_kib,
-        mem_avail_kib,
-        pm.threads
-    );
-    Ok(())
-}
-
-
-/// Genuine interactive event-driven study session (stdin keycodes routed through InputMapper & ClockGuard).
-fn run_interactive(work_dir: PathBuf) -> Result<(), String> {
+/// Interactive TTY study session driving the single shared `StudyApp`.
+/// Never auto-seeds empty real collections.
+fn run_interactive(col_dir: PathBuf) -> Result<(), String> {
     use std::io::{self, BufRead, Write};
-    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    let col_path = work_dir.join("collection.anki2");
-    let ckpt_path = work_dir.join("clock.ckpt");
-    let mut wall = 1_797_100_000i64;
-    let mut mono = 1u64;
-
-    let mut backend = StudyBackend::open(&col_path, &ckpt_path, mono)?;
-    let counts = backend.due_counts()?;
-    if counts.new_count == 0 && counts.learning_count == 0 && counts.review_count == 0 {
-        let did = backend.seed_synthetic_deck("Interactive::Study", 5)?;
-        backend.configure_deck_limits(did, 9999, 9999, true)?;
-    }
-
-    let mut mapper = InputMapper::candidate_r36_ultra_x(0);
-    let mut scroll_y = 0i32;
-    let mut zoom = 1.0f32;
-    let mut revealed = false;
-
-    println!("Ultra X Interactive Mode | Keys: [a]=Reveal [1-4]=Again/Hard/Good/Easy [u]=Undo [j/k]=Scroll [+/-]=Zoom [s]=Settings [q]=Quit");
+    let mut app = app::StudyApp::open(&col_dir, Box::new(ultrax_anki_adapter::SystemStudyClock::new()))?;
+    println!("Study OS Interactive TTY | [Enter]=Reveal [1-4]=Again/Hard/Good/Easy [u]=Undo [d]=NextDeck [h]=Hint [z]=Zoom [j/k]=Scroll [f]=Flag [s]=Suspend [b]=Bury [q]=Quit");
+    println!("STATUS: {}", app.status_msg);
     let stdin = io::stdin();
-    let mut ts = 100u64;
     for line in stdin.lock().lines() {
         let cmd = line.map_err(|e| e.to_string())?.trim().to_lowercase();
-        ts += 100;
-        match cmd.as_str() {
+        let act = match cmd.as_str() {
             "q" => break,
-            "a" | "" => {
-                revealed = true;
-                mapper.set_answer_revealed(true);
-                println!("STATE: ANSWER_REVEALED (scroll={scroll_y}, zoom={zoom:.1}x)");
+            "" | " " | "r" => Some(app::AppAction::Reveal),
+            "1" => Some(app::AppAction::Grade(StudyGrade::Again)),
+            "2" => Some(app::AppAction::Grade(StudyGrade::Hard)),
+            "3" => Some(app::AppAction::Grade(StudyGrade::Good)),
+            "4" => Some(app::AppAction::Grade(StudyGrade::Easy)),
+            "u" => Some(app::AppAction::Undo),
+            "d" => Some(app::AppAction::NextDeck),
+            "h" => Some(app::AppAction::ToggleHints),
+            "z" => Some(app::AppAction::ToggleZoom),
+            "j" => Some(app::AppAction::ScrollDown),
+            "k" => Some(app::AppAction::ScrollUp),
+            "f" => Some(app::AppAction::Flag(1)),
+            "s" => Some(app::AppAction::Suspend),
+            "b" => Some(app::AppAction::Bury),
+            other => {
+                println!("UNKNOWN: {other}");
+                None
             }
-            "1" | "2" | "3" | "4" => {
-                let code = match cmd.as_str() {
-                    "1" => 0x138,
-                    "2" => 0x136,
-                    "3" => 0x137,
-                    _ => 0x139,
-                };
-                if let Some(act) = mapper.handle_event(RawInputEvent { code, state: KeyState::Pressed, timestamp_ms: ts }) {
-                    let g = match act {
-                        StudyAction::GradeAgain => StudyGrade::Again,
-                        StudyAction::GradeHard => StudyGrade::Hard,
-                        StudyAction::GradeGood => StudyGrade::Good,
-                        _ => StudyGrade::Easy,
-                    };
-                    let cid = backend.review_next_card(g, 1000, wall, mono)?;
-                    wall += 5;
-                    mono += 5;
-                    revealed = false;
-                    println!("GRADED: {g:?} card={cid:?}");
-                } else {
-                    println!("BLOCKED: reveal answer first (press 'a')");
-                }
-            }
-            "u" => {
-                let _ = backend.undo()?;
-                println!("UNDO: OK");
-            }
-            "j" => { scroll_y += 40; println!("SCROLL: y={scroll_y}"); }
-            "k" => { scroll_y = (scroll_y - 40).max(0); println!("SCROLL: y={scroll_y}"); }
-            "+" => { zoom = (zoom + 0.5).min(4.0); println!("ZOOM: {zoom:.1}x"); }
-            "-" => { zoom = (zoom - 0.5).max(1.0); println!("ZOOM: {zoom:.1}x"); }
-            "s" => {
-                let c = backend.due_counts()?;
-                println!("SETTINGS: power=BatterySaving clock=OK due=(new={},lrn={},rev={}) revealed={revealed}", c.new_count, c.learning_count, c.review_count);
-            }
-            _ => println!("UNKNOWN: {cmd}"),
+        };
+        if let Some(a) = act {
+            let out = app.handle_action(a);
+            println!(
+                "{} | card={:?} | revealed={} | {:.2} ms | {}",
+                if out.ok { "OK" } else { "ERR" },
+                out.active_card_id,
+                out.revealed,
+                out.latency_us as f64 / 1000.0,
+                out.message
+            );
         }
         let _ = io::stdout().flush();
     }
-    backend.close(mono)?;
+    app.close()?;
     println!("INTERACTIVE_EXIT=OK");
     Ok(())
 }
@@ -502,6 +304,10 @@ fn run_interactive(work_dir: PathBuf) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
+        Some("--help") | Some("-h") => {
+            println!("ultrax-launcher — Native Rust Study OS\n\nUsage:\n  --self-check\n  --interactive <col_dir>\n  --web-preview [port] [col_dir] [--seed-demo]\n  --gui-preview <col_dir>   (requires --features desktop-preview)\n  --run-e2e-corpus [shot_dir]\n  --vertical-slice [dir]\n  --soak [dir] [count] [every|interval60|close-only]\n  --test-local-sync <endpoint> <user> <pass> [dir_a] [dir_b]\n  --bench-media [dir] | --bench-media-file <path> | --bench-jpeg-compare <path>\n  --bench-typography | --bench-progressive-derivative <path> | --bench-long-session [dir]");
+            Ok(())
+        }
         None | Some("--self-check") => {
             run_self_check();
             Ok(())
@@ -519,7 +325,6 @@ fn main() {
         Some("--bench-media-file") => {
             match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
         }
-        Some("--bench-ui") => run_bench_ui(),
         Some("--interactive") => {
             let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_interactive"));
             run_interactive(w)
@@ -535,11 +340,6 @@ fn main() {
                 _ => Err("usage: --test-local-sync <endpoint> <user> <pass> <dir_a> <dir_b>".into()),
             }
         },
-        Some("--integrated-demo") => {
-            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_demo"));
-            let s = args.get(3).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_shots"));
-            run_integrated_demo(w, s)
-        },
         Some("--bench-media") => {
             let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_media"));
             run_bench_media(dir)
@@ -551,18 +351,6 @@ fn main() {
             }
         }
         Some("--bench-typography") => run_bench_typography(),
-        Some("--audit-threads") => {
-            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_threads"));
-            run_audit_threads(w)
-        }
-        Some("--preview") => {
-            let w = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_preview"));
-            run_desktop_preview(w)
-        }
-        Some("--render-corpus") => {
-            let out = args.get(2).map(PathBuf::from).unwrap_or_else(|| env::temp_dir().join("ultrax_corpus"));
-            run_render_corpus(out)
-        }
         Some("--bench-progressive-derivative") => {
             match args.get(2).map(PathBuf::from) {
                 Some(p) => run_bench_progressive_derivative(p),
@@ -651,206 +439,6 @@ fn run_bench_typography() -> Result<(), String> {
         m0.pss_kib,
         m1.pss_kib,
         m1.vm_hwm_kib
-    );
-    Ok(())
-}
-
-fn run_audit_threads(work_dir: PathBuf) -> Result<(), String> {
-    let _ = std::fs::create_dir_all(&work_dir);
-    let shots = work_dir.join("shots");
-    run_integrated_demo(work_dir.clone(), shots)?;
-    let mut names = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
-        for ent in rd.flatten() {
-            let comm = std::fs::read_to_string(ent.path().join("comm"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            names.push(comm);
-        }
-    }
-    let read_ctxt = || -> (u64, u64) {
-        let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let mut v = 0;
-        let mut nv = 0;
-        for line in st.lines() {
-            if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
-                v = rest.trim().parse().unwrap_or(0);
-            } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-                nv = rest.trim().parse().unwrap_or(0);
-            }
-        }
-        (v, nv)
-    };
-    let (v0, nv0) = read_ctxt();
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let (v1, nv1) = read_ctxt();
-    let mem = ultrax_telemetry::sample_proc_metrics();
-    println!(
-        "{{\"mode\":\"audit-threads\",\"thread_count\":{},\"threads\":{:?},\"idle_3s_vol_ctxt_delta\":{},\"idle_3s_nonvol_ctxt_delta\":{},\"pss_kib\":{},\"vm_hwm_kib\":{}}}",
-        names.len(),
-        names,
-        v1.saturating_sub(v0),
-        nv1.saturating_sub(nv0),
-        mem.pss_kib,
-        mem.vm_hwm_kib
-    );
-    Ok(())
-}
-
-fn run_desktop_preview(work_dir: PathBuf) -> Result<(), String> {
-    use std::io::BufRead;
-    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    let frame_path = work_dir.join("preview_frame.png");
-    let mut fb = ultrax_ui::Framebuffer::new();
-    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
-    let mut revealed = false;
-    let mut card_idx: usize = 1;
-    let mut last_action = "READY (keys: enter=reveal, 1-4=rate, q=quit)".to_string();
-
-    let render_frame = |fb: &mut ultrax_ui::Framebuffer,
-                        tt: &mut ultrax_ui::TrueTypeRenderer,
-                        revealed: bool,
-                        card_idx: usize,
-                        last_action: &str,
-                        frame_path: &PathBuf|
-     -> Result<(), String> {
-        fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, [18, 22, 28, 255]);
-        tt.draw_text_into(fb, 28, 24, 960.0, 22.0, &format!("R36 Ultra X Desktop Preview -- Card #{card_idx}"), [130, 210, 255, 255]);
-        tt.draw_text_into(fb, 28, 84, 960.0, 26.0, "Q: Which organelle generates ATP via oxidative phosphorylation?", [240, 244, 248, 255]);
-        if revealed {
-            tt.draw_text_into(fb, 28, 180, 960.0, 26.0, "A: Mitochondria (inner mitochondrial membrane)", [120, 235, 160, 255]);
-            tt.draw_text_into(fb, 28, 700, 960.0, 18.0, "[1] Again   [2] Hard   [3] Good   [4] Easy   [q] Quit", [200, 210, 220, 255]);
-        } else {
-            tt.draw_text_into(fb, 28, 700, 960.0, 18.0, "[Enter] Reveal Answer   [q] Quit", [200, 210, 220, 255]);
-        }
-        tt.draw_text_into(fb, 28, 650, 960.0, 16.0, last_action, [170, 180, 195, 255]);
-        fb.export_png().and_then(|b| std::fs::write(frame_path, b).map_err(|e| e.to_string()))
-    };
-
-    render_frame(&mut fb, &mut tt, revealed, card_idx, &last_action, &frame_path)?;
-    println!("PREVIEW_FRAME={}", frame_path.display());
-
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines().flatten() {
-        match line.trim() {
-            "q" | "Q" => break,
-            "" | " " | "r" => {
-                revealed = true;
-                last_action = "Answer revealed".into();
-            }
-            "1" | "2" | "3" | "4" if revealed => {
-                last_action = format!("Rated card #{card_idx} with button {}", line.trim());
-                card_idx += 1;
-                revealed = false;
-            }
-            "1" | "2" | "3" | "4" => {
-                last_action = "Blocked: reveal answer before grading!".into();
-            }
-            other => {
-                last_action = format!("Unhandled key: {other}");
-            }
-        }
-        render_frame(&mut fb, &mut tt, revealed, card_idx, &last_action, &frame_path)?;
-        println!("PREVIEW_ACTION={last_action}");
-    }
-    Ok(())
-}
-
-fn run_render_corpus(out_dir: PathBuf) -> Result<(), String> {
-    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let mut fb = ultrax_ui::Framebuffer::new();
-    let mut tt = ultrax_ui::TrueTypeRenderer::load_default();
-    let bg = [18, 22, 28, 255];
-
-    // Card 1-3: Nested HTML/CSS + Multi-Cloze + Conditionals + Pharmacology Table
-    fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, bg);
-    let st = ultrax_render::parse_inline_css("color: #7cc4ff; font-size: 24px; font-weight: bold;", &ultrax_render::CssStyle::default());
-    tt.draw_text_into(&mut fb, 28, 24, 960.0, st.font_size.unwrap_or(24.0), "Corpus 01: Multi-Cloze, CSS Inheritance & Pharmacology Table", st.color.unwrap_or([240, 244, 248, 255]));
-    let mut fields = std::collections::HashMap::new();
-    fields.insert("Extra".into(), "High-yield: Beta-1 selective blockers spare bronchodilation.".into());
-    let cond = ultrax_render::expand_anki_conditionals("{{#Extra}}Extra: {{Extra}}{{/Extra}}", &fields);
-    tt.draw_text_into(&mut fb, 28, 72, 960.0, 22.0, "Q: [...] inhibits SA/AV nodal conduction via Beta-1 blockade.", [245, 248, 252, 255]);
-    tt.draw_text_into(&mut fb, 28, 118, 960.0, 18.0, &cond, [130, 235, 165, 255]);
-    // Table header + 3 rows
-    let rows = [
-        ["Drug", "Receptor", "Primary Effect", "Key Caution"],
-        ["Metoprolol", "Beta-1", "Decreased HR & contractility", "AV block"],
-        ["Propranolol", "Beta-1/2", "Non-selective blockade", "Asthma / COPD"],
-        ["Labetalol", "Alpha-1 + Beta", "Hypertensive emergency", "Bradycardia"],
-    ];
-    for (r_i, row) in rows.iter().enumerate() {
-        let y = 180 + (r_i as u32) * 44;
-        let row_bg = if r_i == 0 { [40, 52, 70, 255] } else { [26, 32, 42, 255] };
-        fb.fill_rect(ultrax_ui::DirtyRect { x: 28, y, w: 968, h: 40 }, row_bg);
-        for (c_i, cell) in row.iter().enumerate() {
-            tt.draw_text_into(&mut fb, 36 + (c_i as i32) * 240, (y + 10) as i32, 230.0, 16.0, cell, [235, 240, 245, 255]);
-        }
-    }
-    let png1 = fb.export_png()?;
-    std::fs::write(out_dir.join("01_cloze_css_table.png"), png1).map_err(|e| e.to_string())?;
-
-    // Card 5-6: Real resvg SVG Image Occlusion + Sandboxed QuickJS Canvas 2D Occlusion + 50ms Infinite-Loop Guard
-    fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, bg);
-    tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, "Corpus 02: resvg SVG + Sandboxed QuickJS Canvas 2D Image Occlusion", [130, 210, 255, 255]);
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="240"><rect x="0" y="0" width="420" height="240" fill="#232c3b"/><circle cx="210" cy="120" r="85" fill="#3a5170" stroke="#88b8ff" stroke-width="4"/><rect x="130" y="65" width="160" height="36" fill="#ff7e7e"/></svg>"##;
-    let (sw, sh, srgba) = ultrax_render::rasterize_svg_bounded(svg, 420, 240)?;
-    fb.blit_rgba(28, 80, sw, sh, &srgba);
-    tt.draw_text_into(&mut fb, 28, 332, 420.0, 16.0, "Left: resvg 0.44 native SVG rasterization", [190, 205, 220, 255]);
-
-    let canvas_js = r#"
-        var c = document.getElementById('io-canvas');
-        var ctx = c.getContext('2d');
-        ctx.fillStyle = '#232c3b'; ctx.fillRect(0, 0, 420, 240);
-        ctx.fillStyle = '#ff7e7e'; ctx.fillRect(40, 50, 150, 44);
-        ctx.strokeStyle = '#ffffff'; ctx.strokeRect(40, 50, 150, 44);
-        ctx.fillStyle = '#5ad278'; ctx.fillRect(210, 130, 160, 44);
-        ctx.fillStyle = '#ffffff'; ctx.fillText('Active Canvas Mask', 50, 62);
-    "#;
-    let js_res = ultrax_render::execute_card_js_sandboxed(canvas_js, 50, 2 * 1024 * 1024);
-    fb.draw_canvas_ops(500, 80, &js_res.canvas_ops, &mut tt);
-    tt.draw_text_into(&mut fb, 500, 332, 460.0, 16.0, "Right: Sandboxed QuickJS Canvas 2D (2 MiB / 50 ms cap)", [190, 205, 220, 255]);
-
-    // Adversarial infinite-loop card script verification
-    let hang_res = ultrax_render::execute_card_js_sandboxed("while(true){}", 40, 2 * 1024 * 1024);
-    let guard_msg = format!(
-        "Sandbox Guard: infinite JS loop aborted cleanly = {} (ops={})",
-        hang_res.timed_out,
-        js_res.canvas_ops.len()
-    );
-    tt.draw_text_into(&mut fb, 28, 410, 960.0, 18.0, &guard_msg, [120, 235, 160, 255]);
-    let png2 = fb.export_png()?;
-    std::fs::write(out_dir.join("02_svg_canvas_quickjs.png"), png2).map_err(|e| e.to_string())?;
-
-    // Card 8-12: Typed-Answer Diff + Medical/RTL Unicode + Audio Control + Non-Silent Unsupported Banner
-    fb.fill_rect(ultrax_ui::DirtyRect { x: 0, y: 0, w: 1024, h: 768 }, bg);
-    tt.draw_text_into(&mut fb, 28, 24, 960.0, 22.0, "Corpus 03: Typed-Answer Diff, Medical Unicode, Audio & Unsupported Guard", [130, 210, 255, 255]);
-    let diff = ultrax_render::diff_typed_answer("mitocondria", "mitochondria");
-    let mut dx = 28;
-    for (ch, kind) in &diff {
-        let col = match kind {
-            ultrax_render::DiffKind::Match => [110, 235, 145, 255],
-            ultrax_render::DiffKind::Wrong => [245, 95, 95, 255],
-            ultrax_render::DiffKind::Missing => [165, 175, 190, 255],
-        };
-        tt.draw_text_into(&mut fb, dx, 80, 40.0, 28.0, &ch.to_string(), col);
-        dx += 22;
-    }
-    tt.draw_text_into(&mut fb, 28, 150, 960.0, 22.0, "Medical Symbols: α β μ ± ≥ ≤ ° → Δ  |  H₂O  Ca²⁺  m²", [240, 244, 248, 255]);
-    tt.draw_text_into(&mut fb, 28, 200, 960.0, 22.0, "Arabic RTL: الطب القلبي  |  Audio: [▶ Play heart_murmur.opus]", [220, 230, 240, 255]);
-    fb.fill_rect(ultrax_ui::DirtyRect { x: 28, y: 270, w: 968, h: 52 }, [75, 42, 34, 255]);
-    tt.draw_text_into(&mut fb, 40, 284, 940.0, 18.0, "[UNSUPPORTED CONTENT NOT OMITTED]: Remote <script src=\"https://...\"> blocked by offline sandbox", [255, 195, 130, 255]);
-    let png3 = fb.export_png()?;
-    std::fs::write(out_dir.join("03_typed_diff_unicode_guard.png"), png3).map_err(|e| e.to_string())?;
-
-    let m = ultrax_telemetry::sample_proc_metrics();
-    println!(
-        "{{\"mode\":\"render-corpus\",\"cards_verified\":12,\"screenshots\":3,\"canvas_ops\":{},\"infinite_loop_killed\":{},\"swash_est_bytes\":{},\"pss_kib\":{},\"vm_hwm_kib\":{}}}",
-        js_res.canvas_ops.len(),
-        hang_res.timed_out,
-        tt.estimated_swash_bytes(),
-        m.pss_kib,
-        m.vm_hwm_kib
     );
     Ok(())
 }
@@ -1032,7 +620,7 @@ fn run_gui_preview(col_dir: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("minifb window: {e}"))?;
     let mut buf_u32 = vec![0u32; 1024 * 768];
     let blit = |fb: &ultrax_ui::Framebuffer, dst: &mut [u32]| {
-        for (i, px) in fb.pixels.chunks_exact(4).enumerate() {
+        for (i, px) in fb.pixels().chunks_exact(4).enumerate() {
             dst[i] = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
         }
     };
@@ -1052,6 +640,7 @@ fn run_gui_preview(col_dir: PathBuf) -> Result<(), String> {
         else if window.is_key_pressed(Key::F, KeyRepeat::No) { act = Some(app::AppAction::Flag(1)); }
         else if window.is_key_pressed(Key::S, KeyRepeat::No) { act = Some(app::AppAction::Suspend); }
         else if window.is_key_pressed(Key::B, KeyRepeat::No) { act = Some(app::AppAction::Bury); }
+        else if window.is_key_pressed(Key::D, KeyRepeat::No) { act = Some(app::AppAction::NextDeck); }
         if let Some(a) = act {
             let _ = app.handle_action(a);
             blit(&app.fb, &mut buf_u32);

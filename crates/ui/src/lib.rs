@@ -2,7 +2,6 @@
 //! alpha image blitting, SVG Image Occlusion mask overlays, scrolling, and PNG export (R02, R05, R07).
 
 use ultrax_media::encode_rgba_png;
-use ultrax_render::OcclusionMask;
 
 pub const SCREEN_W: u32 = 1024;
 pub const SCREEN_H: u32 = 768;
@@ -100,6 +99,10 @@ impl Framebuffer {
 
     pub fn byte_len(&self) -> usize {
         self.pixels.len()
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
     }
 
     pub fn export_png(&self) -> Result<Vec<u8>, String> {
@@ -204,12 +207,6 @@ impl Default for Framebuffer {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiScreenState {
-    DeckSelect,
-    Question,
-    Answer,
-}
 
 
 /// Real anti-aliased TrueType Unicode text rasterizer powered by `cosmic-text` (falls back cleanly if TTF absent).
@@ -324,119 +321,19 @@ impl TrueTypeRenderer {
     }
 }
 
-pub struct StudyUiPrototype {
-    pub fb: Framebuffer,
-    pub state: UiScreenState,
-    pub ttf: TrueTypeRenderer,
-}
-
-impl StudyUiPrototype {
-    pub fn new() -> Self {
-        let mut fb = Framebuffer::new();
-        fb.fill_rect(DirtyRect::full_screen(), [18, 20, 26, 255]);
-        Self { fb, state: UiScreenState::DeckSelect, ttf: TrueTypeRenderer::load_default() }
-    }
-
-    fn draw_chrome(&mut self, title: &str, status_right: &str, footer: &str) {
-        self.fb.fill_rect(DirtyRect { x: 0, y: 0, w: SCREEN_W, h: 48 }, [28, 33, 44, 255]);
-        self.fb.draw_text(20, 14, 3, title, [235, 240, 250, 255]);
-        self.fb.draw_text(640, 18, 2, status_right, [140, 210, 180, 255]);
-        self.fb.fill_rect(DirtyRect { x: 0, y: SCREEN_H - 56, w: SCREEN_W, h: 56 }, [28, 33, 44, 255]);
-        self.fb.draw_text(24, (SCREEN_H - 36) as i32, 2, footer, [200, 210, 230, 255]);
-    }
-
-    pub fn render_deck_select(&mut self, deck_name: &str, new_c: usize, lrn_c: usize, rev_c: usize) -> Option<DirtyRect> {
-        self.state = UiScreenState::DeckSelect;
-        self.fb.fill_rect(DirtyRect::full_screen(), [18, 20, 26, 255]);
-        self.draw_chrome("ULTRA X STUDY OS", "OFFLINE | BAT-SAVE", "A: STUDY DECK   START: SETTINGS   F: EXIT");
-        self.fb.fill_rect(DirtyRect { x: 40, y: 96, w: 944, h: 84 }, [36, 44, 62, 255]);
-        self.fb.draw_text(64, 114, 3, deck_name, [255, 255, 255, 255]);
-        let counts = format!("NEW: {new_c}   LRN: {lrn_c}   REV: {rev_c}");
-        self.fb.draw_text(64, 148, 2, &counts, [120, 220, 170, 255]);
-        self.fb.take_dirty()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_study_card(
-        &mut self,
-        deck_name: &str,
-        question_line: &str,
-        answer_line: Option<&str>,
-        img: Option<(u32, u32, &[u8])>,
-        io_masks: &[OcclusionMask],
-        scroll_y: i32,
-    ) -> Option<DirtyRect> {
-        self.state = if answer_line.is_some() { UiScreenState::Answer } else { UiScreenState::Question };
-        self.fb.fill_rect(DirtyRect { x: 0, y: 48, w: SCREEN_W, h: SCREEN_H - 104 }, [18, 20, 26, 255]);
-        let footer = if answer_line.is_some() {
-            "L2: AGAIN   L1: HARD   R1: GOOD   R2: EASY"
-        } else {
-            "A: REVEAL ANSWER   DPAD: SCROLL   Y: FLAG"
-        };
-        self.draw_chrome(deck_name, "FSRS | CLOCK OK", footer);
-
-        let base_y = 72 - scroll_y;
-        self.ttf.draw_text_into(&mut self.fb, 40, base_y, 944.0, 26.0, question_line, [240, 244, 252, 255]);
-
-        if let Some((iw, ih, rgba)) = img {
-            let img_x = ((SCREEN_W - iw) / 2) as i32;
-            let img_y = base_y + 52;
-            self.fb.blit_rgba(img_x, img_y, iw, ih, rgba);
-            for m in io_masks {
-                let r = DirtyRect {
-                    x: (img_x + m.rect.x as i32).max(0) as u32,
-                    y: (img_y + m.rect.y as i32).max(52) as u32,
-                    w: m.rect.w as u32,
-                    h: m.rect.h as u32,
-                };
-                if answer_line.is_some() {
-                    self.fb.fill_rect_alpha(r, [76, 175, 80, 110]); // Translucent green reveal
-                } else if m.active {
-                    self.fb.fill_rect(r, [224, 82, 82, 255]); // Opaque coral-red active occlusion
-                } else {
-                    self.fb.fill_rect(r, [235, 195, 70, 255]); // Inactive yellow occlusion
-                }
-            }
-        }
-
-        if let Some(ans) = answer_line {
-            let ans_y = base_y + 390;
-            self.fb.fill_rect(DirtyRect { x: 32, y: ans_y.max(52) as u32, w: 960, h: 120 }, [30, 42, 36, 255]);
-            self.ttf.draw_text_into(&mut self.fb, 48, ans_y + 18, 920.0, 24.0, ans, [160, 255, 190, 255]);
-            self.fb.draw_text(48, ans_y + 62, 2, "EXTRA: COLLAPSIBLE HINT EXPANDED", [190, 210, 230, 255]);
-        }
-
-        self.fb.take_dirty()
-    }
-
-    pub fn render_question(&mut self) -> Option<DirtyRect> {
-        self.render_study_card("BENCH", "CLOZE QUESTION [HINT]", None, None, &[], 0)
-    }
-
-    pub fn render_reveal(&mut self) -> Option<DirtyRect> {
-        self.state = UiScreenState::Answer;
-        let answer_pane = DirtyRect { x: 32, y: 384, w: SCREEN_W - 64, h: 312 };
-        self.fb.fill_rect(answer_pane, [34, 40, 50, 255]);
-        self.fb.take_dirty()
-    }
-}
-
-impl Default for StudyUiPrototype {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn framebuffer_renders_deck_card_and_exports_valid_png() {
-        let mut ui = StudyUiPrototype::new();
-        assert_eq!(ui.fb.byte_len(), 3_145_728);
-        let _ = ui.render_deck_select("ANATOMY", 10, 2, 5);
-        let png = ui.fb.export_png().unwrap();
+    fn framebuffer_renders_text_and_exports_valid_png() {
+        let mut fb = Framebuffer::new();
+        let mut tt = TrueTypeRenderer::load_default();
+        assert_eq!(fb.byte_len(), 3_145_728);
+        assert_eq!(fb.pixels().len(), 3_145_728);
+        fb.fill_rect(DirtyRect::full_screen(), [18, 22, 28, 255]);
+        tt.draw_text_into(&mut fb, 24, 24, 960.0, 22.0, "ANATOMY", [230, 240, 250, 255]);
+        let png = fb.export_png().unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

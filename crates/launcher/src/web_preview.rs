@@ -43,10 +43,10 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 <body>
 <div class="left">
   <div class="toolbar">
-    <strong>R36 Ultra X Viewport (1024×768, 4.0" 4:3)</strong>
+    <strong>R36 Ultra X Viewport (1024×768, 4.5" 4:3)</strong>
     <label>Mode:
       <select id="sizeMode" onchange="applySize()">
-        <option value="irl" selected>IRL Physical Size (~3.20" × 2.40")</option>
+        <option value="irl" selected>IRL Physical Size (~3.60" × 2.70")</option>
         <option value="pixel">1:1 Native Pixels (1024×768)</option>
         <option value="fit">Fit Window</option>
       </select>
@@ -71,6 +71,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <button onclick="act('flag')">Flag (F)</button>
     <button onclick="act('suspend')">Suspend (S)</button>
     <button onclick="act('bury')">Bury (B)</button>
+    <button onclick="act('next_deck')">Next Deck (D)</button>
   </div>
   <div class="note">Keyboard shortcuts active: Space/Enter=Reveal, 1-4=Again/Hard/Good/Easy, U=Undo, H=Hint, Z=Zoom, J/K=Scroll, F=Flag, S=Suspend, B=Bury. This browser UI is strictly a thin localhost viewer over the real Rust <code>StudyApp</code> + Anki 26.11 <code>rslib</code> process.</div>
 </div>
@@ -116,8 +117,8 @@ function applySize() {
   const realPpi = Math.hypot(sw, sh) / diag;
   document.getElementById('dispInfo').textContent = `${screen.width}×${screen.height} @${dpr.toFixed(2)}x (~${Math.round(realPpi)} PPI)`;
   if (mode === 'irl') {
-    const cssW = Math.round((3.20 * realPpi) / dpr);
-    const cssH = Math.round((2.40 * realPpi) / dpr);
+    const cssW = Math.round((3.60 * realPpi) / dpr);
+    const cssH = Math.round((2.70 * realPpi) / dpr);
     img.style.width = cssW + 'px';
     img.style.height = cssH + 'px';
   } else if (mode === 'pixel') {
@@ -222,6 +223,8 @@ pub fn run_web_preview(port: u16, col_dir: &Path, seed_demo: bool) -> Result<(),
 
     for stream in listener.incoming().flatten() {
         let mut stream = stream;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
         let mut buf = [0u8; 4096];
         let n = match stream.read(&mut buf) {
             Ok(n) if n > 0 => n,
@@ -260,7 +263,7 @@ pub fn run_web_preview(port: u16, col_dir: &Path, seed_demo: bool) -> Result<(),
             let (threads, vol, nonvol) = sample_all_threads_ctxt_switches();
             let (db_b, wal_b) = app.backend.db_and_wal_bytes();
             let (p50, p95, p99) = app.latency_percentiles_us();
-            let revlogs = app.backend.inspect_revlog_and_cards().map(|a| a.total_revlogs).unwrap_or(0);
+            let revlogs = app.backend.study_stats().map(|s| s.total_revlogs).unwrap_or(0);
             let cid = app.current_card.as_ref().map(|c| c.card_id.0.to_string()).unwrap_or_else(|| "null".into());
             let body = format!(
                 "{{\"pss_kib\":{},\"rss_kib\":{},\"vm_hwm_kib\":{},\"threads\":{},\"all_threads_vol_ctxt\":{},\"all_threads_nonvol_ctxt\":{},\"last_action_us\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"db_bytes\":{},\"wal_bytes\":{},\"swash_est_bytes\":{},\"active_card_id\":{},\"revlogs\":{}}}",
@@ -287,16 +290,18 @@ pub fn run_web_preview(port: u16, col_dir: &Path, seed_demo: bool) -> Result<(),
                 "scroll_down" => Some(AppAction::ScrollDown),
                 "zoom" => Some(AppAction::ToggleZoom),
                 "hint" => Some(AppAction::ToggleHints),
+                "next_deck" => Some(AppAction::NextDeck),
                 _ => None,
             };
             let body = if let Some(a) = action {
                 let out = app.handle_action(a);
                 format!(
-                    "{{\"ok\":{},\"message\":\"{}\",\"latency_us\":{},\"revealed\":{}}}",
+                    "{{\"ok\":{},\"message\":\"{}\",\"latency_us\":{},\"revealed\":{},\"active_card_id\":{}}}",
                     out.ok,
                     out.message.replace('"', "'"),
                     out.latency_us,
-                    out.revealed
+                    out.revealed,
+                    out.active_card_id.map(|id| id.to_string()).unwrap_or_else(|| "null".into())
                 )
             } else {
                 "{\"ok\":false,\"message\":\"unknown action\",\"latency_us\":0,\"revealed\":false}".into()

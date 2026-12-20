@@ -8,13 +8,11 @@ members = [
     "crates/ota",
     "crates/shared_study",
     "crates/anki_adapter",
-    "crates/review",
     "crates/render",
     "crates/media",
     "crates/sync",
     "crates/ui",
     "crates/telemetry",
-    "crates/test_support",
     "crates/launcher",
 ]
 

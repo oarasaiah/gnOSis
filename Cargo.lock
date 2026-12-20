@@ -4064,10 +4064,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ultrax-review"
-version = "0.1.0"
-
-[[package]]
 name = "ultrax-shared-study"
 version = "0.1.0"
 
@@ -4087,10 +4083,6 @@ dependencies = [
 
 [[package]]
 name = "ultrax-telemetry"
-version = "0.1.0"
-
-[[package]]
-name = "ultrax-test-support"
 version = "0.1.0"
 
 [[package]]

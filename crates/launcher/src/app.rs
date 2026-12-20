@@ -34,7 +34,6 @@ pub struct ActionOutcome {
 pub struct StudyApp {
     pub backend: StudyBackend,
     pub clock: Box<dyn StudyClock>,
-    pub col_dir: PathBuf,
     pub media_dir: PathBuf,
     pub current_card: Option<PresentedCard>,
     pub revealed: bool,
@@ -55,7 +54,7 @@ impl StudyApp {
         let col_path = col_dir.join("collection.anki2");
         let ckpt_path = col_dir.join("clock.ckpt");
         let media_dir = col_dir.join("collection.media");
-        let mut backend = StudyBackend::open(&col_path, &ckpt_path, clock.mono_secs())?;
+        let mut backend = StudyBackend::open_with_wall_hint(&col_path, &ckpt_path, clock.mono_secs(), Some(clock.wall_unix_secs()))?;
         let current_card = backend.peek_current_card()?;
         let status_msg = match &current_card {
             Some(c) => format!("Loaded deck '{}' — Card #{}", c.deck_name, c.card_id.0),
@@ -64,7 +63,6 @@ impl StudyApp {
         let mut app = Self {
             backend,
             clock,
-            col_dir: col_dir.to_path_buf(),
             media_dir,
             current_card,
             revealed: false,
@@ -177,12 +175,18 @@ impl StudyApp {
             }
             AppAction::NextDeck => {
                 let decks = self.backend.list_decks()?;
-                if let Some((did, name)) = decks.first() {
+                if decks.is_empty() {
+                    Err("No decks found".into())
+                } else {
+                    let cur_id = self.current_card.as_ref().map(|c| c.deck_id);
+                    let next_idx = cur_id
+                        .and_then(|id| decks.iter().position(|(d, _)| *d == id))
+                        .map(|i| (i + 1) % decks.len())
+                        .unwrap_or(0);
+                    let (did, name) = &decks[next_idx];
                     self.backend.select_deck(*did)?;
                     self.refresh_current_card()?;
                     Ok(format!("Selected deck '{name}'"))
-                } else {
-                    Err("No decks found".into())
                 }
             }
         })();
