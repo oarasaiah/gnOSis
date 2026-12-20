@@ -1,0 +1,13 @@
+id: EXP-000046
+timestamp: "2026-12-20T19:29:00Z"
+started_utc: "2026-12-20T19:26:00Z"
+agent: "execution-agent"
+kind: "experiment"
+gate: "G3"
+requirements: ["R02", "R03", "R04", "R05", "R06", "R09", "R18"]
+title: "Unified Phase B2/B3 Bookworm ARM64 binary (c4dc2dc) E2E validation in Debian 12 (glibc 2.36) ARM64 VM at 1024 MiB and 768 MiB"
+hypothesis: "The unified Multi-Activity StudyApp with real html5ever/cssparser/roxmltree/resvg/rquickjs/cosmic-text, media caching, fbdev/evdev/power/audio backends passes all 9 E2E checks cleanly on AArch64 glibc 2.36 within 1024 MiB and 768 MiB RAM."
+method: "Booted disposable qcow2 overlays of debian-12-nocloud-arm64.qcow2 under qemu-system-aarch64 (cortex-a53 TCG, 2 vCPU) at 1024 MiB and 768 MiB RAM, mounted workspace read-only via 9p, ran --self-check and --run-e2e-corpus on the Bookworm ARM64 release binary (c4dc2dc)."
+expected: "Zero linker errors, 9/9 E2E checks pass (including Multi-Activity Shell and media cache hits), low PSS and ample MemAvailable."
+actual: "PASSED at both memory profiles on Debian GLIBC 2.36 (matching physical R36 Ultra X stock GLIBC 2.36): 1024 MiB VM -> 9/9 passed, 13.90 MiB PSS (15.45 MiB VmHWM), 3 threads, 839.3 MiB MemAvailable, media_cache_items=2. 768 MiB VM -> 9/9 passed, 13.90 MiB PSS (15.32 MiB VmHWM), 3 threads, 577.8 MiB MemAvailable, media_cache_items=2."
+status: "passed"

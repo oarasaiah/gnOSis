@@ -1,0 +1,14 @@
+[Unit]
+Description=UltraX Study OS Low-Power & LED Init
+Before=ultrax-study.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo powersave > "$g" || true; done'
+ExecStart=/bin/sh -c 'for l in /sys/class/leds/*/brightness; do [ -w "$l" ] && echo 0 > "$l" || true; done'
+ExecStart=/bin/sh -c 'for r in /sys/class/rfkill/rfkill*; do [ -r "$r/type" ] && [ "$(cat "$r/type")" = "wlan" ] && [ -w "$r/soft" ] && echo 1 > "$r/soft" || true; done'
+
+[Install]
+WantedBy=multi-user.target

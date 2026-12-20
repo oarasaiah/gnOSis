@@ -35,3 +35,8 @@ Capture (never install packages on stock):
 
 > [!WARNING]
 > **A verified backup checksum does not independently establish that the backup is bootable.** Always keep the original bundled 128 GB stock microSD card untouched as the primary rollback medium, and capture both partition tables (`sfdisk -d`) and raw bootloader regions (`dd` first 16 MiB).
+
+## Recorded Arrival Log (2026-12-20)
+- **Conservative 90-Day Return Deadline**: **2027-03-05**.
+- **Stage 1 Verified Stock Backup**: Complete on NAS RAID6 (`/mnt/nas/r36-ultra-x-archive/stock_backups/r36ultrax_20261220/`).
+- **Hardware Characterization**: Recorded in `docs/hardware/PHYSICAL_R36ULTRAX_CHARACTERIZATION.md`.

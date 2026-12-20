@@ -1,0 +1,32 @@
+# Verified physical R36 Ultra X reference board profile (Linux SBC >= 1 GiB RAM)
+[board]
+id = "r36-ultra-x"
+name = "UDT R36 Ultra X (RK3326)"
+arch = "aarch64"
+min_ram_mib = 1024
+stock_kernel = "5.10.160"
+stock_glibc = "2.36"
+dtb_filename = "rk3326-evb-lp3-v12-linux.dtb"
+bootloader_gap_mib = 16
+removable_sd_dev = "/dev/mmcblk1"
+internal_emmc_dev = "/dev/mmcblk0" # NEVER write to internal flash
+
+[display]
+panel_compatible = "sitronix,st7703"
+width = 1024
+height = 768
+diagonal_inches = 4.5
+rotation_deg = 0
+fbdev = "/dev/fb0"
+
+[controls]
+gamepad_compatible = "micro,gamepad"
+gpio_button_count = 18
+independent_rear_buttons = 4
+joystick_rgb_leds = true # Disabled in study mode via ultrax-power-init
+
+[power]
+pmic = "rk817"
+has_hw_rtc = false # ClockGuard mandatory
+wifi_chip = "rk915"
+wifi_power_gating = true

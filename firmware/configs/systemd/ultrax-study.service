@@ -1,0 +1,16 @@
+[Unit]
+Description=UltraX Study OS Handheld Appliance
+After=ultrax-power-init.service data.mount
+Wants=ultrax-power-init.service
+
+[Service]
+Type=simple
+ExecStart=/opt/ultrax/current/ultrax-launcher --handheld /data/study --fb /dev/fb0 --telemetry-log /data/study/telemetry.jsonl --keymap /etc/ultrax/keymap.conf
+Restart=on-failure
+RestartSec=2
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
