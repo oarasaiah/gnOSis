@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ultrax_anki_adapter::{StudyClock, StudyGrade, SystemStudyClock};
 
-use crate::app::{sample_all_threads_ctxt_switches, AppAction, StudyApp};
+use crate::app::{sample_all_threads_ctxt_switches, Activity, AppAction, StudyApp};
 
 const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -72,6 +72,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <button onclick="act('suspend')">Suspend (S)</button>
     <button onclick="act('bury')">Bury (B)</button>
     <button onclick="act('next_deck')">Next Deck (D)</button>
+    <button onclick="act('view_review')">Review</button>
+    <button onclick="act('view_decks')">Decks</button>
+    <button onclick="act('view_stats')">Stats</button>
+    <button onclick="act('view_power')">Power HUD</button>
+    <button onclick="act('view_settings')">Settings</button>
+    <button onclick="act('pan_left')">Pan ←</button>
+    <button onclick="act('pan_right')">Pan →</button>
   </div>
   <div class="note">Keyboard shortcuts active: Space/Enter=Reveal, 1-4=Again/Hard/Good/Easy, U=Undo, H=Hint, Z=Zoom, J/K=Scroll, F=Flag, S=Suspend, B=Bury. This browser UI is strictly a thin localhost viewer over the real Rust <code>StudyApp</code> + Anki 26.11 <code>rslib</code> process.</div>
 </div>
@@ -291,6 +298,16 @@ pub fn run_web_preview(port: u16, col_dir: &Path, seed_demo: bool) -> Result<(),
                 "zoom" => Some(AppAction::ToggleZoom),
                 "hint" => Some(AppAction::ToggleHints),
                 "next_deck" => Some(AppAction::NextDeck),
+                "view_review" => Some(AppAction::SwitchActivity(Activity::AnkiReview)),
+                "view_decks" => Some(AppAction::SwitchActivity(Activity::DeckSelect)),
+                "view_stats" => Some(AppAction::SwitchActivity(Activity::Stats)),
+                "view_power" => Some(AppAction::SwitchActivity(Activity::PowerHud)),
+                "view_settings" => Some(AppAction::SwitchActivity(Activity::Settings)),
+                "nav_up" => Some(AppAction::NavUp),
+                "nav_down" => Some(AppAction::NavDown),
+                "confirm" => Some(AppAction::Confirm),
+                "pan_left" => Some(AppAction::PanLeft),
+                "pan_right" => Some(AppAction::PanRight),
                 _ => None,
             };
             let body = if let Some(a) = action {

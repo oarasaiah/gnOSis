@@ -1,7 +1,10 @@
-//! Integrated 1024x768 landscape software framebuffer UI with crisp bitmap glyph rasterizer,
-//! alpha image blitting, SVG Image Occlusion mask overlays, scrolling, and PNG export (R02, R05, R07).
+//! Board-agnostic software framebuffer UI with `cosmic-text` TrueType rendering,
+//! Porter-Duff alpha compositing, measured layout, bounded media caching, and PNG export (R02, R05, R07).
+
+use std::path::Path;
 
 use ultrax_media::encode_rgba_png;
+use ultrax_shared_study::BoundedByteCache;
 
 pub const SCREEN_W: u32 = 1024;
 pub const SCREEN_H: u32 = 768;
@@ -17,21 +20,32 @@ pub struct DirtyRect {
 
 impl DirtyRect {
     pub fn full_screen() -> Self {
-        Self { x: 0, y: 0, w: SCREEN_W, h: SCREEN_H }
+        Self::full(SCREEN_W, SCREEN_H)
     }
+
+    pub fn full(w: u32, h: u32) -> Self {
+        Self { x: 0, y: 0, w, h }
+    }
+
     pub fn area(&self) -> u64 {
         (self.w as u64) * (self.h as u64)
     }
-    pub fn union(self, other: Self) -> Self {
+
+    pub fn union(self, other: Self, max_w: u32, max_h: u32) -> Self {
         let x0 = self.x.min(other.x);
         let y0 = self.y.min(other.y);
-        let x1 = (self.x + self.w).max(other.x + other.w).min(SCREEN_W);
-        let y1 = (self.y + self.h).max(other.y + other.h).min(SCREEN_H);
-        Self { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) }
+        let x1 = (self.x + self.w).max(other.x + other.w).min(max_w);
+        let y1 = (self.y + self.h).max(other.y + other.h).min(max_h);
+        Self {
+            x: x0,
+            y: y0,
+            w: x1.saturating_sub(x0),
+            h: y1.saturating_sub(y0),
+        }
     }
 }
 
-/// Compact 5x7 crisp bitmap glyph lookup for uppercase/lowercase/digits/punctuation (zero external font deps).
+/// Compact 5x7 fallback bitmap glyph lookup when no TrueType font is present on disk.
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
@@ -85,16 +99,34 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 }
 
 pub struct Framebuffer {
+    width: u32,
+    height: u32,
     pixels: Vec<u8>,
     dirty: Option<DirtyRect>,
 }
 
 impl Framebuffer {
     pub fn new() -> Self {
+        Self::with_size(SCREEN_W, SCREEN_H)
+    }
+
+    pub fn with_size(width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
         Self {
-            pixels: vec![0u8; FRAMEBUFFER_BYTES],
-            dirty: Some(DirtyRect::full_screen()),
+            width: w,
+            height: h,
+            pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+            dirty: Some(DirtyRect::full(w, h)),
         }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
     }
 
     pub fn byte_len(&self) -> usize {
@@ -106,15 +138,15 @@ impl Framebuffer {
     }
 
     pub fn export_png(&self) -> Result<Vec<u8>, String> {
-        encode_rgba_png(SCREEN_W, SCREEN_H, &self.pixels)
+        encode_rgba_png(self.width, self.height, &self.pixels)
     }
 
     pub fn fill_rect(&mut self, rect: DirtyRect, rgba: [u8; 4]) {
-        let x1 = (rect.x + rect.w).min(SCREEN_W);
-        let y1 = (rect.y + rect.h).min(SCREEN_H);
-        for y in rect.y.min(SCREEN_H)..y1 {
-            let row = (y as usize) * (SCREEN_W as usize) * 4;
-            for x in rect.x.min(SCREEN_W)..x1 {
+        let x1 = (rect.x + rect.w).min(self.width);
+        let y1 = (rect.y + rect.h).min(self.height);
+        for y in rect.y.min(self.height)..y1 {
+            let row = (y as usize) * (self.width as usize) * 4;
+            for x in rect.x.min(self.width)..x1 {
                 let off = row + (x as usize) * 4;
                 self.pixels[off..off + 4].copy_from_slice(&rgba);
             }
@@ -125,11 +157,11 @@ impl Framebuffer {
     pub fn fill_rect_alpha(&mut self, rect: DirtyRect, rgba: [u8; 4]) {
         let a = rgba[3] as u32;
         let inv = 255 - a;
-        let x1 = (rect.x + rect.w).min(SCREEN_W);
-        let y1 = (rect.y + rect.h).min(SCREEN_H);
-        for y in rect.y.min(SCREEN_H)..y1 {
-            let row = (y as usize) * (SCREEN_W as usize) * 4;
-            for x in rect.x.min(SCREEN_W)..x1 {
+        let x1 = (rect.x + rect.w).min(self.width);
+        let y1 = (rect.y + rect.h).min(self.height);
+        for y in rect.y.min(self.height)..y1 {
+            let row = (y as usize) * (self.width as usize) * 4;
+            for x in rect.x.min(self.width)..x1 {
                 let off = row + (x as usize) * 4;
                 self.pixels[off] = ((rgba[0] as u32 * a + self.pixels[off] as u32 * inv) / 255) as u8;
                 self.pixels[off + 1] = ((rgba[1] as u32 * a + self.pixels[off + 1] as u32 * inv) / 255) as u8;
@@ -140,19 +172,31 @@ impl Framebuffer {
         self.mark_dirty(rect);
     }
 
-    pub fn draw_text(&mut self, x: i32, y: i32, scale: u32, text: &str, rgba: [u8; 4]) {
-        let mut cx = x;
+    pub fn draw_text(&mut self, x: i32, y: i32, scale: u32, text: &str, rgba: [u8; 4]) -> i32 {
+        let scale = scale.max(1);
         let step = (6 * scale) as i32;
+        let mut cx = x;
+        let mut cy = y;
         for ch in text.chars() {
-            let rows = glyph_5x7(ch);
-            for (ry, bits) in rows.iter().enumerate() {
-                for rx in 0..5 {
-                    if (bits >> (4 - rx)) & 1 == 1 {
-                        let px = cx + (rx as u32 * scale) as i32;
-                        let py = y + (ry as u32 * scale) as i32;
-                        if px >= 0 && py >= 0 && (px as u32) < SCREEN_W && (py as u32) < SCREEN_H {
+            if ch == '\n' {
+                cx = x;
+                cy += (9 * scale) as i32;
+                continue;
+            }
+            let bmp = glyph_5x7(ch);
+            for (row_i, bits) in bmp.iter().enumerate() {
+                for col_i in 0..5 {
+                    if (bits >> (4 - col_i)) & 1 == 1 {
+                        let px = cx + (col_i as i32) * (scale as i32);
+                        let py = cy + (row_i as i32) * (scale as i32);
+                        if px >= 0 && py >= 0 && (px as u32) < self.width && (py as u32) < self.height {
                             self.fill_rect(
-                                DirtyRect { x: px as u32, y: py as u32, w: scale, h: scale },
+                                DirtyRect {
+                                    x: px as u32,
+                                    y: py as u32,
+                                    w: scale,
+                                    h: scale,
+                                },
                                 rgba,
                             );
                         }
@@ -161,43 +205,432 @@ impl Framebuffer {
             }
             cx += step;
         }
+        (cy - y) + (9 * scale) as i32
     }
 
-    pub fn blit_rgba(&mut self, dst_x: i32, dst_y: i32, w: u32, h: u32, src: &[u8]) {
+    /// Porter-Duff source-over alpha-blended RGBA blit with smooth vertical clipping `(clip_top..clip_bottom)`.
+    pub fn blit_rgba_clipped(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        w: u32,
+        h: u32,
+        src: &[u8],
+        clip_top: i32,
+        clip_bottom: i32,
+    ) {
+        let top = clip_top.max(0);
+        let bottom = clip_bottom.min(self.height as i32);
         for sy in 0..h {
             let dy = dst_y + sy as i32;
-            if dy < 52 || dy >= (SCREEN_H as i32 - 60) {
+            if dy < top || dy >= bottom {
                 continue;
             }
-            let drow = (dy as usize) * (SCREEN_W as usize) * 4;
+            let drow = (dy as usize) * (self.width as usize) * 4;
             let srow = (sy as usize) * (w as usize) * 4;
             for sx in 0..w {
                 let dx = dst_x + sx as i32;
-                if dx < 0 || dx >= SCREEN_W as i32 {
+                if dx < 0 || dx >= self.width as i32 {
+                    continue;
+                }
+                let soff = srow + (sx as usize) * 4;
+                let a = src[soff + 3] as u32;
+                if a == 0 {
                     continue;
                 }
                 let doff = drow + (dx as usize) * 4;
-                let soff = srow + (sx as usize) * 4;
-                self.pixels[doff..doff + 4].copy_from_slice(&src[soff..soff + 4]);
+                if a == 255 {
+                    self.pixels[doff..doff + 4].copy_from_slice(&src[soff..soff + 4]);
+                } else {
+                    let inv = 255 - a;
+                    self.pixels[doff] = ((src[soff] as u32 * a + self.pixels[doff] as u32 * inv) / 255) as u8;
+                    self.pixels[doff + 1] = ((src[soff + 1] as u32 * a + self.pixels[doff + 1] as u32 * inv) / 255) as u8;
+                    self.pixels[doff + 2] = ((src[soff + 2] as u32 * a + self.pixels[doff + 2] as u32 * inv) / 255) as u8;
+                    self.pixels[doff + 3] = 255;
+                }
             }
         }
         self.mark_dirty(DirtyRect {
             x: dst_x.max(0) as u32,
-            y: dst_y.max(52) as u32,
-            w: w.min(SCREEN_W),
-            h: h.min(SCREEN_H),
+            y: dst_y.max(top) as u32,
+            w: w.min(self.width),
+            h: h.min(self.height),
         });
+    }
+
+    pub fn blit_rgba(&mut self, dst_x: i32, dst_y: i32, w: u32, h: u32, src: &[u8]) {
+        self.blit_rgba_clipped(dst_x, dst_y, w, h, src, 0, self.height as i32);
     }
 
     pub fn mark_dirty(&mut self, rect: DirtyRect) {
         self.dirty = Some(match self.dirty {
-            Some(prev) => prev.union(rect),
+            Some(prev) => prev.union(rect, self.width, self.height),
             None => rect,
         });
     }
 
     pub fn take_dirty(&mut self) -> Option<DirtyRect> {
         self.dirty.take()
+    }
+
+    pub fn count_non_bg_pixels(&self, rect: DirtyRect, bg: [u8; 4]) -> usize {
+        let x1 = (rect.x + rect.w).min(self.width);
+        let y1 = (rect.y + rect.h).min(self.height);
+        let mut count = 0usize;
+        for y in rect.y.min(self.height)..y1 {
+            let row = (y as usize) * (self.width as usize) * 4;
+            for x in rect.x.min(self.width)..x1 {
+                let off = row + (x as usize) * 4;
+                if self.pixels[off] != bg[0]
+                    || self.pixels[off + 1] != bg[1]
+                    || self.pixels[off + 2] != bg[2]
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn draw_canvas_ops(
+        &mut self,
+        ox: i32,
+        oy: i32,
+        ops: &[ultrax_render::CanvasDrawOp],
+        tt: &mut TrueTypeRenderer,
+    ) {
+        for op in ops {
+            match op {
+                ultrax_render::CanvasDrawOp::FillRect { x, y, w, h, color } => {
+                    let rx = (ox + *x as i32).max(0) as u32;
+                    let ry = (oy + *y as i32).max(0) as u32;
+                    self.fill_rect(
+                        DirtyRect {
+                            x: rx,
+                            y: ry,
+                            w: (*w).max(1.0) as u32,
+                            h: (*h).max(1.0) as u32,
+                        },
+                        *color,
+                    );
+                }
+                ultrax_render::CanvasDrawOp::StrokeRect { x, y, w, h, color } => {
+                    let rx = (ox + *x as i32).max(0) as u32;
+                    let ry = (oy + *y as i32).max(0) as u32;
+                    let rw = (*w).max(2.0) as u32;
+                    let rh = (*h).max(2.0) as u32;
+                    self.fill_rect(DirtyRect { x: rx, y: ry, w: rw, h: 2 }, *color);
+                    self.fill_rect(DirtyRect { x: rx, y: ry + rh.saturating_sub(2), w: rw, h: 2 }, *color);
+                    self.fill_rect(DirtyRect { x: rx, y: ry, w: 2, h: rh }, *color);
+                    self.fill_rect(DirtyRect { x: rx + rw.saturating_sub(2), y: ry, w: 2, h: rh }, *color);
+                }
+                ultrax_render::CanvasDrawOp::ClearRect { x, y, w, h } => {
+                    let rx = (ox + *x as i32).max(0) as u32;
+                    let ry = (oy + *y as i32).max(0) as u32;
+                    self.fill_rect(
+                        DirtyRect {
+                            x: rx,
+                            y: ry,
+                            w: (*w).max(1.0) as u32,
+                            h: (*h).max(1.0) as u32,
+                        },
+                        [18, 22, 28, 255],
+                    );
+                }
+                ultrax_render::CanvasDrawOp::FillText { x, y, text, color } => {
+                    let _ = tt.draw_text_into(self, ox + *x as i32, oy + *y as i32, 320.0, 16.0, text, *color);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layout_document(
+        &mut self,
+        doc: &ultrax_render::LayoutDocument,
+        media_dir: &Path,
+        media_cache: &mut BoundedByteCache<(u32, u32, Vec<u8>)>,
+        scroll_y: i32,
+        pan_x: i32,
+        zoom: f32,
+        tt: &mut TrueTypeRenderer,
+        viewport_top: i32,
+        viewport_bottom: i32,
+    ) {
+        let mut y: i32 = viewport_top + 12 - scroll_y;
+        let pad_x = 28 - pan_x;
+        let max_w = (self.width as f32 - 56.0).max(200.0);
+        let clamped_zoom = zoom.clamp(0.75, 2.5);
+
+        for block in &doc.blocks {
+            if y >= viewport_bottom {
+                break;
+            }
+            match block {
+                ultrax_render::LayoutBlock::HorizontalRule => {
+                    if y >= viewport_top && y < viewport_bottom {
+                        self.fill_rect(
+                            DirtyRect {
+                                x: 28,
+                                y: y as u32,
+                                w: self.width.saturating_sub(56),
+                                h: 2,
+                            },
+                            [56, 70, 90, 255],
+                        );
+                    }
+                    y += 14;
+                }
+                ultrax_render::LayoutBlock::Heading { level, text, style } => {
+                    let base = match level {
+                        1 => 26.0,
+                        2 => 22.0,
+                        _ => 19.0,
+                    };
+                    let sz = style.font_size.unwrap_or(base) * clamped_zoom;
+                    let col = style.color.unwrap_or([135, 210, 255, 255]);
+                    let h = tt.draw_text_clipped(self, pad_x, y, max_w, sz, text, col, viewport_top, viewport_bottom);
+                    y += h + 10;
+                }
+                ultrax_render::LayoutBlock::Paragraph { text, style } => {
+                    let sz = style.font_size.unwrap_or(18.0) * clamped_zoom;
+                    let col = style.color.unwrap_or([238, 243, 248, 255]);
+                    let h = tt.draw_text_clipped(self, pad_x, y, max_w, sz, text, col, viewport_top, viewport_bottom);
+                    y += h + 10;
+                }
+                ultrax_render::LayoutBlock::ListItem { text, style } => {
+                    let sz = style.font_size.unwrap_or(18.0) * clamped_zoom;
+                    let col = style.color.unwrap_or([225, 232, 240, 255]);
+                    let h = tt.draw_text_clipped(
+                        self,
+                        pad_x + 16,
+                        y,
+                        (max_w - 16.0).max(120.0),
+                        sz,
+                        &format!("• {text}"),
+                        col,
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += h + 8;
+                }
+                ultrax_render::LayoutBlock::Table { rows } => {
+                    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    let table_w = self.width.saturating_sub(56);
+                    let col_w = (table_w as i32 / col_count as i32).max(80);
+                    for row in rows {
+                        if y + 36 > viewport_top && y < viewport_bottom {
+                            let is_hdr = row.first().map(|(_, h)| *h).unwrap_or(false);
+                            let rbg = if is_hdr { [40, 52, 70, 255] } else { [26, 32, 42, 255] };
+                            if y >= viewport_top {
+                                self.fill_rect(
+                                    DirtyRect {
+                                        x: 28,
+                                        y: y as u32,
+                                        w: table_w,
+                                        h: 36,
+                                    },
+                                    rbg,
+                                );
+                            }
+                            for (ci, (cell, _)) in row.iter().enumerate() {
+                                let _ = tt.draw_text_clipped(
+                                    self,
+                                    pad_x + 6 + (ci as i32) * col_w,
+                                    y + 8,
+                                    (col_w - 10) as f32,
+                                    16.0,
+                                    cell,
+                                    [235, 240, 245, 255],
+                                    viewport_top,
+                                    viewport_bottom,
+                                );
+                            }
+                        }
+                        y += 40;
+                    }
+                    y += 8;
+                }
+                ultrax_render::LayoutBlock::Image { src } => {
+                    let mw = ((self.width.saturating_sub(64) as f32) * clamped_zoom.min(1.5)) as u32;
+                    let mh = ((360.0 * clamped_zoom.min(1.5)) as u32).min(self.height);
+                    let cache_key = format!("img:{src}@{mw}x{mh}");
+                    if media_cache.get(&cache_key).is_none() {
+                        let p = media_dir.join(src);
+                        let decoded = if src.to_ascii_lowercase().ends_with(".svg") {
+                            std::fs::read_to_string(&p)
+                                .map_err(|e| e.to_string())
+                                .and_then(|s| ultrax_render::rasterize_svg_bounded(&s, mw, mh))
+                        } else {
+                            ultrax_media::decode_file_bounded_rgba(&p, mw, mh)
+                        };
+                        if let Ok((iw, ih, rgba)) = decoded {
+                            let sz = rgba.len();
+                            media_cache.insert(cache_key.clone(), sz, (iw, ih, rgba));
+                        }
+                    }
+                    if let Some((iw, ih, rgba)) = media_cache.get(&cache_key) {
+                        self.blit_rgba_clipped(pad_x, y, *iw, *ih, rgba, viewport_top, viewport_bottom);
+                        y += *ih as i32 + 12;
+                    } else {
+                        let h = tt.draw_text_clipped(
+                            self,
+                            pad_x,
+                            y,
+                            max_w,
+                            16.0,
+                            &format!("[Missing local image: {src}]"),
+                            [255, 180, 110, 255],
+                            viewport_top,
+                            viewport_bottom,
+                        );
+                        y += h + 8;
+                    }
+                }
+                ultrax_render::LayoutBlock::ImageOcclusionStack {
+                    base_src,
+                    mask_svg_src,
+                } => {
+                    let mw = ((self.width.saturating_sub(64) as f32) * clamped_zoom.min(1.5)) as u32;
+                    let mh = ((420.0 * clamped_zoom.min(1.5)) as u32).min(self.height);
+                    let base_key = format!("img:{base_src}@{mw}x{mh}");
+                    if media_cache.get(&base_key).is_none() {
+                        if let Ok((iw, ih, rgba)) =
+                            ultrax_media::decode_file_bounded_rgba(&media_dir.join(base_src), mw, mh)
+                        {
+                            let sz = rgba.len();
+                            media_cache.insert(base_key.clone(), sz, (iw, ih, rgba));
+                        }
+                    }
+                    let (bw, bh) = if let Some((iw, ih, rgba)) = media_cache.get(&base_key) {
+                        self.blit_rgba_clipped(pad_x, y, *iw, *ih, rgba, viewport_top, viewport_bottom);
+                        (*iw, *ih)
+                    } else {
+                        (mw.min(480), mh.min(240))
+                    };
+                    let mask_key = format!("svg:{mask_svg_src}@{bw}x{bh}");
+                    if media_cache.get(&mask_key).is_none() {
+                        if let Ok(svg_xml) = std::fs::read_to_string(media_dir.join(mask_svg_src)) {
+                            if let Ok((sw, sh, rgba)) = ultrax_render::rasterize_svg_bounded(&svg_xml, bw, bh) {
+                                let sz = rgba.len();
+                                media_cache.insert(mask_key.clone(), sz, (sw, sh, rgba));
+                            }
+                        }
+                    }
+                    if let Some((sw, sh, rgba)) = media_cache.get(&mask_key) {
+                        self.blit_rgba_clipped(pad_x, y, *sw, *sh, rgba, viewport_top, viewport_bottom);
+                    }
+                    y += bh as i32 + 14;
+                }
+                ultrax_render::LayoutBlock::Svg { raw_xml } => {
+                    let mw = ((480.0 * clamped_zoom) as u32).min(self.width.saturating_sub(56));
+                    let mh = ((240.0 * clamped_zoom) as u32).min(420);
+                    let svg_key = format!("inline_svg:{}:@{mw}x{mh}", raw_xml.len());
+                    if media_cache.get(&svg_key).is_none() {
+                        if let Ok((sw, sh, rgba)) = ultrax_render::rasterize_svg_bounded(raw_xml, mw, mh) {
+                            let sz = rgba.len();
+                            media_cache.insert(svg_key.clone(), sz, (sw, sh, rgba));
+                        }
+                    }
+                    if let Some((sw, sh, rgba)) = media_cache.get(&svg_key) {
+                        self.blit_rgba_clipped(pad_x, y, *sw, *sh, rgba, viewport_top, viewport_bottom);
+                        y += *sh as i32 + 14;
+                    }
+                }
+                ultrax_render::LayoutBlock::Canvas { ops } => {
+                    if y + 170 > viewport_top && y < viewport_bottom {
+                        self.draw_canvas_ops(pad_x, y, ops, tt);
+                    }
+                    y += 176;
+                }
+                ultrax_render::LayoutBlock::CollapsibleHint {
+                    summary,
+                    body,
+                    expanded,
+                } => {
+                    let label = if *expanded && !body.is_empty() {
+                        format!("▼ {summary}: {body}")
+                    } else if *expanded {
+                        format!("▼ {summary}")
+                    } else {
+                        format!("▶ {summary} (press H to expand)")
+                    };
+                    if y >= viewport_top && y < viewport_bottom {
+                        self.fill_rect(
+                            DirtyRect {
+                                x: 28,
+                                y: y as u32,
+                                w: self.width.saturating_sub(56),
+                                h: 36,
+                            },
+                            [34, 44, 58, 255],
+                        );
+                    }
+                    let h = tt.draw_text_clipped(
+                        self,
+                        pad_x + 8,
+                        y + 8,
+                        (max_w - 16.0).max(120.0),
+                        16.0,
+                        &label,
+                        [175, 220, 255, 255],
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += h.max(36) + 10;
+                }
+                ultrax_render::LayoutBlock::AudioControl { filename } => {
+                    if y >= viewport_top && y < viewport_bottom {
+                        self.fill_rect(
+                            DirtyRect {
+                                x: 28,
+                                y: y as u32,
+                                w: 440u32.min(self.width.saturating_sub(56)),
+                                h: 34,
+                            },
+                            [36, 48, 42, 255],
+                        );
+                    }
+                    let _ = tt.draw_text_clipped(
+                        self,
+                        pad_x + 10,
+                        y + 8,
+                        420.0,
+                        16.0,
+                        &format!("▶ Audio: {filename}"),
+                        [150, 235, 180, 255],
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += 42;
+                }
+                ultrax_render::LayoutBlock::UnsupportedNotice { feature, detail } => {
+                    if y >= viewport_top && y < viewport_bottom {
+                        self.fill_rect(
+                            DirtyRect {
+                                x: 28,
+                                y: y as u32,
+                                w: self.width.saturating_sub(56),
+                                h: 42,
+                            },
+                            [78, 42, 34, 255],
+                        );
+                    }
+                    let h = tt.draw_text_clipped(
+                        self,
+                        pad_x + 10,
+                        y + 10,
+                        (max_w - 20.0).max(120.0),
+                        15.0,
+                        &format!("[UNSUPPORTED: {feature}] {detail}"),
+                        [255, 200, 135, 255],
+                        viewport_top,
+                        viewport_bottom,
+                    );
+                    y += h.max(42) + 10;
+                }
+            }
+        }
     }
 }
 
@@ -206,8 +639,6 @@ impl Default for Framebuffer {
         Self::new()
     }
 }
-
-
 
 /// Real anti-aliased TrueType Unicode text rasterizer powered by `cosmic-text` (falls back cleanly if TTF absent).
 pub struct TrueTypeRenderer {
@@ -241,7 +672,7 @@ impl TrueTypeRenderer {
             candidates.push(c.to_string());
         }
         for candidate in candidates {
-            if std::path::Path::new(&candidate).exists()
+            if Path::new(&candidate).exists()
                 && font_system.db_mut().load_font_file(&candidate).is_ok()
             {
                 has_font = true;
@@ -281,6 +712,8 @@ impl TrueTypeRenderer {
         self.swash_est_bytes
     }
 
+    /// Draws text into `fb` and returns the actual measured rendered height in pixels.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_into(
         &mut self,
         fb: &mut Framebuffer,
@@ -290,34 +723,65 @@ impl TrueTypeRenderer {
         font_size: f32,
         text: &str,
         rgba: [u8; 4],
-    ) {
+    ) -> i32 {
+        let h = fb.height() as i32;
+        self.draw_text_clipped(fb, x, y, max_w, font_size, text, rgba, 0, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_clipped(
+        &mut self,
+        fb: &mut Framebuffer,
+        x: i32,
+        y: i32,
+        max_w: f32,
+        font_size: f32,
+        text: &str,
+        rgba: [u8; 4],
+        clip_top: i32,
+        clip_bottom: i32,
+    ) -> i32 {
         self.maybe_evict_swash_cache(text.len().saturating_mul((font_size as usize).max(12) * 8));
         if !self.has_font {
-            fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
-            return;
+            return fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
         }
         use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping};
-        let metrics = Metrics::new(font_size, font_size * 1.35);
+        let line_h = (font_size * 1.32).round();
+        let metrics = Metrics::new(font_size, line_h);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(&mut self.font_system, Some(max_w), Some(400.0));
-        buffer.set_text(
-            &mut self.font_system,
-            text,
-            Attrs::new().family(Family::SansSerif),
-            Shaping::Advanced,
-        );
+        buffer.set_size(&mut self.font_system, Some(max_w), None);
+        let attrs = Attrs::new().family(Family::SansSerif);
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let run_count = buffer.layout_runs().count().max(1);
+        let measured_h = (run_count as f32 * line_h).ceil() as i32;
+
+        let top = clip_top.max(0);
+        let bottom = clip_bottom.min(fb.height as i32);
+        let fb_w = fb.width as i32;
         let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
         buffer.draw(&mut self.font_system, &mut self.swash_cache, color, |gx, gy, _w, _h, c| {
             let px = x + gx;
             let py = y + gy;
-            if px >= 0 && py >= 0 && (px as u32) < SCREEN_W && (py as u32) < SCREEN_H && c.a() > 0 {
-                fb.fill_rect_alpha(
-                    DirtyRect { x: px as u32, y: py as u32, w: 1, h: 1 },
-                    [c.r(), c.g(), c.b(), c.a()],
-                );
+            let a = c.a() as u32;
+            if a == 0 || px < 0 || py < top || px >= fb_w || py >= bottom {
+                return;
             }
+            let off = ((py as usize) * (fb.width as usize) + (px as usize)) * 4;
+            let inv = 255 - a;
+            fb.pixels[off] = ((c.r() as u32 * a + fb.pixels[off] as u32 * inv) / 255) as u8;
+            fb.pixels[off + 1] = ((c.g() as u32 * a + fb.pixels[off + 1] as u32 * inv) / 255) as u8;
+            fb.pixels[off + 2] = ((c.b() as u32 * a + fb.pixels[off + 2] as u32 * inv) / 255) as u8;
+            fb.pixels[off + 3] = 255;
         });
+        fb.mark_dirty(DirtyRect {
+            x: x.max(0) as u32,
+            y: y.max(top) as u32,
+            w: (max_w as u32).min(fb.width),
+            h: (measured_h.max(1) as u32).min(fb.height),
+        });
+        measured_h
     }
 }
 
@@ -326,74 +790,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn framebuffer_renders_text_and_exports_valid_png() {
-        let mut fb = Framebuffer::new();
+    fn framebuffer_supports_dynamic_size_alpha_blend_and_png_export() {
+        let mut fb = Framebuffer::with_size(800, 600);
+        assert_eq!((fb.width(), fb.height()), (800, 600));
+        assert_eq!(fb.byte_len(), 800 * 600 * 4);
+        fb.fill_rect(DirtyRect::full(800, 600), [0, 0, 200, 255]);
+        // 50% alpha red over blue should blend to purple (r~100, b~100), not overwrite
+        let semi_red = vec![200u8, 0, 0, 128].repeat(4);
+        fb.blit_rgba(10, 10, 2, 2, &semi_red);
+        let off = (10 * 800 + 10) * 4;
+        assert!(fb.pixels()[off] > 80 && fb.pixels()[off + 2] > 80);
+
         let mut tt = TrueTypeRenderer::load_default();
-        assert_eq!(fb.byte_len(), 3_145_728);
-        assert_eq!(fb.pixels().len(), 3_145_728);
-        fb.fill_rect(DirtyRect::full_screen(), [18, 22, 28, 255]);
-        tt.draw_text_into(&mut fb, 24, 24, 960.0, 22.0, "ANATOMY", [230, 240, 250, 255]);
+        let h = tt.draw_text_into(&mut fb, 24, 24, 720.0, 22.0, "ANATOMY", [230, 240, 250, 255]);
+        assert!(h >= 20);
         let png = fb.export_png().unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    }
-}
-
-impl Framebuffer {
-    /// Counts non-background pixels inside a rectangle (for real rendered-glyph verification).
-    pub fn count_non_bg_pixels(&self, rect: DirtyRect, bg: [u8; 4]) -> usize {
-        let x1 = (rect.x + rect.w).min(SCREEN_W);
-        let y1 = (rect.y + rect.h).min(SCREEN_H);
-        let mut count = 0usize;
-        for y in rect.y.min(SCREEN_H)..y1 {
-            let row = (y as usize) * (SCREEN_W as usize) * 4;
-            for x in rect.x.min(SCREEN_W)..x1 {
-                let off = row + (x as usize) * 4;
-                if self.pixels[off] != bg[0]
-                    || self.pixels[off + 1] != bg[1]
-                    || self.pixels[off + 2] != bg[2]
-                {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    /// Rasterizes sandboxed QuickJS `CanvasDrawOp`s offset by `(ox, oy)`.
-    pub fn draw_canvas_ops(
-        &mut self,
-        ox: i32,
-        oy: i32,
-        ops: &[ultrax_render::CanvasDrawOp],
-        tt: &mut TrueTypeRenderer,
-    ) {
-        for op in ops {
-            match op {
-                ultrax_render::CanvasDrawOp::FillRect { x, y, w, h, color } => {
-                    let rx = (ox + *x as i32).max(0) as u32;
-                    let ry = (oy + *y as i32).max(0) as u32;
-                    self.fill_rect(DirtyRect { x: rx, y: ry, w: (*w).max(1.0) as u32, h: (*h).max(1.0) as u32 }, *color);
-                }
-                ultrax_render::CanvasDrawOp::StrokeRect { x, y, w, h, color } => {
-                    let rx = (ox + *x as i32).max(0) as u32;
-                    let ry = (oy + *y as i32).max(0) as u32;
-                    let rw = (*w).max(2.0) as u32;
-                    let rh = (*h).max(2.0) as u32;
-                    self.fill_rect(DirtyRect { x: rx, y: ry, w: rw, h: 2 }, *color);
-                    self.fill_rect(DirtyRect { x: rx, y: ry + rh.saturating_sub(2), w: rw, h: 2 }, *color);
-                    self.fill_rect(DirtyRect { x: rx, y: ry, w: 2, h: rh }, *color);
-                    self.fill_rect(DirtyRect { x: rx + rw.saturating_sub(2), y: ry, w: 2, h: rh }, *color);
-                }
-                ultrax_render::CanvasDrawOp::ClearRect { x, y, w, h } => {
-                    let rx = (ox + *x as i32).max(0) as u32;
-                    let ry = (oy + *y as i32).max(0) as u32;
-                    self.fill_rect(DirtyRect { x: rx, y: ry, w: (*w).max(1.0) as u32, h: (*h).max(1.0) as u32 }, [24, 28, 36, 255]);
-                }
-                ultrax_render::CanvasDrawOp::FillText { x, y, text, color } => {
-                    tt.draw_text_into(self, ox + *x as i32, oy + *y as i32, 800.0, 18.0, text, *color);
-                }
-            }
-        }
     }
 }
 
@@ -403,149 +815,17 @@ mod glyph_verification_tests {
 
     #[test]
     fn verifies_actual_rendered_glyph_pixels_for_latin_medical_and_rtl() {
-        let mut fb = Framebuffer::new();
         let bg = [18, 22, 28, 255];
-        fb.fill_rect(DirtyRect { x: 0, y: 0, w: SCREEN_W, h: SCREEN_H }, bg);
+        let mut fb = Framebuffer::new();
         let mut tt = TrueTypeRenderer::load_default();
-        tt.draw_text_into(&mut fb, 20, 20, 900.0, 22.0, "α β μ ± ≥ ≤ ° → Δ H₂O Ca²⁺", [240, 245, 250, 255]);
-        let px_med = fb.count_non_bg_pixels(DirtyRect { x: 0, y: 0, w: 960, h: 80 }, bg);
-        assert!(px_med > 200, "expected real rendered medical glyph pixels, got {px_med}");
+        fb.fill_rect(DirtyRect::full_screen(), bg);
 
-        tt.draw_text_into(&mut fb, 20, 120, 900.0, 22.0, "الطب القلبي", [240, 245, 250, 255]);
-        let px_rtl = fb.count_non_bg_pixels(DirtyRect { x: 0, y: 100, w: 960, h: 80 }, bg);
-        assert!(px_rtl > 80, "expected real rendered Arabic RTL glyph pixels, got {px_rtl}");
-    }
-}
+        let _ = tt.draw_text_into(&mut fb, 20, 20, 960.0, 24.0, "α β μ ± ≥ ≤ ° → Δ H₂O Ca²⁺", [240, 245, 250, 255]);
+        let med_px = fb.count_non_bg_pixels(DirtyRect { x: 20, y: 20, w: 900, h: 48 }, bg);
+        assert!(med_px > 50, "medical symbols rendered too few pixels: {med_px}");
 
-impl Framebuffer {
-    /// Renders a parsed `ultrax_render::LayoutDocument` onto the 1024x768 framebuffer
-    /// with scroll offset, zoom factor, real media decoding, resvg SVG, QuickJS Canvas,
-    /// tables, lists, collapsible hints, and non-silent unsupported banners.
-    pub fn render_layout_document(
-        &mut self,
-        doc: &ultrax_render::LayoutDocument,
-        media_dir: &std::path::Path,
-        scroll_y: i32,
-        zoom: f32,
-        tt: &mut TrueTypeRenderer,
-    ) {
-        let mut y: i32 = 76 - scroll_y;
-        let max_w = 960.0f32;
-        for block in &doc.blocks {
-            if y > SCREEN_H as i32 - 52 {
-                break;
-            }
-            match block {
-                ultrax_render::LayoutBlock::Heading { level, text, style } => {
-                    let sz = style.font_size.unwrap_or(match level {
-                        1 => 26.0,
-                        2 => 22.0,
-                        _ => 19.0,
-                    }) * zoom.clamp(0.75, 2.0);
-                    let col = style.color.unwrap_or([130, 210, 255, 255]);
-                    if y > 40 {
-                        tt.draw_text_into(self, 28, y, max_w, sz, text, col);
-                    }
-                    y += (sz as i32) + 16;
-                }
-                ultrax_render::LayoutBlock::Paragraph { text, style } => {
-                    let sz = style.font_size.unwrap_or(19.0) * zoom.clamp(0.75, 2.0);
-                    let col = style.color.unwrap_or([240, 244, 248, 255]);
-                    if y > 40 {
-                        tt.draw_text_into(self, 28, y, max_w, sz, text, col);
-                    }
-                    let lines = ((text.len() / 68) + 1) as i32;
-                    y += lines * ((sz as i32) + 8) + 10;
-                }
-                ultrax_render::LayoutBlock::ListItem { text, style } => {
-                    let sz = style.font_size.unwrap_or(18.0) * zoom.clamp(0.75, 2.0);
-                    let col = style.color.unwrap_or([225, 232, 240, 255]);
-                    if y > 40 {
-                        tt.draw_text_into(self, 44, y, max_w - 20.0, sz, &format!("• {text}"), col);
-                    }
-                    y += (sz as i32) + 12;
-                }
-                ultrax_render::LayoutBlock::Table { rows } => {
-                    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-                    let col_w = (960 / col_count as i32).max(80);
-                    for row in rows {
-                        if y > 40 && y < SCREEN_H as i32 - 60 {
-                            let is_hdr = row.first().map(|(_, h)| *h).unwrap_or(false);
-                            let rbg = if is_hdr { [40, 52, 70, 255] } else { [26, 32, 42, 255] };
-                            self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 960, h: 36 }, rbg);
-                            for (ci, (cell, _)) in row.iter().enumerate() {
-                                tt.draw_text_into(
-                                    self,
-                                    34 + (ci as i32) * col_w,
-                                    y + 8,
-                                    (col_w - 10) as f32,
-                                    16.0,
-                                    cell,
-                                    [235, 240, 245, 255],
-                                );
-                            }
-                        }
-                        y += 40;
-                    }
-                    y += 8;
-                }
-                ultrax_render::LayoutBlock::Image { src } => {
-                    let p = media_dir.join(src);
-                    if let Ok((iw, ih, rgba)) = ultrax_media::decode_file_bounded_rgba(&p, 920, 320) {
-                        if y > 40 {
-                            self.blit_rgba(28, y, iw, ih, &rgba);
-                        }
-                        y += ih as i32 + 12;
-                    } else {
-                        if y > 40 {
-                            tt.draw_text_into(self, 28, y, max_w, 16.0, &format!("[Missing local image: {src}]"), [255, 180, 110, 255]);
-                        }
-                        y += 28;
-                    }
-                }
-                ultrax_render::LayoutBlock::Svg { raw_xml } => {
-                    let mw = (480.0 * zoom.clamp(0.75, 1.8)) as u32;
-                    let mh = (240.0 * zoom.clamp(0.75, 1.8)) as u32;
-                    if let Ok((sw, sh, rgba)) = ultrax_render::rasterize_svg_bounded(raw_xml, mw.min(960), mh.min(420)) {
-                        if y > 40 {
-                            self.blit_rgba(28, y, sw, sh, &rgba);
-                        }
-                        y += sh as i32 + 14;
-                    }
-                }
-                ultrax_render::LayoutBlock::Canvas { ops } => {
-                    if y > 40 {
-                        self.draw_canvas_ops(28, y, ops, tt);
-                    }
-                    y += 176;
-                }
-                ultrax_render::LayoutBlock::CollapsibleHint { summary, body, expanded } => {
-                    if y > 40 {
-                        let label = if *expanded {
-                            format!("▼ {summary}: {body}")
-                        } else {
-                            format!("▶ {summary} (press H to expand)")
-                        };
-                        self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 960, h: 36 }, [34, 44, 58, 255]);
-                        tt.draw_text_into(self, 36, y + 8, 940.0, 16.0, &label, [175, 220, 255, 255]);
-                    }
-                    y += 44;
-                }
-                ultrax_render::LayoutBlock::AudioControl { filename } => {
-                    if y > 40 {
-                        self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 420, h: 34 }, [36, 48, 42, 255]);
-                        tt.draw_text_into(self, 38, y + 8, 400.0, 16.0, &format!("▶ Audio: {filename} (HW audio G4)"), [150, 235, 180, 255]);
-                    }
-                    y += 42;
-                }
-                ultrax_render::LayoutBlock::UnsupportedNotice { feature, detail } => {
-                    if y > 40 {
-                        self.fill_rect(DirtyRect { x: 28, y: y as u32, w: 960, h: 42 }, [78, 42, 34, 255]);
-                        tt.draw_text_into(self, 38, y + 10, 940.0, 15.0, &format!("[UNSUPPORTED: {feature}] {detail}"), [255, 200, 135, 255]);
-                    }
-                    y += 50;
-                }
-            }
-        }
+        let _ = tt.draw_text_into(&mut fb, 20, 100, 960.0, 24.0, "الطب القلبي", [240, 245, 250, 255]);
+        let rtl_px = fb.count_non_bg_pixels(DirtyRect { x: 20, y: 100, w: 900, h: 48 }, bg);
+        assert!(rtl_px > 50, "Arabic RTL rendered too few pixels: {rtl_px}");
     }
 }

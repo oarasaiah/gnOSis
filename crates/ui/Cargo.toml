@@ -8,3 +8,4 @@ license.workspace = true
 cosmic-text = "0.12"
 ultrax-media = { path = "../media" }
 ultrax-render = { path = "../render" }
+ultrax-shared-study = { path = "../shared_study" }

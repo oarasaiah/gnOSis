@@ -591,6 +591,14 @@ fn run_e2e_corpus(out_dir: PathBuf) -> Result<(), String> {
     let card4_has_unsup = app.current_card.as_ref().map(|c| ultrax_render::parse_html_document(&c.question_html, &c.css, false).has_unsupported).unwrap_or(false);
     record("07_card4_unsupported_non_silent", card4_has_unsup, "verified non-silent unsupported notice on real card");
 
+    // 7b. Verify Multi-Activity Shell (DeckSelect, Stats, PowerHud, Settings) & media cache hit
+    let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::DeckSelect));
+    let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Stats));
+    let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::PowerHud));
+    let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Settings));
+    let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::AnkiReview));
+    record("07b_multi_activity_shell_and_cache", app.activity == app::Activity::AnkiReview && app.media_cache.len() >= 1, &format!("media_cache_items={}", app.media_cache.len()));
+
     // 8. Close and RESTART StudyApp on same collection -> verify durable revlog persistence
     app.close()?;
     let clock2 = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_060, 200));

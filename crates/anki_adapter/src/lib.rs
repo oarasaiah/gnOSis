@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anki::card::CardId;
 use anki::collection::{Collection, CollectionBuilder};
 use anki::deckconfig::{DeckConfigId, UpdateDeckConfigsRequest};
-use anki::decks::DeckId;
+pub use anki::decks::DeckId;
 use anki::scheduler::answering::{CardAnswer, Rating};
 use anki::timestamp::TimestampMillis;
 use anki_proto::deck_config::deck_configs_for_update::current_deck::Limits;
