@@ -1,31 +1,33 @@
 # R36 Ultra X Study OS
 
-A lightweight, offline-first, native Rust study appliance OS designed for resource-constrained Linux single-board computers (**>= 1 GiB RAM**, ARM64 / x86_64), using the unmodified **R36 Ultra X** handheld (RK3326, 4.5" 1024×768 IPS, 1 GiB RAM, 4 rear buttons, Wi-Fi) as its first reference device.
+A dedicated, distraction-free, offline-first study OS built in Rust for affordable Linux handhelds and single-board computers (**1 GiB+ RAM**, ARM64 / x86_64). Built first for the **R36 Ultra X** handheld (4.5" 1024×768 IPS, 1 GiB RAM, 4 rear buttons, Wi-Fi) and designed to generalize across Linux SBCs.
 
 *Active early development — not yet ready for general end-user installation.*
 
 ---
 
-## Features & Roadmap
+## Features & Status
 
-### Implemented Core
-- **Official Anki Backend (`26.11` `rslib`)**: Native FSRS scheduling, durable SQLite WAL reviews, exact card-ID grading, verified undo, flags, suspend/bury, deck switching, and local two-client sync.
-- **Bounded-RAM Media Engine**: Streaming row-by-row PNG decode, file-backed `libjpeg-turbo` scaled-IDCT JPEG decode, WebP/GIF/SVG support, bilinear viewport resampling, decompression-bomb guards, magic-byte sniffing, and an atomic bounded derivative cache.
-- **Typography & Sandboxed Card Scripting**: Anti-aliased TrueType rendering (`cosmic-text` with bounded glyph cache), native SVG rasterization (`resvg`), and memory/time-capped QuickJS Canvas 2D sandboxing (`rquickjs`).
-- **Offline Reliability & Updates**: Dual-source wall-clock protection (`ClockGuard`) for RTC-less cold boots, atomic power-loss-safe file writes, and Ed25519-signed ping-pong A/B OTA updates with isolated `/data/study`.
-- **Board-Agnostic Linux Platform & Telemetry**: Dynamic sysfs/DT hardware detection (`LinuxPlatform`), continuous power/thermal/CPU/memory/wakeup telemetry (`SystemTelemetrySnapshot` + RAM-buffered JSONL logger), policy-driven Tailscale/network lifecycle, and a localhost interactive browser preview.
+### Available Now (Core Study OS)
+- **Anki Flashcards**: Powered by Anki's official scheduling engine (FSRS), with full offline reviews, deck switching, undo, flags, suspend/bury, study stats, and Anki sync support.
+- **Rich Card Display**: TrueType typography, HTML/CSS card styling, Cloze deletions, SVG and Canvas Image Occlusion, interactive hints, zoom/pan, and memory-bounded image decoding for large diagrams.
+- **Handheld Display & Controls**: Direct Linux framebuffer display, gamepad and keyboard input with custom keymaps, and audio playback.
+- **Power & System Telemetry**: Live battery, temperature, CPU, and memory monitoring, along with power profiles, brightness control, and hardware Wi-Fi/LED toggles.
+- **Offline Reliability & Updates**: Clock protection for devices without a real-time clock, crash-safe database writes, signed A/B updates, and optional Tailscale networking.
+- **Browser Preview**: Test the study interface and live resource monitor directly in a desktop web browser.
 
-### Actively Building
-- Full HTML/CSS DOM & stylesheet cascade (`html5ever` + `cssparser` + `taffy`), AnKing-class template/hint/Image Occlusion parity, and decoded-media caching in the UI loop.
-- Native Linux handheld backends: DRM/KMS + `/dev/fb0` display presenter, `evdev` input loop, ALSA audio playback, and sysfs backlight/governor/LED power controls.
-- Full on-device UI screens (Deck Select, Study Stats, Settings, Sync) and reproducible bootable microSD OS images.
+### In Progress
+- **Bootable microSD OS Images**: Reproducible, flashable Linux images for the R36 Ultra X and other Linux SBCs.
+- **On-Device Sync & Hardware Bring-Up**: Full UI flows for Anki synchronization, media sync, and clock recovery, plus live testing on the physical R36 Ultra X.
+- **Expanded Card Compatibility**: Broader CSS layout and complex deck template parity tested against desktop Anki.
 
 ### Planned Study Modules
-- **PDF Lecture Slides**: Bounded-memory slide viewer with fast paging and zoom.
-- **Lecture Audio/Video & JSON Transcripts**: Local playback with synchronized timestamped transcripts/subtitles (with or without video).
-- **Offline NotebookLM**: Sync via Wi-Fi or USB when connected; offline notebook reading and Audio Overview podcast playback.
-- **Low-Memory YouTube**: Sign-in, browsing, and offline downloads via `yt-dlp` with hardware-accelerated video playback.
-- **Quizlet Support** and **Simultaneous / Swappable Windows** with a shared background audio mixer (e.g., listening to a lecture or podcast while reviewing Anki cards or following PDF slides within a 1 GiB RAM budget).
+- **PDF Lecture Slides**: Fast slide viewer with paging and zoom.
+- **Lecture Recordings & Transcripts**: Audio and video playback with synced JSON transcripts and subtitles.
+- **NotebookLM Offline**: Sync notebooks over Wi-Fi or USB for offline reading and Audio Overview playback.
+- **YouTube**: Sign in, watch videos, and download videos for offline viewing.
+- **Quizlet**: Study Quizlet sets alongside Anki decks.
+- **Multitasking & Background Audio**: Switch between open study windows and keep lectures, podcasts, or videos playing in the background while reviewing flashcards or slides.
 
 ---
 
@@ -57,17 +59,17 @@ Development and cross-compilation run inside reproducible Docker containers (`in
 
 | Crate | Responsibility |
 |---|---|
-| `ultrax-launcher` | Unified `StudyApp` controller, CLI, TTY mode, `--web-preview`, optional `--gui-preview` (`desktop-preview` feature) |
+| `ultrax-launcher` | Unified `StudyApp` multi-activity shell, CLI, `--handheld`, `--interactive`, `--web-preview`, optional `--gui-preview` |
 | `ultrax-anki-adapter` | Official Anki `26.11` `rslib` wrapper, `StudyClock`, `ClockGuard` gating, exact-card grading, stats |
-| `ultrax-render` | HTML/CSS parsing, Cloze/conditionals, `resvg` SVG rasterization, sandboxed `rquickjs` Canvas 2D |
-| `ultrax-ui` | Software `Framebuffer`, `cosmic-text` TrueType rendering, layout painting, PNG export |
-| `ultrax-media` | Magic-byte sniffing, streaming PNG, file-backed `djpeg` scaled-IDCT, bilinear clamp, atomic `DerivativeCache` |
+| `ultrax-render` | `html5ever` DOM, `cssparser` styling, Cloze/conditionals, `resvg` SVG rasterization, sandboxed `rquickjs` Canvas 2D |
+| `ultrax-ui` | Software `Framebuffer`, Linux `/dev/fb0` presenter, `cosmic-text` TrueType rendering, layout painting, PNG export |
+| `ultrax-media` | Bounded-RAM PNG/JPEG/WebP/GIF/SVG decoding, atomic `DerivativeCache`, shared foreground/background `AudioEngine` |
 | `ultrax-sync` | Official Anki sync protocol client & two-client verification harness |
 | `ultrax-clock-guard` | Offline monotonic + revlog wall-clock integrity guard and recovery |
 | `ultrax-storage` | Power-loss-safe `write_atomic_durable()` and marker-guarded `SafeDisposableDir` |
 | `ultrax-ota` | Ed25519 manifest verification and persisted ping-pong A/B `FsOtaInstaller` |
-| `ultrax-platform` | Board-agnostic `LinuxPlatform` auto-detection, power profiles, and Tailscale/network lifecycle |
-| `ultrax-input` | Configurable input abstraction with debounce and pre-reveal grading protection |
+| `ultrax-platform` | Board-agnostic `LinuxPlatform` detection, `SysfsPowerControl` (backlight/governor/LEDs/rfkill), Tailscale lifecycle |
+| `ultrax-input` | Event-driven Linux `evdev` multiplexer, configurable keymaps, debounce, and pre-reveal grading protection |
 | `ultrax-telemetry` | `/proc` & `/sys` memory, CPU, thermal, PMIC power, wakeup sampling & RAM-buffered JSONL logger |
 | `ultrax-shared-study` | Shared bounded-memory byte-budget cache (`BoundedByteCache`) for cross-module reuse |
 
