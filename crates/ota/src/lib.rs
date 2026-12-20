@@ -95,7 +95,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(ctx.finish().as_ref())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlotState {
     ActiveConfirmed,
     PendingFirstBoot,
@@ -241,14 +241,90 @@ mod tests {
 }
 
 
-/// Filesystem-backed transactional OTA installer managing `slots/slot_a`, `slots/slot_b`,
-/// `staging/`, atomic `current` symlink, and strictly isolated `data/study/` (R22).
+/// Persisted A/B OTA state stored atomically in `<root>/ota_state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtaPersistedState {
+    pub active_slot: String,
+    pub previous_slot: Option<String>,
+    pub active_version: String,
+    pub previous_known_good_version: Option<String>,
+    pub current_epoch: u64,
+    pub device_model: String,
+    pub current_schema_version: u8,
+    pub state: SlotState,
+    pub boot_attempts: u32,
+}
+
+struct OtaLockGuard {
+    path: std::path::PathBuf,
+}
+
+impl OtaLockGuard {
+    fn acquire(path: std::path::PathBuf) -> Result<Self, String> {
+        use std::io::Write;
+        if path.exists() {
+            // Recover stale lock if recorded PID is no longer alive
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    #[cfg(unix)]
+                    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+                    #[cfg(not(unix))]
+                    let alive = false;
+                    if !alive {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| "concurrent OTA update in progress (ota.lock exists)".to_string())?;
+        let _ = writeln!(f, "{}", std::process::id());
+        let _ = f.sync_all();
+        Ok(Self { path })
+    }
+}
+
+impl Drop for OtaLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Filesystem-backed transactional ping-pong A<->B OTA installer managing `slots/slot_a`, `slots/slot_b`,
+/// `staging/`, persisted `ota_state.json`, atomic `current` symlink, and strictly isolated `data/study/` (R22).
 pub struct FsOtaInstaller {
     pub root: std::path::PathBuf,
+    pub active_slot: String,
+    pub previous_slot: Option<String>,
+    pub boot_attempts: u32,
     pub machine: OtaStateMachine,
 }
 
 impl FsOtaInstaller {
+    fn state_path(root: &std::path::Path) -> std::path::PathBuf {
+        root.join("ota_state.json")
+    }
+
+    fn persist_state(&self) -> Result<(), String> {
+        let st = OtaPersistedState {
+            active_slot: self.active_slot.clone(),
+            previous_slot: self.previous_slot.clone(),
+            active_version: self.machine.active_version.clone(),
+            previous_known_good_version: self.machine.previous_known_good_version.clone(),
+            current_epoch: self.machine.current_epoch,
+            device_model: self.machine.device_model.clone(),
+            current_schema_version: self.machine.current_schema_version,
+            state: self.machine.state,
+            boot_attempts: self.boot_attempts,
+        };
+        let bytes = serde_json::to_vec_pretty(&st).map_err(|e| format!("serialize ota_state: {e}"))?;
+        ultrax_storage::write_atomic_durable(&Self::state_path(&self.root), &bytes)
+            .map_err(|e| format!("persist ota_state: {e}"))
+    }
+
     pub fn init(root: &std::path::Path, initial_version: &str, device_model: &str) -> Result<Self, String> {
         std::fs::create_dir_all(root.join("slots/slot_a")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(root.join("slots/slot_b")).map_err(|e| e.to_string())?;
@@ -257,8 +333,11 @@ impl FsOtaInstaller {
         ultrax_storage::write_atomic_durable(&root.join("slots/slot_a/version.txt"), initial_version.as_bytes())
             .map_err(|e| e.to_string())?;
         Self::atomic_symlink(&root.join("slots/slot_a"), &root.join("current"))?;
-        Ok(Self {
+        let inst = Self {
             root: root.to_path_buf(),
+            active_slot: "slot_a".to_string(),
+            previous_slot: None,
+            boot_attempts: 0,
             machine: OtaStateMachine {
                 active_version: initial_version.into(),
                 previous_known_good_version: None,
@@ -267,7 +346,39 @@ impl FsOtaInstaller {
                 current_schema_version: 18,
                 state: SlotState::ActiveConfirmed,
             },
+        };
+        inst.persist_state()?;
+        Ok(inst)
+    }
+
+    /// Reloads persisted OTA state from disk (e.g., after reboot).
+    pub fn open(root: &std::path::Path) -> Result<Self, String> {
+        let raw = std::fs::read(Self::state_path(root))
+            .map_err(|e| format!("read ota_state.json: {e}"))?;
+        let st: OtaPersistedState = serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse ota_state.json: {e}"))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            active_slot: st.active_slot,
+            previous_slot: st.previous_slot,
+            boot_attempts: st.boot_attempts,
+            machine: OtaStateMachine {
+                active_version: st.active_version,
+                previous_known_good_version: st.previous_known_good_version,
+                current_epoch: st.current_epoch,
+                device_model: st.device_model,
+                current_schema_version: st.current_schema_version,
+                state: st.state,
+            },
         })
+    }
+
+    fn inactive_slot_name(&self) -> &'static str {
+        if self.active_slot == "slot_a" {
+            "slot_b"
+        } else {
+            "slot_a"
+        }
     }
 
     fn atomic_symlink(target: &std::path::Path, link: &std::path::Path) -> Result<(), String> {
@@ -293,8 +404,7 @@ impl FsOtaInstaller {
         user_authorized_rollback: bool,
         available_disk_bytes: u64,
     ) -> Result<(), String> {
-        let lock_path = self.root.join("ota.lock");
-        let _lock = std::fs::OpenOptions::new().create_new(true).write(true).open(&lock_path).map_err(|_| "concurrent OTA update in progress (ota.lock exists)".to_string())?;
+        let _lock = OtaLockGuard::acquire(self.root.join("ota.lock"))?;
         let staged_file = self.root.join("staging/payload.bin");
         ultrax_storage::write_atomic_durable(&staged_file, payload).map_err(|e| e.to_string())?;
         let verify_res = self.machine.stage_verified_update(
@@ -307,23 +417,38 @@ impl FsOtaInstaller {
         );
         if let Err(e) = verify_res {
             let _ = std::fs::remove_file(&staged_file);
-            let _ = std::fs::remove_file(&lock_path);
             return Err(e);
         }
-        let target_slot = self.root.join("slots/slot_b");
+        let target_name = self.inactive_slot_name().to_string();
+        let target_slot = self.root.join("slots").join(&target_name);
         ultrax_storage::write_atomic_durable(&target_slot.join("payload.bin"), payload)
             .map_err(|e| e.to_string())?;
         ultrax_storage::write_atomic_durable(&target_slot.join("version.txt"), signed.manifest.version.as_bytes())
             .map_err(|e| e.to_string())?;
         Self::atomic_symlink(&target_slot, &self.root.join("current"))?;
+        self.previous_slot = Some(self.active_slot.clone());
+        self.active_slot = target_name;
+        self.boot_attempts = 0;
+        self.persist_state()?;
         let _ = std::fs::remove_file(&staged_file);
-        let _ = std::fs::remove_file(&lock_path);
         Ok(())
     }
 
+    pub fn confirm_boot_success(&mut self) -> Result<(), String> {
+        self.machine.confirm_boot_success();
+        self.persist_state()
+    }
+
     pub fn rollback_failed_boot(&mut self) -> Result<(), String> {
+        let prev_slot = self
+            .previous_slot
+            .clone()
+            .ok_or_else(|| "no previous slot recorded for rollback".to_string())?;
         self.machine.trigger_automatic_rollback()?;
-        Self::atomic_symlink(&self.root.join("slots/slot_a"), &self.root.join("current"))?;
+        Self::atomic_symlink(&self.root.join("slots").join(&prev_slot), &self.root.join("current"))?;
+        self.active_slot = prev_slot;
+        self.previous_slot = None;
+        self.persist_state()?;
         Ok(())
     }
 }
@@ -335,7 +460,7 @@ mod fs_ota_tests {
     use ring::signature::KeyPair;
 
     #[test]
-    fn fs_ota_rollback_preserves_independent_study_data() {
+    fn fs_ota_ping_pong_ab_reboot_persist_stale_lock_and_rollback() {
         let root = std::env::temp_dir().join(format!("ultrax_fs_ota_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut inst = FsOtaInstaller::init(&root, "0.1.0", "udt-r36-ultra-x").unwrap();
@@ -350,8 +475,11 @@ mod fs_ota_tests {
         let mut kr = TrustedKeyring::new();
         kr.add_ed25519_pubkey("k1", kp.public_key().as_ref().to_vec());
 
-        let payload = b"NEW_APP_SLOT_B_BINARY";
-        let signed = sign_manifest(ReleaseManifest {
+        // Stale ota.lock from dead PID is recovered automatically
+        std::fs::write(root.join("ota.lock"), b"99999999\n").unwrap();
+
+        let p2 = b"NEW_APP_SLOT_B_BINARY";
+        let s2 = sign_manifest(ReleaseManifest {
             version: "0.2.0".into(),
             channel: UpdateChannel::Stable,
             artifact_class: ArtifactClass::Application,
@@ -359,22 +487,50 @@ mod fs_ota_tests {
             min_app_version: "0.1.0".into(),
             max_schema_version: 18,
             anti_rollback_epoch: 2,
-            artifact_size_bytes: payload.len() as u64,
-            artifact_sha256: sha256_hex(payload),
+            artifact_size_bytes: p2.len() as u64,
+            artifact_sha256: sha256_hex(p2),
             signing_key_id: "k1".into(),
         }, &kp).unwrap();
 
-        // Interrupted download (truncated payload) rejected & active slot untouched
-        assert!(inst.install_and_activate(&signed, b"TRUNCATED", &kr, false, false, 1_000_000_000).is_err());
+        // Interrupted download rejected & active slot_a untouched
+        assert!(inst.install_and_activate(&s2, b"TRUNCATED", &kr, false, false, 1_000_000_000).is_err());
         assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.1.0");
 
-        // Valid install activates slot_b -> simulated boot failure rolls back to slot_a
-        inst.install_and_activate(&signed, payload, &kr, false, false, 1_000_000_000).unwrap();
+        // 1st update: slot_a -> slot_b
+        inst.install_and_activate(&s2, p2, &kr, false, false, 1_000_000_000).unwrap();
+        assert_eq!(inst.active_slot, "slot_b");
+
+        // Simulate reboot: reload from ota_state.json -> sees PendingFirstBoot -> confirm
+        let mut rebooted = FsOtaInstaller::open(&root).unwrap();
+        assert_eq!(rebooted.machine.state, SlotState::PendingFirstBoot);
+        assert_eq!(rebooted.active_slot, "slot_b");
+        rebooted.confirm_boot_success().unwrap();
+
+        // 2nd update: slot_b -> slot_a (true ping-pong! slot_b preserved as rollback target)
+        let p3 = b"NEW_APP_SLOT_A_V3";
+        let s3 = sign_manifest(ReleaseManifest {
+            version: "0.3.0".into(),
+            channel: UpdateChannel::Stable,
+            artifact_class: ArtifactClass::Application,
+            target_model: "udt-r36-ultra-x".into(),
+            min_app_version: "0.1.0".into(),
+            max_schema_version: 18,
+            anti_rollback_epoch: 3,
+            artifact_size_bytes: p3.len() as u64,
+            artifact_sha256: sha256_hex(p3),
+            signing_key_id: "k1".into(),
+        }, &kp).unwrap();
+        rebooted.install_and_activate(&s3, p3, &kr, false, false, 1_000_000_000).unwrap();
+        assert_eq!(rebooted.active_slot, "slot_a");
+        assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.3.0");
+
+        // Failed boot on 0.3.0 -> rolls back to slot_b (0.2.0), NOT hardcoded slot_a!
+        let mut rebooted2 = FsOtaInstaller::open(&root).unwrap();
+        rebooted2.rollback_failed_boot().unwrap();
+        assert_eq!(rebooted2.active_slot, "slot_b");
         assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.2.0");
-        inst.rollback_failed_boot().unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("current/version.txt")).unwrap(), "0.1.0");
 
-        // Study data is 100% preserved across rollback!
+        // Study data is 100% preserved across updates and rollbacks!
         assert_eq!(std::fs::read(&study_db).unwrap(), b"DURABLE_ANKI_REVIEWS_V18");
         let _ = std::fs::remove_dir_all(&root);
     }

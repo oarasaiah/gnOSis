@@ -4032,6 +4032,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "png 0.18.1",
+ "ultrax-storage",
  "zune-jpeg 0.5.15",
 ]
 

@@ -38,6 +38,14 @@ pub struct DueCounts {
     pub review_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct StudyStats {
+    pub total_notes: usize,
+    pub total_cards: usize,
+    pub total_revlogs: usize,
+    pub due: DueCounts,
+}
+
 pub struct StudyBackend {
     col_path: PathBuf,
     col: Collection,
@@ -46,6 +54,17 @@ pub struct StudyBackend {
 
 impl StudyBackend {
     pub fn open(col_path: &Path, clock_ckpt_path: &Path, mono_secs: u64) -> Result<Self, String> {
+        Self::open_with_wall_hint(col_path, clock_ckpt_path, mono_secs, None)
+    }
+
+    /// Opens an Anki 26.11 collection and passes an optional observed wall-clock hint to ClockGuard
+    /// so an erroneous future-dated synced revlog cannot poison a fresh collection without `clock.ckpt`.
+    pub fn open_with_wall_hint(
+        col_path: &Path,
+        clock_ckpt_path: &Path,
+        mono_secs: u64,
+        observed_wall_secs: Option<i64>,
+    ) -> Result<Self, String> {
         let col = CollectionBuilder::new(col_path)
             .build()
             .map_err(|e| format!("failed to open Anki 26.11 collection: {e:?}"))?;
@@ -58,13 +77,38 @@ impl StudyBackend {
             .db()
             .query_row("SELECT MAX(id) FROM revlog", [], |r| r.get::<_, Option<i64>>(0))
         {
-            clock_guard.sync_durable_revlog_anchor(max_id_ms / 1000, None);
+            clock_guard.sync_durable_revlog_anchor(max_id_ms / 1000, observed_wall_secs);
         }
 
         Ok(Self {
             col_path: col_path.to_path_buf(),
             col,
             clock_guard,
+        })
+    }
+
+    pub fn clock_guard_mut(&mut self) -> &mut ClockGuard {
+        &mut self.clock_guard
+    }
+
+    /// Lightweight O(1)/COUNT(*) collection statistics avoiding full-table revlog scans.
+    pub fn study_stats(&mut self) -> Result<StudyStats, String> {
+        let due = self.due_counts()?;
+        let db = self.col.storage.db();
+        let total_notes: i64 = db
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap_or(0);
+        let total_cards: i64 = db
+            .query_row("SELECT COUNT(*) FROM cards", [], |r| r.get(0))
+            .unwrap_or(0);
+        let total_revlogs: i64 = db
+            .query_row("SELECT COUNT(*) FROM revlog", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(StudyStats {
+            total_notes: total_notes.max(0) as usize,
+            total_cards: total_cards.max(0) as usize,
+            total_revlogs: total_revlogs.max(0) as usize,
+            due,
         })
     }
 

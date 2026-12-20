@@ -281,4 +281,18 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn first_open_future_revlog_with_wall_hint_does_not_poison_floor() {
+        let dir = std::env::temp_dir().join(format!("ultrax_clock_firstopen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cp = dir.join("clock.ckpt");
+        let t0 = 1_797_100_000i64;
+        let year_2035 = t0 + 9 * 365 * 86_400;
+        let mut g = ClockGuard::load_or_init(&cp, 0).unwrap();
+        g.sync_durable_revlog_anchor(year_2035, Some(t0));
+        assert_eq!(g.future_revlog_anomaly_secs(), Some(year_2035));
+        assert!(matches!(g.evaluate(t0 + 10), ClockTrustState::Trusted { .. }));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

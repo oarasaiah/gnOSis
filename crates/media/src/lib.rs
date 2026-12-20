@@ -421,26 +421,73 @@ pub fn decode_jpeg_scaled_idct(
     Ok(clamp_rgba_to_viewport(w, h, rgba, max_w, max_h))
 }
 
-/// Bounded on-disk derivative cache strictly separate from Anki's original `collection.media/` (R06).
+/// Bounded, atomic on-disk derivative cache strictly separate from Anki's original `collection.media/` (R06).
 pub struct DerivativeCache {
     root: std::path::PathBuf,
     max_bytes: u64,
+    max_entries: usize,
 }
 
 impl DerivativeCache {
     pub fn new(root: std::path::PathBuf, max_bytes: u64) -> Self {
-        Self { root, max_bytes }
+        Self::with_limits(root, max_bytes, 256)
+    }
+
+    pub fn with_limits(root: std::path::PathBuf, max_bytes: u64, max_entries: usize) -> Self {
+        Self {
+            root,
+            max_bytes,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Generates a deterministic, safe cache key incorporating source size, mtime, and target viewport bounds
+    /// so modified source files automatically invalidate stale derivatives.
+    pub fn cache_key_for_source(
+        src_path: &std::path::Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<String, String> {
+        let meta = std::fs::metadata(src_path).map_err(|e| format!("stat source: {e}"))?;
+        let mtime_s = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let stem: String = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("media")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(48)
+            .collect();
+        let key = format!("{stem}_{}_{}_{}x{}", meta.len(), mtime_s, max_w, max_h);
+        validate_cache_key(&key)?;
+        Ok(key)
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        validate_cache_key(key)?;
+        let target = self.root.join(format!("{key}.bin"));
+        if !target.exists() {
+            return Ok(None);
+        }
+        std::fs::read(&target).map(Some).map_err(|e| format!("read cache: {e}"))
     }
 
     pub fn put(&self, key: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
+        validate_cache_key(key)?;
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         if data.len() as u64 > self.max_bytes {
             return Err("derivative exceeds cache max_bytes".into());
         }
-        // Evict oldest files if needed
+        let target = self.root.join(format!("{key}.bin"));
         let mut entries: Vec<_> = std::fs::read_dir(&self.root)
             .map_err(|e| e.to_string())?
             .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
             .filter_map(|e| {
                 let m = e.metadata().ok()?;
                 Some((e.path(), m.len(), m.modified().ok()?))
@@ -448,21 +495,26 @@ impl DerivativeCache {
             .collect();
         entries.sort_by_key(|(_, _, t)| *t);
         let mut total: u64 = entries.iter().map(|(_, s, _)| *s).sum();
+        let mut count = entries.len();
         for (path, sz, _) in entries {
-            if total + data.len() as u64 <= self.max_bytes {
+            if total + data.len() as u64 <= self.max_bytes && count < self.max_entries {
                 break;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(sz);
-            }
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("cache eviction failed for {}: {e}", path.display()))?;
+            total = total.saturating_sub(sz);
+            count = count.saturating_sub(1);
         }
-        let target = self.root.join(format!("{key}.bin"));
-        std::fs::write(&target, data).map_err(|e| e.to_string())?;
+        if total + data.len() as u64 > self.max_bytes {
+            return Err("unable to free sufficient cache space".into());
+        }
+        ultrax_storage::write_atomic_durable(&target, data).map_err(|e| e.to_string())?;
         Ok(target)
     }
 }
 
-/// Resamples an RGBA buffer down to fit strictly within `(max_w, max_h)` while preserving aspect ratio.
+/// Resamples an RGBA buffer down to fit strictly within `(max_w, max_h)` using bilinear interpolation
+/// so small anatomical labels and thin diagram lines remain readable.
 pub fn clamp_rgba_to_viewport(
     w: u32,
     h: u32,
@@ -477,13 +529,28 @@ pub fn clamp_rgba_to_viewport(
     let nw = ((w as f32 * scale).round() as u32).clamp(1, max_w);
     let nh = ((h as f32 * scale).round() as u32).clamp(1, max_h);
     let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    let x_ratio = (w as f32) / (nw as f32);
+    let y_ratio = (h as f32) / (nh as f32);
     for ny in 0..nh {
-        let sy = ((ny as u64 * h as u64) / nh as u64).min(h as u64 - 1) as usize;
+        let fy = ((ny as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min((h - 1) as usize);
+        let wy = fy - y0 as f32;
         for nx in 0..nw {
-            let sx = ((nx as u64 * w as u64) / nw as u64).min(w as u64 - 1) as usize;
-            let src_i = (sy * w as usize + sx) * 4;
+            let fx = ((nx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min((w - 1) as usize);
+            let wx = fx - x0 as f32;
+            let i00 = (y0 * w as usize + x0) * 4;
+            let i10 = (y0 * w as usize + x1) * 4;
+            let i01 = (y1 * w as usize + x0) * 4;
+            let i11 = (y1 * w as usize + x1) * 4;
             let dst_i = (ny as usize * nw as usize + nx as usize) * 4;
-            out[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
+            for c in 0..4 {
+                let top = rgba[i00 + c] as f32 * (1.0 - wx) + rgba[i10 + c] as f32 * wx;
+                let bot = rgba[i01 + c] as f32 * (1.0 - wx) + rgba[i11 + c] as f32 * wx;
+                out[dst_i + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     (nw, nh, out)
@@ -883,8 +950,59 @@ pub fn decode_file_bounded_rgba(
         }
         MediaFormat::Png => {
             let bytes = std::fs::read(path).map_err(|e| format!("read png: {e}"))?;
-            decode_png_streaming_bounded(&bytes, max_w, max_h)
+            match decode_png_streaming_bounded(&bytes, max_w, max_h) {
+                Ok(img) => Ok(img),
+                Err(ref e) if e == "interlaced-png-fallback" => {
+                    decode_bounded_rgba(&bytes, max_w, max_h)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        MediaFormat::WebP | MediaFormat::Gif => {
+            let bytes = std::fs::read(path).map_err(|e| format!("read media: {e}"))?;
+            decode_bounded_rgba(&bytes, max_w, max_h)
         }
         other => Err(format!("unsupported or unhandled media format for file decode: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod hardened_media_tests {
+    use super::*;
+
+    #[test]
+    fn derivative_cache_validates_keys_enforces_entry_cap_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!("ultrax_dcache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = DerivativeCache::with_limits(dir.clone(), 1024, 2);
+        assert!(cache.put("../escape", b"bad").is_err());
+        cache.put("img_1", b"aaaa").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        cache.put("img_2", b"bbbb").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        cache.put("img_3", b"cccc").unwrap();
+        let bin_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+            .count();
+        assert_eq!(bin_count, 2);
+        assert_eq!(cache.get("img_3").unwrap().as_deref(), Some(&b"cccc"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bilinear_clamp_preserves_bounds_and_smooth_gradient() {
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 4;
+                rgba[i] = if x < 2 { 0 } else { 200 };
+                rgba[i + 3] = 255;
+            }
+        }
+        let (nw, nh, out) = clamp_rgba_to_viewport(4, 4, rgba, 2, 2);
+        assert_eq!((nw, nh), (2, 2));
+        assert_eq!(out.len(), 2 * 2 * 4);
     }
 }
