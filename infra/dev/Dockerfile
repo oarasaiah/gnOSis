@@ -32,6 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     f3 \
     squashfs-tools \
     dosfstools \
+    mtools \
     e2fsprogs \
     parted \
     zstd \

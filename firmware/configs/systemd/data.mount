@@ -1,0 +1,12 @@
+[Unit]
+Description=UltraX Isolated Study Data Partition (/data)
+Before=local-fs.target ultrax-study.service
+
+[Mount]
+What=LABEL=ULTRAX_DATA
+Where=/data
+Type=ext4
+Options=defaults,noatime,errors=remount-ro
+
+[Install]
+WantedBy=local-fs.target

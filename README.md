@@ -14,10 +14,10 @@ A dedicated, distraction-free, offline-first study OS built in Rust for affordab
 - **Handheld Display & Controls**: Direct Linux framebuffer display, gamepad and keyboard input with custom keymaps, and audio playback.
 - **Power & System Telemetry**: Live battery, temperature, CPU, and memory monitoring, along with power profiles, brightness control, and hardware Wi-Fi/LED toggles.
 - **Offline Reliability & Updates**: Clock protection for devices without a real-time clock, crash-safe database writes, signed A/B updates, and optional Tailscale networking.
+- **Reproducible Bootable microSD Images**: Rootless, board-agnostic 3-partition MBR image builder (`firmware/recipes/build_sbc_image.sh`) and independent verifier (`scripts/verify_sbc_image.sh`) with A/B OTA slots, zram, and isolated `/data/study`.
 - **Browser Preview**: Test the study interface and live resource monitor directly in a desktop web browser.
 
 ### In Progress
-- **Bootable microSD OS Images**: Reproducible, flashable Linux images for the R36 Ultra X and other Linux SBCs.
 - **On-Device Sync & Hardware Bring-Up**: Full UI flows for Anki synchronization, media sync, and clock recovery, plus live testing on the physical R36 Ultra X.
 - **Expanded Card Compatibility**: Broader CSS layout and complex deck template parity tested against desktop Anki.
 
@@ -49,6 +49,9 @@ Development and cross-compilation run inside reproducible Docker containers (`in
 # Launch localhost interactive browser preview (IRL 4.5" physical-size scaler + live telemetry HUD)
 ./infra/dev/run_dev.sh bash -c "/workspace/artifacts/cache/ws_target/release/ultrax-launcher --web-preview 8765 /tmp/ultrax_web_demo --seed-demo"
 # Open http://127.0.0.1:8765/
+
+# Dry-run board-agnostic microSD image recipe (full build uses local stock backup + Debian ARM64 base)
+./infra/dev/run_dev.sh bash firmware/recipes/build_sbc_image.sh --board r36-ultra-x --dry-run
 ```
 
 ---

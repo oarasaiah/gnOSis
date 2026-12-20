@@ -1,0 +1,12 @@
+[Unit]
+Description=UltraX Study OS 256 MiB zram Swap Init
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'modprobe zram 2>/dev/null || true; if [ -w /sys/block/zram0/disksize ]; then echo 268435456 > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0 || true; fi'
+
+[Install]
+WantedBy=multi-user.target
