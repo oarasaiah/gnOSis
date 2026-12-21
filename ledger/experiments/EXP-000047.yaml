@@ -1,7 +1,11 @@
 id: EXP-000047
-date: 2026-12-21
+kind: experiment
+gate: G3
+agent: execution-agent
+started_utc: "2026-12-21T01:30:00Z"
+status: verified
 title: Independent audit remediation — review integrity, Option A initrd, USB-C gadget & metadata-preserving ARM64 image
-requirement_ids:
+requirements:
   - R01
   - R06
   - R08
@@ -9,7 +13,6 @@ requirement_ids:
   - R14
   - R23
   - R24
-status: verified
 summary: >
   Resolved all BLOCKER, FAIL, HIGH, MEDIUM, and WARN findings from the independent zero-context
   audit of commit b089488: blocked off-screen grading, decoupled committed reviews from clock
