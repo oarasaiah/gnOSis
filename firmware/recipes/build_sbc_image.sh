@@ -144,7 +144,8 @@ truncate -s 2048M "$WORK/p2.img"
 resize2fs "$WORK/p2.img" >/dev/null 2>&1
 tune2fs -L ULTRAX_ROOT "$WORK/p2.img" >/dev/null 2>&1
 
-echo "[5/8] Staging Bookworm ARM64 runtime .debs + StudyOS overlay..."
+echo "[5/8] Verifying Bookworm ARM64 .deb SHA-256s & staging overlay..."
+(cd "$DEB_CACHE" && awk '{print $1"  "$2}' SHA256SUMS.txt | sha256sum -c - >/dev/null)
 for deb in "$DEB_CACHE"/*.deb; do
   base="$(basename "$deb")"
   [[ "$base" == busybox-static_* ]] && continue
@@ -184,11 +185,11 @@ done
 cp "$REPO/firmware/configs/systemd/data.mount" "$WORK/overlay/etc/systemd/system/data.mount"
 ln -sfn /etc/systemd/system/data.mount "$WORK/overlay/etc/systemd/system/local-fs.target.wants/data.mount"
 
-cat > "$WORK/overlay/etc/fstab" << "FSTAB"
-LABEL=ULTRAX_ROOT  /      ext4  defaults,noatime,errors=remount-ro  0 1
-LABEL=ULTRAX_BOOT  /boot  vfat  defaults,noatime,nofail             0 2
-LABEL=ULTRAX_DATA  /data  ext4  defaults,noatime,errors=remount-ro  0 2
-tmpfs              /tmp   tmpfs defaults,nosuid,nodev,size=128M     0 0
+cat > "$WORK/overlay/etc/fstab" << FSTAB
+LABEL=ULTRAX_ROOT          /      ext4  defaults,noatime,errors=remount-ro                 0 1
+PARTUUID=${DISK_ID_HEX}-01 /boot  vfat  defaults,noatime,nofail,x-systemd.device-timeout=5s 0 2
+LABEL=ULTRAX_DATA          /data  ext4  defaults,noatime,errors=remount-ro                 0 2
+tmpfs                      /tmp   tmpfs defaults,nosuid,nodev,size=128M                    0 0
 FSTAB
 
 echo "[6/8] Injecting overlay into P2 ext4 rootless (preserving all 26,000+ Debian inodes)..."
@@ -213,7 +214,15 @@ mcopy -i "$WORK/p1.img" "$WORK/extlinux.conf" ::/extlinux/rk3326-evb-lp3-v12-lin
 fsck.vfat -n "$WORK/p1.img" >/dev/null
 
 truncate -s 256M "$WORK/p3.img"
-mke2fs -t ext4 -L ULTRAX_DATA -d "$WORK/data_stage" -q "$WORK/p3.img"
+mke2fs -t ext4 -L ULTRAX_DATA -E root_owner=0:0 -d "$WORK/data_stage" -q "$WORK/p3.img"
+debugfs -w "$WORK/p3.img" >/dev/null 2>&1 << "DBGP3"
+set_inode_field /study uid 0
+set_inode_field /study gid 0
+set_inode_field /ota uid 0
+set_inode_field /ota gid 0
+set_inode_field /ota/state uid 0
+set_inode_field /ota/state gid 0
+DBGP3
 e2fsck -fn "$WORK/p3.img" >/dev/null
 
 echo "[8/8] Assembling 3-partition MBR image with deterministic disk ID 0x${DISK_ID_HEX}..."

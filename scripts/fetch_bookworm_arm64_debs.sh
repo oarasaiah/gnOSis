@@ -71,6 +71,7 @@ ROOT_WANT = [
     "iw",
     "dosfstools",
     "dropbear-bin",
+    "fonts-dejavu-core",
 ]
 
 resolved = []

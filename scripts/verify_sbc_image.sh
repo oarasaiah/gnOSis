@@ -76,6 +76,7 @@ while pos + 110 <= len(raw):
     entries[name] = (mode, data)
     pos = (data_off + filesize + 3) & ~3
 assert "ultrax-init" in entries and (entries["ultrax-init"][0] & 0o777) == 0o755, "ultrax-init missing or not 0755"
+assert b"$BB blkid" not in entries["ultrax-init"][1], "ultrax-init must not depend on missing busybox blkid applet"
 assert "bin/busybox" in entries and (entries["bin/busybox"][0] & 0o777) == 0o755, "bin/busybox missing or not 0755"
 assert entries["bin/busybox"][1][:4] == b"\x7fELF", "bin/busybox is not ELF"
 print(f"[PASS] Option A ultrax-initrd.gz verified ({len(entries)} entries, ultrax-init 0755 + ARM64 ELF busybox)")
@@ -119,7 +120,7 @@ for bin in \
   /usr/sbin/wpa_supplicant \
   /usr/sbin/iw \
   /usr/sbin/fsck.vfat \
-  /usr/sbin/dropbear; do
+  /usr/sbin/dropbear   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf; do
   debugfs -R "stat $bin" "$WORK/p2.img" 2>&1 | grep -q "Inode:" || { echo "FAIL: Missing P2 runtime binary $bin" >&2; exit 1; }
 done
 echo "[PASS] P2 runtime binaries present (djpeg, jpegtran, aplay, wpa_supplicant, iw, fsck.vfat, dropbear)"
@@ -166,7 +167,7 @@ if [ "$IMG_SZ" -gt 0 ] && [ "$IMG_SZ" -le 2703228928 ]; then
   dd if="$IMG" of="$WORK/p3.img" bs=1M skip=2320 count=256 status=none
   e2fsck -fn "$WORK/p3.img" >/dev/null
   for d in /study /ota/state; do
-    debugfs -R "stat $d" "$WORK/p3.img" 2>&1 | grep -q "Inode:" || { echo "FAIL: Missing P3 dir $d" >&2; exit 1; }
+    debugfs -R "stat $d" "$WORK/p3.img" 2>&1 | grep -q "User:     0   Group:     0" || { echo "FAIL: P3 dir $d missing or not 0:0" >&2; exit 1; }
   done
   echo "[PASS] P3 ext4 fsck clean & isolated /study + /ota/state present"
 fi

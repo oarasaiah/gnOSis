@@ -1,0 +1,31 @@
+id: EXP-000048
+kind: experiment
+gate: G3
+agent: execution-agent
+started_utc: "2026-12-21T03:20:00Z"
+status: verified
+title: R4 re-audit remediation — pure-MBR PARTUUID initrd, overlay/activity guards, effective clock recovery & DejaVu fallback
+requirements:
+  - R01
+  - R06
+  - R08
+  - R11
+  - R14
+  - R23
+  - R24
+summary: >
+  Resolved all blockers and findings from the f876d3a independent re-audit: replaced missing
+  busybox blkid in ultrax-init with a pure-MBR PARTUUID resolver (verified in live layered QEMU
+  ARM64 boot reaching Debian 12 systemd local-fs.target and mounting /data), centralized
+  transition_activity() and blocked overlay/off-screen card mutations, anchored manual offline
+  clock recovery to monotonic time without clock replacement, replaced corrupt corpus_diagram.png
+  with a valid CRC-verified PNG (asserted cached and hit in E2E corpus), added fonts-dejavu-core
+  to P2, enforced P3 0:0 ownership and .deb SHA-256 verification during image assembly, and
+  published all 36 raw SPDX license expressions (440/440 packages) in THIRD_PARTY_NOTICES.md.
+  Physical R36 Ultra X boot, USB-C enumeration, audio, and Wi-Fi remain pending G4 bring-up.
+metrics:
+  workspace_unit_tests: "41/41 PASS (0 warnings, incl. unchanged-clock recovery & overlay guards)"
+  native_e2e_corpus: "10/10 PASS (card1_png_cached=true, png_hits 0->1, total_items=6)"
+  arm64_abi: "GLIBC_2.35, AArch64, zero desktop GUI deps"
+  sbc_image_verify: "VERIFY_SBC_IMAGE: ALL PASS (PARTUUID=55583336-02, DejaVuSans.ttf, P3 0:0)"
+  layered_qemu_boot: "LIVE_LAYERED_QEMU_PARTUUID_BOOT: PASS (Debian 12 systemd + data.mount + local-fs.target)"

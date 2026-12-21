@@ -653,6 +653,10 @@ fn run_e2e_corpus(out_dir: PathBuf) -> Result<(), String> {
     let mut app = app::StudyApp::open(&col_dir, clock)?;
     let card1_id = app.current_card.as_ref().map(|c| c.card_id.0);
     record("01_open_and_fetch_due", card1_id.is_some(), &format!("card_id={card1_id:?}"));
+    let png_cached_on_card1 = app.media_cache.len() >= 1;
+    let png_hits_before = app.media_cache.hits();
+    let _ = app.handle_action(app::AppAction::ScrollDown);
+    let png_hits_after = app.media_cache.hits();
 
     // Save real StudyApp Card 1 Question screenshot
     std::fs::write(out_dir.join("01_app_card1_question.png"), app.fb.export_png()?).map_err(|e| e.to_string())?;
@@ -710,13 +714,11 @@ fn run_e2e_corpus(out_dir: PathBuf) -> Result<(), String> {
         &format!("offscreen_rev_ok={} offscreen_grade_ok={}", offscreen_rev.ok, offscreen_grade.ok),
     );
 
-    // 7c. Verify real media cache population (local PNG + inline SVG) and cache-hit reuse
-    let cache_items = app.media_cache.len();
-    let cache_hits = app.media_cache.hits();
+    // 7c. Verify real local PNG (corpus_diagram.png) decoded into media_cache and hit on Card 1 redraw
     record(
         "07c_media_cache_hit_reuse",
-        cache_items >= 1 && cache_hits >= 1,
-        &format!("items={cache_items} hits={cache_hits}"),
+        png_cached_on_card1 && png_hits_after > png_hits_before,
+        &format!("card1_png_cached={png_cached_on_card1} png_hits_before={png_hits_before} png_hits_after={png_hits_after} total_items={}", app.media_cache.len()),
     );
 
     // 8. Close and RESTART StudyApp on same collection -> verify durable revlog persistence
@@ -813,6 +815,21 @@ mod integrity_tests {
         assert!(!grd.ok, "Grade outside AnkiReview must be rejected");
         let audit = app.backend.inspect_revlog_and_cards().unwrap();
         assert_eq!(audit.total_revlogs, 0);
+        assert!(!app.handle_action(app::AppAction::Undo).ok);
+        assert!(!app.handle_action(app::AppAction::Flag(1)).ok);
+        assert!(!app.handle_action(app::AppAction::Suspend).ok);
+        assert!(!app.handle_action(app::AppAction::Bury).ok);
+        assert!(!app.handle_action(app::AppAction::ToggleActions).ok);
+        let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::AnkiReview));
+        assert!(app.handle_action(app::AppAction::Reveal).ok);
+        assert!(app.handle_action(app::AppAction::ToggleQuickControls).ok);
+        assert!(!app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good)).ok);
+        assert_eq!(app.backend.inspect_revlog_and_cards().unwrap().total_revlogs, 0);
+        let _ = app.handle_action(app::AppAction::Back);
+        assert!(app.handle_action(app::AppAction::ToggleSwitcher).ok);
+        let _ = app.handle_action(app::AppAction::NavDown);
+        let _ = app.handle_action(app::AppAction::Confirm);
+        assert!(!app.revealed, "QuickSwitcher leaving AnkiReview must clear revealed");
         app.close().unwrap();
         disp.cleanup().unwrap();
     }
@@ -877,11 +894,11 @@ mod integrity_tests {
         assert_eq!(app.overlay, app::Overlay::ClockRecovery);
         assert_eq!(app.backend.inspect_revlog_and_cards().unwrap().total_revlogs, 0);
 
+        // Recover WITHOUT replacing app.clock — effective_wall_secs() must advance from recovery anchor!
         let rec = app.handle_action(app::AppAction::RecoverClock(1_770_000_000));
         assert!(rec.ok, "Manual recovery must succeed: {}", rec.message);
-        app.clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_000, 105));
         let grd2 = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
-        assert!(grd2.ok, "Grading after recovery must succeed: {}", grd2.message);
+        assert!(grd2.ok, "Grading after recovery without clock swap must succeed: {}", grd2.message);
         assert_eq!(app.backend.inspect_revlog_and_cards().unwrap().total_revlogs, 1);
         app.close().unwrap();
         disp.cleanup().unwrap();

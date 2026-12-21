@@ -135,6 +135,7 @@ pub struct StudyApp {
     pub current_card: Option<PresentedCard>,
     pub presented_card_id: Option<CardId>,
     pub clock_recovery_unix: i64,
+    pub manual_clock_anchor: Option<(i64, u64)>,
     pub cached_due: DueCounts,
     pub cached_stats: StudentStats,
     pub cached_doc: Option<ultrax_render::LayoutDocument>,
@@ -211,6 +212,7 @@ impl StudyApp {
             current_card,
             presented_card_id: None,
             clock_recovery_unix: 1_770_000_000,
+            manual_clock_anchor: None,
             cached_due,
             cached_stats,
             cached_doc: None,
@@ -235,6 +237,30 @@ impl StudyApp {
         Ok(app)
     }
 
+    fn effective_wall_secs(&self) -> i64 {
+        match self.manual_clock_anchor {
+            Some((base_wall, base_mono)) => {
+                base_wall.saturating_add(self.clock.mono_secs().saturating_sub(base_mono) as i64)
+            }
+            None => self.clock.wall_unix_secs(),
+        }
+    }
+
+    fn transition_activity(&mut self, next: Activity) {
+        if self.activity == Activity::AnkiReview && next != Activity::AnkiReview {
+            self.revealed = false;
+            self.presented_card_id = None;
+            self.rebuild_cached_doc();
+        }
+        self.activity = next;
+        match next {
+            Activity::PowerHud => self.last_telemetry = sample_system_telemetry(),
+            Activity::Stats => self.cached_stats = self.backend.student_stats(self.effective_wall_secs()),
+            Activity::DeckSelect => self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default(),
+            _ => {}
+        }
+    }
+
     fn rebuild_cached_doc(&mut self) {
         self.cached_doc = self.current_card.as_ref().map(|card| {
             let html = if self.revealed {
@@ -250,7 +276,7 @@ impl StudyApp {
         self.current_card = self.backend.peek_current_card()?;
         self.cached_due = self.backend.due_counts().unwrap_or(self.cached_due.clone());
         self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
-        self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs());
+        self.cached_stats = self.backend.student_stats(self.effective_wall_secs());
         self.revealed = false;
         self.presented_card_id = None;
         self.scroll_y = 0;
@@ -281,13 +307,17 @@ impl StudyApp {
                 Ok(format!("Motion: {}", self.motion_policy.label()))
             }
             AppAction::ToggleActions => {
-                self.overlay = if self.overlay == Overlay::CardActions {
-                    Overlay::None
+                if self.activity != Activity::AnkiReview {
+                    Err("Card actions are only available while reviewing a card".into())
                 } else {
-                    self.overlay_idx = 0;
-                    Overlay::CardActions
-                };
-                Ok("Card actions".into())
+                    self.overlay = if self.overlay == Overlay::CardActions {
+                        Overlay::None
+                    } else {
+                        self.overlay_idx = 0;
+                        Overlay::CardActions
+                    };
+                    Ok("Card actions".into())
+                }
             }
             AppAction::ToggleSwitcher => {
                 self.overlay = if self.overlay == Overlay::QuickSwitcher {
@@ -323,15 +353,19 @@ impl StudyApp {
                     .set_wifi_soft_block(!self.wifi_enabled);
                 Ok(if self.wifi_enabled { "Wi-Fi on".into() } else { "Offline".into() })
             }
-            AppAction::RecoverClock(ts) => match self.backend.recover_clock_manual(ts, self.clock.mono_secs()) {
-                Ok(()) => {
-                    self.clock_recovery_unix = ts;
-                    self.overlay = Overlay::None;
-                    self.toast = Some("Offline clock recovered".into());
-                    Ok(format!("Clock recovered to unix={ts}"))
+            AppAction::RecoverClock(ts) => {
+                let mono = self.clock.mono_secs();
+                match self.backend.recover_clock_manual(ts, mono) {
+                    Ok(()) => {
+                        self.clock_recovery_unix = ts;
+                        self.manual_clock_anchor = Some((ts, mono));
+                        self.overlay = Overlay::None;
+                        self.toast = Some("Offline clock recovered".into());
+                        Ok(format!("Clock recovered to unix={ts}"))
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             AppAction::Back => {
                 if self.overlay != Overlay::None {
                     self.overlay = if self.overlay == Overlay::FlagPicker {
@@ -341,34 +375,19 @@ impl StudyApp {
                     };
                     Ok("Closed overlay".into())
                 } else {
-                    if self.activity == Activity::AnkiReview {
-                        self.revealed = false;
-                        self.presented_card_id = None;
-                        self.rebuild_cached_doc();
-                    }
-                    self.activity = match self.activity {
+                    let next = match self.activity {
                         Activity::PowerHud => Activity::Settings,
                         Activity::AnkiReview => Activity::DeckSelect,
                         Activity::DeckSelect | Activity::Stats | Activity::Settings => Activity::Home,
                         Activity::Home => Activity::Home,
                     };
+                    self.transition_activity(next);
                     Ok(format!("View: {}", self.activity.label()))
                 }
             }
             AppAction::SwitchActivity(act) => {
                 self.overlay = Overlay::None;
-                if self.activity == Activity::AnkiReview && act != Activity::AnkiReview {
-                    self.revealed = false;
-                    self.presented_card_id = None;
-                    self.rebuild_cached_doc();
-                }
-                self.activity = act;
-                match act {
-                    Activity::PowerHud => self.last_telemetry = sample_system_telemetry(),
-                    Activity::Stats => self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs()),
-                    Activity::DeckSelect => self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default(),
-                    _ => {}
-                }
+                self.transition_activity(act);
                 Ok(format!("Switched to {}", act.label()))
             }
             _ if self.overlay != Overlay::None => self.handle_overlay_action(action),
@@ -507,19 +526,14 @@ impl StudyApp {
                 Overlay::QuickSwitcher => {
                     let idx = self.overlay_idx;
                     self.overlay = Overlay::None;
-                    self.activity = match idx {
+                    let next = match idx {
                         0 => Activity::Home,
-                        1 => {
-                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
-                            Activity::DeckSelect
-                        }
+                        1 => Activity::DeckSelect,
                         2 => Activity::AnkiReview,
-                        3 => {
-                            self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs());
-                            Activity::Stats
-                        }
+                        3 => Activity::Stats,
                         _ => Activity::Settings,
                     };
+                    self.transition_activity(next);
                     Ok(format!("Switched to {}", self.activity.label()))
                 }
                 Overlay::QuickControls => match self.overlay_idx {
@@ -529,6 +543,8 @@ impl StudyApp {
                     }
                     3 => {
                         self.wifi_enabled = !self.wifi_enabled;
+                        let _ = ultrax_platform::power::SysfsPowerControl::system_default()
+                            .set_wifi_soft_block(!self.wifi_enabled);
                         Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
                     }
                     _ => {
@@ -538,13 +554,23 @@ impl StudyApp {
                 },
                 Overlay::ClockRecovery => {
                     let ts = self.clock_recovery_unix;
-                    self.backend.recover_clock_manual(ts, self.clock.mono_secs())?;
+                    let mono = self.clock.mono_secs();
+                    self.backend.recover_clock_manual(ts, mono)?;
+                    self.manual_clock_anchor = Some((ts, mono));
                     self.overlay = Overlay::None;
                     self.toast = Some("Offline clock recovered".into());
                     Ok(format!("Clock recovered to unix={ts}"))
                 }
                 Overlay::None => Ok("".into()),
             },
+            AppAction::Grade(_)
+            | AppAction::Undo
+            | AppAction::Flag(_)
+            | AppAction::Suspend
+            | AppAction::SuspendNote
+            | AppAction::Bury
+            | AppAction::ToggleHints
+            | AppAction::ToggleZoom => Err("Close overlay before performing card actions".into()),
             _ => {
                 self.overlay = Overlay::None;
                 self.handle_screen_action(action)
@@ -734,10 +760,29 @@ impl StudyApp {
                 if self.presented_card_id != Some(card.card_id) {
                     return Err("Presented card identity mismatch; reveal again".into());
                 }
+                struct EffectiveClock<'a> {
+                    inner: &'a dyn StudyClock,
+                    anchor: Option<(i64, u64)>,
+                }
+                impl<'a> StudyClock for EffectiveClock<'a> {
+                    fn wall_unix_secs(&self) -> i64 {
+                        match self.anchor {
+                            Some((bw, bm)) => bw.saturating_add(self.inner.mono_secs().saturating_sub(bm) as i64),
+                            None => self.inner.wall_unix_secs(),
+                        }
+                    }
+                    fn mono_secs(&self) -> u64 {
+                        self.inner.mono_secs()
+                    }
+                }
+                let eff_clock = EffectiveClock {
+                    inner: self.clock.as_ref(),
+                    anchor: self.manual_clock_anchor,
+                };
                 let ms = self.review_start.elapsed().as_millis().clamp(100, 600_000) as u32;
                 match self
                     .backend
-                    .grade_presented_card(&card, g, ms, self.clock.as_ref())
+                    .grade_presented_card(&card, g, ms, &eff_clock)
                 {
                     Ok(outcome) => {
                         self.refresh_current_card()?;
@@ -760,16 +805,24 @@ impl StudyApp {
                     }
                 }
             }
-            AppAction::Undo => match self.backend.undo() {
-                Ok(true) => {
-                    self.refresh_current_card()?;
-                    self.toast = Some("Rating undone".into());
-                    Ok("Undo succeeded".into())
+            AppAction::Undo => {
+                if self.activity != Activity::AnkiReview {
+                    return Err("Undo is only available during card review".into());
                 }
-                Ok(false) => Err("Nothing to undo".into()),
-                Err(e) => Err(e),
-            },
+                match self.backend.undo() {
+                    Ok(true) => {
+                        self.refresh_current_card()?;
+                        self.toast = Some("Rating undone".into());
+                        Ok("Undo succeeded".into())
+                    }
+                    Ok(false) => Err("Nothing to undo".into()),
+                    Err(e) => Err(e),
+                }
+            }
             AppAction::Flag(flag) => {
+                if self.activity != Activity::AnkiReview {
+                    return Err("Flag is only available during card review".into());
+                }
                 if let Some(card) = &mut self.current_card {
                     let cid = card.card_id;
                     self.backend.set_flag(cid, flag)?;
@@ -785,6 +838,9 @@ impl StudyApp {
                 }
             }
             AppAction::Suspend => {
+                if self.activity != Activity::AnkiReview {
+                    return Err("Suspend is only available during card review".into());
+                }
                 if let Some(card) = &self.current_card {
                     let cid = card.card_id;
                     self.backend.suspend_card(cid)?;
@@ -796,6 +852,9 @@ impl StudyApp {
                 }
             }
             AppAction::SuspendNote => {
+                if self.activity != Activity::AnkiReview {
+                    return Err("Suspend note is only available during card review".into());
+                }
                 if let Some(card) = &self.current_card {
                     let cid = card.card_id;
                     self.backend.suspend_note(cid)?;
@@ -807,6 +866,9 @@ impl StudyApp {
                 }
             }
             AppAction::Bury => {
+                if self.activity != Activity::AnkiReview {
+                    return Err("Bury is only available during card review".into());
+                }
                 if let Some(card) = &self.current_card {
                     let cid = card.card_id;
                     self.backend.bury_card(cid)?;
@@ -881,7 +943,7 @@ impl StudyApp {
     fn draw_top_status_strip(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         let meta = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
-        let secs = self.clock.wall_unix_secs().rem_euclid(86_400);
+        let secs = self.effective_wall_secs().rem_euclid(86_400);
         let hh = secs / 3600;
         let mm = (secs % 3600) / 60;
         let time_s = format!("{hh:02}:{mm:02}");
@@ -955,7 +1017,7 @@ impl StudyApp {
         let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
 
         let _ = self.tt.draw_text_styled(
-            &mut self.fb, 48, 60, (w - 96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Left,
+            &mut self.fb, 48, 60, w.saturating_sub(96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Left,
             "Home", pal.text_primary, 0, h as i32,
         );
 
@@ -978,7 +1040,7 @@ impl StudyApp {
             &deck_title, pal.text_primary, 0, h as i32,
         );
         let due_str = format!(
-            "{} new · {} learning · {} due",
+            "{} new - {} learning - {} due",
             self.cached_due.new_count, self.cached_due.learning_count, self.cached_due.review_count
         );
         let _ = self.tt.draw_text_styled(
@@ -1088,7 +1150,7 @@ impl StudyApp {
         );
         let goal_s = format!("{rev_today} of {goal} reviews");
         let _ = self.tt.draw_text_styled(
-            &mut self.fb, (w - 348) as i32, goal_y as i32, 300.0, mt.px, mt.line_h, 400, false, TextAlign::Right,
+            &mut self.fb, w.saturating_sub(348) as i32, goal_y as i32, 300.0, mt.px, mt.line_h, 400, false, TextAlign::Right,
             &goal_s, pal.text_secondary, 0, h as i32,
         );
         let bar_w = w.saturating_sub(96);
@@ -1111,7 +1173,7 @@ impl StudyApp {
         let Some(card) = self.current_card.clone() else {
             self.fb.draw_icon(&mut self.icon_cache, "check", (w / 2 - 24) as i32, 168, 48, Some(pal.status_ok));
             let _ = self.tt.draw_text_styled(
-                &mut self.fb, 48, 236, (w - 96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Center,
+                &mut self.fb, 48, 236, w.saturating_sub(96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Center,
                 "Session complete", pal.text_primary, 0, h as i32,
             );
             let st = &self.cached_stats;
@@ -1142,7 +1204,7 @@ impl StudyApp {
                 &mut self.fb, 68, 10, 520.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
                 short_deck, pal.text_secondary, 0, 44,
             );
-            // Right-aligned New · Learn · Review counts
+            // Right-aligned New - Learn - Review counts
             let rx = w.saturating_sub(36) as i32;
             let r_s = self.cached_due.review_count.to_string();
             let l_s = self.cached_due.learning_count.to_string();
@@ -1243,7 +1305,7 @@ impl StudyApp {
         let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
 
         let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Study stats", pal.text_primary, 0, h as i32);
-        let _ = self.tt.draw_text_styled(&mut self.fb, w.saturating_sub(320) as i32, 72, 272.0, mt.px, mt.line_h, 400, false, TextAlign::Right, "All decks · Today", pal.text_secondary, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, w.saturating_sub(320) as i32, 72, 272.0, mt.px, mt.line_h, 400, false, TextAlign::Right, "All decks - Today", pal.text_secondary, 0, h as i32);
 
         let st = &self.cached_stats;
         let ret_s = match st.retention_pct {
@@ -1346,19 +1408,19 @@ impl StudyApp {
         let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 680.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Power & diagnostics", pal.text_primary, 0, h as i32);
         let t = &self.last_telemetry;
         let rows = [
-            ("Process memory", format!("PSS {:.1} MiB · Peak {:.1} MiB", t.proc.pss_kib as f64 / 1024.0, t.proc.vm_hwm_kib as f64 / 1024.0)),
+            ("Process memory", format!("PSS {:.1} MiB - Peak {:.1} MiB", t.proc.pss_kib as f64 / 1024.0, t.proc.vm_hwm_kib as f64 / 1024.0)),
             ("System memory", format!("{:.0} MiB free / {:.0} MiB total", t.mem_available_kib as f64 / 1024.0, t.mem_total_kib as f64 / 1024.0)),
-            ("Threads & wakes", format!("{} threads · {} vol ctxt", t.proc.threads, t.proc.voluntary_ctxt_switches)),
+            ("Threads & wakes", format!("{} threads - {} vol ctxt", t.proc.threads, t.proc.voluntary_ctxt_switches)),
             ("CPU governor", t.cpu_governor.clone().unwrap_or_else(|| "n/a".into())),
-            ("Battery & power", format!("{}% · {:?} mW", t.battery_capacity_pct.unwrap_or(-1), t.battery_power_mw)),
-            ("Board & display", format!("{} · {}×{}", self.platform.profile().model_id, w, h)),
-            ("Media & icon cache", format!("{} KiB media · {} KiB icons", self.media_cache.used_bytes() / 1024, self.icon_cache.used_bytes() / 1024)),
+            ("Battery & power", format!("{} - {:?} mW", t.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into()), t.battery_power_mw)),
+            ("Board & display", format!("{} - {}×{}", self.platform.profile().model_id, w, h)),
+            ("Media & icon cache", format!("{} KiB media - {} KiB icons", self.media_cache.used_bytes() / 1024, self.icon_cache.used_bytes() / 1024)),
         ];
         let mut y = 148u32;
         for (name, val) in rows {
             self.fb.draw_hline(48, y + 66, w.saturating_sub(96), pal.border_subtle);
             let _ = self.tt.draw_text_styled(&mut self.fb, 56, (y + 16) as i32, 340.0, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Left, name, pal.text_secondary, 0, h as i32);
-            let _ = self.tt.draw_text_styled(&mut self.fb, 400, (y + 18) as i32, (w - 456) as f32, mt.px, mt.line_h, 600, false, TextAlign::Right, &val, pal.text_primary, 0, h as i32);
+            let _ = self.tt.draw_text_styled(&mut self.fb, 400, (y + 18) as i32, w.saturating_sub(456) as f32, mt.px, mt.line_h, 600, false, TextAlign::Right, &val, pal.text_primary, 0, h as i32);
             y += 72;
         }
     }
@@ -1448,7 +1510,7 @@ impl StudyApp {
                 // Background audio mini-player footer
                 self.fb.draw_hline(px + 32, ry + 12, pw - 64, pal.border_subtle);
                 self.fb.draw_icon(&mut self.icon_cache, "audio", (px + 36) as i32, (ry + 30) as i32, 22, Some(pal.text_secondary));
-                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 70) as i32, (ry + 28) as i32, 460.0, mt.px, mt.line_h, 600, false, TextAlign::Left, "Background audio · Idle", pal.text_primary, 0, h as i32);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 70) as i32, (ry + 28) as i32, 460.0, mt.px, mt.line_h, 600, false, TextAlign::Left, "Background audio - Idle", pal.text_primary, 0, h as i32);
                 let vol_s = format!("Volume {}%", self.volume_pct);
                 let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 220) as i32, (ry + 28) as i32, 184.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &vol_s, pal.text_secondary, 0, h as i32);
             }
@@ -1486,8 +1548,8 @@ impl StudyApp {
                 }
                 // Tucked-away controller reference (never clutters the study screen!)
                 self.fb.draw_hline(px + 32, ry + 12, pw - 64, pal.border_subtle);
-                let left_ref = ["A · Reveal / select", "B · Back", "X · Undo", "Y · Actions"];
-                let right_ref = ["L2 · Again / L1 · Hard", "R1 · Good / R2 · Easy", "START · Switcher", "SELECT · Sync"];
+                let left_ref = ["A - Reveal / select", "B - Back", "X - Undo", "Y - Actions"];
+                let right_ref = ["L2 - Again / L1 - Hard", "R1 - Good / R2 - Easy", "START - Switcher", "SELECT - Sync"];
                 for i in 0..4 {
                     let ly = (ry + 26 + (i as u32) * 32) as i32;
                     let _ = self.tt.draw_text_styled(&mut self.fb, (px + 36) as i32, ly, 310.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, left_ref[i], pal.text_secondary, 0, h as i32);

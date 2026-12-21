@@ -1,8 +1,8 @@
 #!/bin/sh
 # UltraX Study OS Option A early userspace (rdinit=/ultrax-init).
-# Runs from external INITRD using bundled static ARM64 busybox, completely bypassing
-# any embedded stock EmuELEC /init, logs early diagnostics to P1 FAT32, mounts P2 ext4
-# by exact PARTUUID/LABEL, and switch_roots cleanly into Debian /sbin/init.
+# Resolves MBR PARTUUID=<8hex>-<part> directly via busybox dd+hexdump (zero blkid dependency!),
+# logs early boot diagnostics to P1 FAT32 (/ultrax_earlyboot.log), mounts P2 ext4, and
+# switch_roots cleanly into Debian /sbin/init.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 BB=/bin/busybox
 
@@ -23,21 +23,42 @@ done
 resolve_dev() {
   spec="$1"
   case "$spec" in
-    /dev/*) [ -b "$spec" ] && echo "$spec" && return 0 ;;
-    PARTUUID=*)
+    /dev/*)
+      [ -b "$spec" ] && echo "$spec" && return 0
+      return 1
+      ;;
+    PARTUUID=*-*)
       want="${spec#PARTUUID=}"
-      dev="$($BB blkid | $BB grep -i "PARTUUID=\"$want\"" | $BB cut -d: -f1 | $BB head -n1)"
-      [ -n "$dev" ] && echo "$dev" && return 0
-      ;;
-    LABEL=*)
-      want="${spec#LABEL=}"
-      dev="$($BB blkid | $BB grep "LABEL=\"$want\"" | $BB cut -d: -f1 | $BB head -n1)"
-      [ -n "$dev" ] && echo "$dev" && return 0
-      ;;
-    UUID=*)
-      want="${spec#UUID=}"
-      dev="$($BB blkid | $BB grep -i "UUID=\"$want\"" | $BB cut -d: -f1 | $BB head -n1)"
-      [ -n "$dev" ] && echo "$dev" && return 0
+      want_id="$(echo "$want" | $BB cut -d- -f1 | $BB tr 'A-F' 'a-f')"
+      want_part="$(echo "$want" | $BB cut -d- -f2 | $BB sed 's/^0*//')"
+      [ -z "$want_id" ] || [ -z "$want_part" ] && return 1
+      found=""
+      matches=0
+      for bdir in /sys/block/*; do
+        d="${bdir#/sys/block/}"
+        case "$d" in loop*|ram*|zram*|dm-*) continue ;; esac
+        [ -b "/dev/$d" ] || continue
+        magic="$($BB dd if="/dev/$d" bs=1 skip=510 count=2 2>/dev/null | $BB hexdump -v -e '2/1 "%02x"')"
+        [ "$magic" = "55aa" ] || continue
+        sig="$($BB dd if="/dev/$d" bs=1 skip=440 count=4 2>/dev/null | $BB hexdump -v -e '1/4 "%08x"')"
+        if [ "$sig" = "$want_id" ]; then
+          cand=""
+          if [ -b "/dev/${d}p${want_part}" ]; then
+            cand="/dev/${d}p${want_part}"
+          elif [ -b "/dev/${d}${want_part}" ]; then
+            cand="/dev/${d}${want_part}"
+          fi
+          if [ -n "$cand" ]; then
+            matches=$((matches + 1))
+            found="$cand"
+          fi
+        fi
+      done
+      if [ "$matches" -eq 1 ]; then
+        echo "$found"
+        return 0
+      fi
+      return 1
       ;;
   esac
   return 1
@@ -48,10 +69,10 @@ BOOT_DEV=""
 i=0
 while [ "$i" -lt 40 ]; do
   [ -z "$ROOT_DEV" ] && [ -n "$ROOT_SPEC" ] && ROOT_DEV="$(resolve_dev "$ROOT_SPEC" || true)"
-  [ -z "$ROOT_DEV" ] && ROOT_DEV="$(resolve_dev "LABEL=ULTRAX_ROOT" || true)"
   [ -z "$BOOT_DEV" ] && [ -n "$BOOT_SPEC" ] && BOOT_DEV="$(resolve_dev "$BOOT_SPEC" || true)"
-  [ -z "$BOOT_DEV" ] && BOOT_DEV="$(resolve_dev "LABEL=ULTRAX_BOOT" || true)"
-  [ -n "$ROOT_DEV" ] && break
+  if [ -n "$ROOT_DEV" ] && { [ -z "$BOOT_SPEC" ] || [ -n "$BOOT_DEV" ]; }; then
+    break
+  fi
   $BB sleep 0.25 2>/dev/null || $BB sleep 1
   i=$((i + 1))
 done
@@ -66,8 +87,6 @@ write_boot_log() {
       echo "root_spec=$ROOT_SPEC root_dev=$ROOT_DEV"
       echo "boot_spec=$BOOT_SPEC boot_dev=$BOOT_DEV"
       echo "status=$msg"
-      echo "--- blkid ---"
-      $BB blkid
       echo "--- partitions ---"
       $BB cat /proc/partitions
     } > /mnt/boot/ultrax_earlyboot.log 2>&1

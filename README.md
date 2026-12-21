@@ -8,17 +8,16 @@ A dedicated, distraction-free, offline-first study OS built in Rust for affordab
 
 ## Features & Status
 
-### Available Now (Core Study OS)
-- **Anki Flashcards**: Powered by Anki's official scheduling engine (FSRS), with full offline reviews, deck switching, undo, flags, suspend/bury, study stats, and Anki sync support.
-- **Native StudyOS UI & Rich Card Display**: Light (*Warm Paper*) and Dark (*Low-Glare Charcoal*) themes, Atkinson Hyperlegible Next typography (with DejaVu symbol fallback), 42 embedded SVG icons, Home / Deck Browser / Card Reviewer with real FSRS intervals / Action Sheet / Quick Switcher / Quick Controls / Study Stats / Settings, plus HTML/CSS styling, Cloze, SVG & Canvas Image Occlusion, hints, zoom/pan, and bounded-memory image decoding.
-- **Handheld Display & Controls**: Direct Linux framebuffer display, gamepad and keyboard input with custom keymaps, and audio playback.
-- **Power & System Telemetry**: Live battery, temperature, CPU, and memory monitoring, along with power profiles, brightness control, and hardware Wi-Fi/LED toggles.
-- **Offline Reliability & Updates**: Clock protection for devices without a real-time clock, crash-safe database writes, signed A/B updates, and optional Tailscale networking.
-- **Reproducible Bootable microSD Images**: Rootless, board-agnostic 3-partition MBR image builder (`firmware/recipes/build_sbc_image.sh`) and independent verifier (`scripts/verify_sbc_image.sh`) with A/B OTA slots, zram, and isolated `/data/study`.
-- **Browser Preview**: Test the study interface and live resource monitor directly in a desktop web browser.
+### Verified Now (Native Software & QEMU ARM64)
+- **Anki Flashcard Engine**: Powered by Anki's official `26.11` `rslib` (FSRS), with offline reviews, deck tree navigation, undo, flags, suspend/bury, study stats, and CLI-tested local sync interoperability.
+- **Native StudyOS UI & Rich Card Display**: Light (*Warm Paper*) and Dark (*Low-Glare Charcoal*) themes, Atkinson Hyperlegible Next typography (with `DejaVuSans.ttf` fallback), 42 embedded SVG icons, Home / Deck Browser / Card Reviewer with real FSRS intervals / Overlays / Study Stats / Settings, plus HTML/CSS styling, Cloze, SVG & Canvas Image Occlusion, hints, zoom/pan, and bounded-memory image decoding with pure-Rust JPEG fallback.
+- **Offline Reliability**: Monotonic-anchored offline clock protection and manual clock recovery UI for RTC-less devices, crash-safe atomic storage writes, and verified review-integrity guards.
+- **Reproducible Bootable microSD Images**: 100% rootless, Debian-metadata-preserving 3-partition MBR image builder (`firmware/recipes/build_sbc_image.sh`), Option A external `INITRD` (`rdinit=/ultrax-init` with pure-MBR `PARTUUID` resolution, verified in layered QEMU ARM64 boot), and independent verifier (`scripts/verify_sbc_image.sh`).
+- **Browser Preview**: Test the study interface and live resource telemetry directly in a desktop web browser (`target/release/ultrax-launcher --web-preview`).
 
-### In Progress
-- **On-Device Sync & Hardware Bring-Up**: Full UI flows for Anki synchronization, media sync, and clock recovery, plus live testing on the physical R36 Ultra X.
+### In Progress / Pending Physical Hardware Bring-Up (G4/G5)
+- **Physical R36 Ultra X Bring-Up**: Live boot on RK3326 hardware, `/dev/fb0` panel verification, physical `micro,gamepad` evdev keycodes, `rk817` PMIC power telemetry, ALSA audio output, `rk915` Wi-Fi association, Tailscale, and wired USB-C Gadget telemetry enumeration.
+- **On-Device UI Wiring & Executable A/B OTA**: Connecting UI sync/audio/volume controls end-to-end and implementing executable A/B slot installation with boot-health confirmation.
 - **Expanded Card Compatibility**: Broader CSS layout and complex deck template parity tested against desktop Anki.
 
 ### Planned Study Modules
