@@ -73,6 +73,12 @@ if [ -n "$BINARY" ]; then
   test "$BH1" = "$BH2" || { echo "FAIL: ARM64 binary SHA-256 mismatch inside P2" >&2; exit 1; }
   echo "[PASS] P2 ARM64 ultrax-launcher SHA-256 identical ($BH2)"
 fi
+for uid_f in /usr/lib/systemd/systemd /opt/ultrax/slots/slot_a/ultrax-launcher; do
+  debugfs -R "stat $uid_f" "$WORK/p2.img" 2>&1 | grep -q "User:     0   Group:     0" || { echo "FAIL: $uid_f is not owned by root (0:0)" >&2; exit 1; }
+  debugfs -R "stat $uid_f" "$WORK/p2.img" 2>&1 | grep -q "Mode:  0755" || { echo "FAIL: $uid_f is not 0755" >&2; exit 1; }
+done
+debugfs -R "stat /sbin/init" "$WORK/p2.img" 2>&1 | grep -q "Type: symlink" || { echo "FAIL: /sbin/init is not a symlink" >&2; exit 1; }
+echo "[PASS] P2 root:root (0:0) ownership & 0755/symlink checks verified"
 echo "[PASS] P2 ext4 fsck clean & all A/B slots, drivers, firmware, systemd units present"
 
 # 5. P3 ext4 fsck + isolated /study & /ota/state

@@ -10,6 +10,7 @@ DEBIAN_QCOW2=""
 BINARY=""
 OUT_IMG=""
 DRY_RUN=0
+CHOWN_UID=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
     --debian-qcow2) DEBIAN_QCOW2="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
     --out) OUT_IMG="$2"; shift 2 ;;
+    --chown-uid) CHOWN_UID="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       echo "Usage: $0 --board <name> [--stock-backup <dir>] [--debian-qcow2 <file>] [--binary <arm64-bin>] [--out <file.img>] [--dry-run]"
@@ -154,6 +156,10 @@ ln -sfn /etc/systemd/system/ultrax-zram.service "$WORK/rootfs_stage/etc/systemd/
 ln -sfn /etc/systemd/system/ultrax-study.service "$WORK/rootfs_stage/etc/systemd/system/multi-user.target.wants/ultrax-study.service"
 ln -sfn /etc/systemd/system/data.mount "$WORK/rootfs_stage/etc/systemd/system/local-fs.target.wants/data.mount"
 
+if [ "$(id -u)" -eq 0 ]; then
+  chown -R 0:0 "$WORK/rootfs_stage" "$WORK/data_stage"
+fi
+
 echo "[4/7] Building P1 FAT32 boot partition (256 MiB, ULTRAX_BOOT)..."
 truncate -s 256M "$WORK/p1_boot.img"
 mkfs.vfat -F 32 -n ULTRAX_BOOT "$WORK/p1_boot.img" >/dev/null
@@ -198,5 +204,8 @@ dd if="$WORK/p2_root.img" of="$OUT_IMG" bs=1M seek=272 conv=notrunc status=none
 dd if="$WORK/p3_data.img" of="$OUT_IMG" bs=1M seek=2320 conv=notrunc status=none
 
 (cd "$(dirname "$OUT_IMG")" && sha256sum "$(basename "$OUT_IMG")" > "$(basename "$OUT_IMG").sha256")
+if [ -n "$CHOWN_UID" ] && [ "$(id -u)" -eq 0 ]; then
+  chown "$CHOWN_UID" "$OUT_IMG" "$OUT_IMG.sha256"
+fi
 echo "BUILD_SBC_IMAGE_OK: $OUT_IMG ($(du -h "$OUT_IMG" | awk '{print $1}'))"
 cat "$OUT_IMG.sha256"
