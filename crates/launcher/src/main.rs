@@ -1,4 +1,5 @@
 mod app;
+mod slides;
 mod web_preview;
 use std::env;
 use std::fs;
@@ -403,6 +404,32 @@ fn run_handheld(
     Ok(())
 }
 
+fn run_import_apkg(apkg: PathBuf, col_dir: PathBuf) -> Result<(), String> {
+    use ultrax_anki_adapter::StudyClock;
+    let _ = std::fs::create_dir_all(&col_dir);
+    let col_path = col_dir.join("collection.anki2");
+    let ckpt_path = col_dir.join("clock.ckpt");
+    let clock = ultrax_anki_adapter::SystemStudyClock::new();
+    let mut backend = ultrax_anki_adapter::StudyBackend::open_with_wall_hint(
+        &col_path,
+        &ckpt_path,
+        clock.mono_secs(),
+        Some(clock.wall_unix_secs()),
+    )?;
+    let (decks, notes) = backend.import_apkg(&apkg)?;
+    let due = backend.due_counts().unwrap_or(ultrax_anki_adapter::DueCounts {
+        new_count: 0,
+        learning_count: 0,
+        review_count: 0,
+    });
+    backend.close(clock.mono_secs())?;
+    println!(
+        "IMPORT_APKG: PASS (decks={decks}, imported_notes={notes}, due_new={}, due_learn={}, due_rev={})",
+        due.new_count, due.learning_count, due.review_count
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
@@ -410,6 +437,10 @@ fn main() {
             println!("ultrax-launcher — Native Rust Study OS\n\nUsage:\n  --self-check\n  --handheld <col_dir> [--fb /dev/fb0] [--telemetry-log <path>] [--keymap <path>]\n  --interactive <col_dir>\n  --web-preview [port] [col_dir] [--seed-demo]\n  --gui-preview <col_dir>   (requires --features desktop-preview)\n  --run-e2e-corpus [shot_dir]\n  --vertical-slice [dir]\n  --soak [dir] [count] [every|interval60|close-only]\n  --test-local-sync <endpoint> <user> <pass> [dir_a] [dir_b]\n  --bench-media [dir] | --bench-media-file <path> | --bench-jpeg-compare <path>\n  --bench-typography | --bench-progressive-derivative <path> | --bench-long-session [dir]");
             Ok(())
         }
+        Some("--import-apkg") => match (args.get(2), args.get(3)) {
+            (Some(apkg), Some(col_dir)) => run_import_apkg(PathBuf::from(apkg), PathBuf::from(col_dir)),
+            _ => Err("Usage: ultrax-launcher --import-apkg <file.apkg> <col_dir>".into()),
+        },
         None | Some("--self-check") => {
             run_self_check();
             Ok(())

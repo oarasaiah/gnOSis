@@ -72,6 +72,7 @@ ROOT_WANT = [
     "dosfstools",
     "dropbear-bin",
     "fonts-dejavu-core",
+    "poppler-utils",
 ]
 
 resolved = []

@@ -747,6 +747,16 @@ impl StudyBackend {
     /// Explicitly seeds a synthetic compatibility-corpus deck into a disposable collection.
     /// Contains real HTML/CSS, tables, lists, local SVG, Canvas QuickJS, hints, medical/RTL Unicode,
     /// and an adversarial remote-script card. Never called automatically by `open()`.
+    pub fn import_apkg(&mut self, apkg_path: &Path) -> Result<(usize, usize), String> {
+        let out = self
+            .col
+            .import_apkg(apkg_path, Default::default())
+            .map_err(|e| format!("import_apkg({}): {e}", apkg_path.display()))?;
+        let imported_notes = out.output.new.len() + out.output.updated.len();
+        let decks = self.list_decks().map(|d| d.len()).unwrap_or(0);
+        Ok((decks, imported_notes))
+    }
+
     pub fn seed_compat_corpus_deck(&mut self, media_dir: &Path) -> Result<DeckId, String> {
         fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
         // Write a valid local PNG into collection.media/ so local image decoding & caching are exercised end-to-end.

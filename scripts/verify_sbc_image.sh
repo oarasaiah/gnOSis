@@ -125,7 +125,7 @@ for bin in \
   /usr/sbin/wpa_supplicant \
   /usr/sbin/iw \
   /usr/sbin/fsck.vfat \
-  /usr/sbin/dropbear   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf; do
+  /usr/sbin/dropbear /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/bin/pdftoppm /usr/bin/pdfinfo; do
   debugfs -R "stat $bin" "$WORK/p2.img" 2>&1 | grep -q "Inode:" || { echo "FAIL: Missing P2 runtime binary $bin" >&2; exit 1; }
 done
 echo "[PASS] P2 runtime binaries present (djpeg, jpegtran, aplay, wpa_supplicant, iw, fsck.vfat, dropbear)"

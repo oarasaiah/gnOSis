@@ -141,6 +141,10 @@ impl Framebuffer {
         &self.pixels
     }
 
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
     pub fn export_png(&self) -> Result<Vec<u8>, String> {
         encode_rgba_png(self.width, self.height, &self.pixels)
     }

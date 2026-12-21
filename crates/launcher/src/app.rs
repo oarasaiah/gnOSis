@@ -25,6 +25,7 @@ pub enum Activity {
     Home,
     AnkiReview,
     DeckSelect,
+    Slides,
     Stats,
     PowerHud,
     Settings,
@@ -36,6 +37,7 @@ impl Activity {
             Activity::Home => "Home",
             Activity::AnkiReview => "Anki",
             Activity::DeckSelect => "Decks",
+            Activity::Slides => "Slides",
             Activity::Stats => "Study stats",
             Activity::PowerHud => "Power & diagnostics",
             Activity::Settings => "Settings",
@@ -249,6 +251,7 @@ pub struct StudyApp {
     pub cached_doc: Option<ultrax_render::LayoutDocument>,
     pub media_cache: BoundedByteCache<(u32, u32, Vec<u8>)>,
     pub icon_cache: IconCache,
+    pub slides: crate::slides::SlidesState,
     pub revealed: bool,
     pub scroll_y: i32,
     pub pan_x: i32,
@@ -334,6 +337,7 @@ impl StudyApp {
             cached_doc: None,
             media_cache: BoundedByteCache::new(16 * 1024 * 1024),
             icon_cache: IconCache::new(),
+            slides: crate::slides::SlidesState::new(col_dir.join("Slides"), col_dir.join("slides_state.json")),
             revealed: false,
             scroll_y: 0,
             pan_x: 0,
@@ -467,6 +471,9 @@ impl StudyApp {
                 self.save_settings();
                 Ok(format!("Motion: {}", self.motion_policy.label()))
             }
+            AppAction::ToggleActions if self.activity == Activity::Slides && self.slides.open_doc.is_some() => {
+                self.slides.cycle_zoom()
+            }
             AppAction::ToggleActions => {
                 if self.activity != Activity::AnkiReview {
                     Err("Card actions are only available while reviewing a card".into())
@@ -543,14 +550,18 @@ impl StudyApp {
                     };
                     Ok("Closed overlay".into())
                 } else {
-                    let next = match self.activity {
-                        Activity::PowerHud => Activity::Settings,
-                        Activity::AnkiReview => Activity::DeckSelect,
-                        Activity::DeckSelect | Activity::Stats | Activity::Settings => Activity::Home,
-                        Activity::Home => Activity::Home,
-                    };
-                    self.transition_activity(next);
-                    Ok(format!("View: {}", self.activity.label()))
+                    if self.activity == Activity::Slides && self.slides.go_back_browser() {
+                        Ok("Slides back".into())
+                    } else {
+                        let next = match self.activity {
+                            Activity::PowerHud => Activity::Settings,
+                            Activity::AnkiReview => Activity::DeckSelect,
+                            Activity::DeckSelect | Activity::Slides | Activity::Stats | Activity::Settings => Activity::Home,
+                            Activity::Home => Activity::Home,
+                        };
+                        self.transition_activity(next);
+                        Ok(format!("View: {}", self.activity.label()))
+                    }
                 }
             }
             AppAction::SwitchActivity(act) => {
@@ -594,7 +605,7 @@ impl StudyApp {
         let count = match self.overlay {
             Overlay::CardActions => 7,
             Overlay::FlagPicker => 8,
-            Overlay::QuickSwitcher => 5,
+            Overlay::QuickSwitcher => 6,
             Overlay::QuickControls => 5,
             Overlay::ClockRecovery => 2,
             Overlay::PowerConfirm => 3,
@@ -699,7 +710,11 @@ impl StudyApp {
                         0 => Activity::Home,
                         1 => Activity::DeckSelect,
                         2 => Activity::AnkiReview,
-                        3 => Activity::Stats,
+                        3 => {
+                            self.slides.refresh_entries();
+                            Activity::Slides
+                        }
+                        4 => Activity::Stats,
                         _ => Activity::Settings,
                     };
                     self.transition_activity(next);
@@ -785,6 +800,20 @@ impl StudyApp {
                     self.settings_idx = self.settings_idx.saturating_sub(1);
                     Ok("Settings up".into())
                 }
+                Activity::Slides => {
+                    if let Some(doc) = self.slides.open_doc.as_mut() {
+                        if doc.zoom > 1.01 {
+                            doc.pan_y = (doc.pan_y - 72).max(-600);
+                            Ok("Slide pan up".into())
+                        } else {
+                            self.slides.step_page(-5)
+                        }
+                    } else {
+                        self.slides.selected_idx = self.slides.selected_idx.saturating_sub(1);
+                        self.slides.clamp_scroll(8);
+                        Ok("Slides up".into())
+                    }
+                }
                 Activity::AnkiReview => {
                     self.scroll_y = (self.scroll_y - 72).max(0);
                     Ok("Scrolled up".into())
@@ -811,6 +840,22 @@ impl StudyApp {
                     self.settings_idx = (self.settings_idx + 1).min(7);
                     Ok("Settings down".into())
                 }
+                Activity::Slides => {
+                    if let Some(doc) = self.slides.open_doc.as_mut() {
+                        if doc.zoom > 1.01 {
+                            doc.pan_y = (doc.pan_y + 72).min(600);
+                            Ok("Slide pan down".into())
+                        } else {
+                            self.slides.step_page(5)
+                        }
+                    } else if !self.slides.entries.is_empty() {
+                        self.slides.selected_idx = (self.slides.selected_idx + 1).min(self.slides.entries.len() - 1);
+                        self.slides.clamp_scroll(8);
+                        Ok("Slides down".into())
+                    } else {
+                        Ok("Slides empty".into())
+                    }
+                }
                 Activity::AnkiReview => {
                     self.scroll_y = self.scroll_y.saturating_add(72);
                     Ok("Scrolled down".into())
@@ -832,6 +877,18 @@ impl StudyApp {
                         }
                     }
                     Ok("Collapse deck".into())
+                }
+                Activity::Slides => {
+                    if let Some(doc) = self.slides.open_doc.as_mut() {
+                        if doc.zoom > 1.01 {
+                            doc.pan_x = (doc.pan_x - 72).max(-600);
+                            Ok("Slide pan left".into())
+                        } else {
+                            self.slides.step_page(-1)
+                        }
+                    } else {
+                        Ok("Slides left".into())
+                    }
                 }
                 Activity::AnkiReview => {
                     self.pan_x = (self.pan_x - 64).max(0);
@@ -855,6 +912,18 @@ impl StudyApp {
                     }
                     Ok("Expand deck".into())
                 }
+                Activity::Slides => {
+                    if let Some(doc) = self.slides.open_doc.as_mut() {
+                        if doc.zoom > 1.01 {
+                            doc.pan_x = (doc.pan_x + 72).min(600);
+                            Ok("Slide pan right".into())
+                        } else {
+                            self.slides.step_page(1)
+                        }
+                    } else {
+                        Ok("Slides right".into())
+                    }
+                }
                 Activity::AnkiReview => {
                     self.pan_x = (self.pan_x + 64).min(512);
                     Ok("Pan right".into())
@@ -866,6 +935,11 @@ impl StudyApp {
                     0 | 1 => {
                         self.activity = Activity::AnkiReview;
                         Ok("Opened Anki".into())
+                    }
+                    2 => {
+                        self.slides.refresh_entries();
+                        self.transition_activity(Activity::Slides);
+                        Ok("Opened Slides".into())
                     }
                     8 => {
                         self.activity = Activity::Settings;
@@ -890,6 +964,14 @@ impl StudyApp {
                         Ok(format!("Selected deck '{name}'"))
                     } else {
                         Err("No deck available".into())
+                    }
+                }
+                Activity::Slides => {
+                    if let Some(doc) = self.slides.open_doc.as_mut() {
+                        doc.show_hud = !doc.show_hud;
+                        Ok(if doc.show_hud { "HUD shown".into() } else { "HUD hidden".into() })
+                    } else {
+                        self.slides.open_selected()
                     }
                 }
                 Activity::Settings => match self.settings_idx {
@@ -940,6 +1022,16 @@ impl StudyApp {
                 _ => Ok("Confirmed".into()),
             },
             AppAction::Reveal => self.handle_reveal_inner(),
+            AppAction::Grade(g) if self.activity == Activity::Slides => {
+                if self.slides.open_doc.is_some() {
+                    match g {
+                        StudyGrade::Again | StudyGrade::Hard => self.slides.step_page(-1),
+                        StudyGrade::Good | StudyGrade::Easy => self.slides.step_page(1),
+                    }
+                } else {
+                    Err("Open a PDF slide deck first".into())
+                }
+            }
             AppAction::Grade(g) => {
                 if self.activity != Activity::AnkiReview || self.overlay != Overlay::None {
                     return Err("Grading is only allowed while actively reviewing a card".into());
@@ -996,6 +1088,14 @@ impl StudyApp {
                         }
                         Err(e)
                     }
+                }
+            }
+            AppAction::Undo if self.activity == Activity::Slides => {
+                if let Some(doc) = self.slides.open_doc.as_mut() {
+                    doc.night_invert = !doc.night_invert;
+                    Ok(if doc.night_invert { "Slide night invert ON".into() } else { "Slide night invert OFF".into() })
+                } else {
+                    Ok("No slide open".into())
                 }
             }
             AppAction::Undo => {
@@ -1175,6 +1275,7 @@ impl StudyApp {
         match self.activity {
             Activity::Home => self.render_home(&pal),
             Activity::DeckSelect => self.render_decks(&pal),
+            Activity::Slides => self.render_slides(&pal),
             Activity::AnkiReview => self.render_anki_review(&pal),
             Activity::Stats => self.render_stats(&pal),
             Activity::Settings => self.render_settings(&pal),
@@ -1559,6 +1660,131 @@ impl StudyApp {
         }
     }
 
+
+    fn render_slides(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        if let Some(doc) = self.slides.open_doc.clone() {
+            let bg = if doc.night_invert { [18, 20, 19, 255] } else { pal.bg_canvas };
+            self.fb.fill_rect(DirtyRect::full(w, h), bg);
+            match self.slides.current_page_rgba(w, h) {
+                Ok((iw, ih, rgba)) => {
+                    let ox = (w as i32 - iw as i32) / 2 - doc.pan_x;
+                    let oy = (h as i32 - ih as i32) / 2 - doc.pan_y;
+                    let dst_w = w as i32;
+                    let dst_h = h as i32;
+                    let fb_w_usize = w as usize;
+                    let dst_buf = self.fb.pixels_mut();
+                    for sy in 0..ih as i32 {
+                        let dy = oy + sy;
+                        if dy < 0 || dy >= dst_h {
+                            continue;
+                        }
+                        for sx in 0..iw as i32 {
+                            let dx = ox + sx;
+                            if dx < 0 || dx >= dst_w {
+                                continue;
+                            }
+                            let si = ((sy as u32 * iw + sx as u32) * 4) as usize;
+                            let di = (dy as usize * fb_w_usize + dx as usize) * 4;
+                            if doc.night_invert {
+                                dst_buf[di] = 255 - rgba[si];
+                                dst_buf[di + 1] = 255 - rgba[si + 1];
+                                dst_buf[di + 2] = 255 - rgba[si + 2];
+                                dst_buf[di + 3] = 255;
+                            } else {
+                                dst_buf[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                            }
+                        }
+                    }
+                    self.fb.mark_dirty(DirtyRect::full(w, h));
+                }
+                Err(e) => {
+                    let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+                    let _ = self.tt.draw_text_styled(
+                        &mut self.fb, 48, (h / 2) as i32 - 20, (w - 96) as f32,
+                        lb.px, lb.line_h, 600, false, TextAlign::Center,
+                        &format!("Slide render error: {e}"), pal.status_error, 0, h as i32,
+                    );
+                }
+            }
+            if doc.show_hud {
+                let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+                let top_bar = DirtyRect { x: 24, y: 16, w: w.saturating_sub(48), h: 48 };
+                self.fb.fill_rounded_rect(top_bar, RADIUS_MD, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(top_bar, RADIUS_MD, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(
+                    &mut self.fb, 42, 26, (w.saturating_sub(360)) as f32,
+                    mt.px, mt.line_h, 600, false, TextAlign::Left,
+                    &doc.title, pal.text_primary, 16, 64,
+                );
+                let mut badge = format!("Slide {} / {}", doc.current_page, doc.page_count);
+                if doc.zoom > 1.01 {
+                    badge.push_str(&format!(" · {:.1}x", doc.zoom));
+                }
+                if doc.night_invert {
+                    badge.push_str(" · Night");
+                }
+                let _ = self.tt.draw_text_styled(
+                    &mut self.fb, (w - 320) as i32, 26, 280.0,
+                    mt.px, mt.line_h, 600, false, TextAlign::Right,
+                    &badge, pal.accent_solid, 16, 64,
+                );
+                let track = DirtyRect { x: 48, y: h.saturating_sub(24), w: w.saturating_sub(96), h: 6 };
+                self.fb.fill_rounded_rect(track, 3.0, pal.border_subtle);
+                let frac = (doc.current_page as f32 / doc.page_count.max(1) as f32).clamp(0.0, 1.0);
+                let fw = ((track.w as f32) * frac).round().max(8.0) as u32;
+                self.fb.fill_rounded_rect(DirtyRect { x: track.x, y: track.y, w: fw.min(track.w), h: 6 }, 3.0, pal.accent_solid);
+            }
+            return;
+        }
+
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+        let crumb = self.slides.breadcrumb();
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 52, (w - 96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Left, &crumb, pal.text_primary, 0, 118);
+
+        if self.slides.entries.is_empty() {
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 220, (w - 96) as f32,
+                rw.px, rw.line_h, 400, false, TextAlign::Center,
+                "No PDF slides found in /data/study/Slides", pal.text_secondary, 120, h as i32,
+            );
+            return;
+        }
+
+        let row_h = 68u32;
+        let visible = 8usize;
+        let start = self.slides.scroll_offset;
+        let end = (start + visible).min(self.slides.entries.len());
+        let mut y = 124u32;
+        for idx in start..end {
+            let ent = self.slides.entries[idx].clone();
+            let focused = idx == self.slides.selected_idx;
+            let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: row_h };
+            self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+            let ic = if ent.is_dir { "decks" } else { "file" };
+            self.fb.draw_icon(&mut self.icon_cache, ic, 68, (y + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+            let clip_y0 = y as i32;
+            let clip_y1 = (y + row_h) as i32;
+            let name_y = (y + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+            let val_y = (y + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+            let disp = ent.name.strip_suffix(".pdf").or_else(|| ent.name.strip_suffix(".PDF")).unwrap_or(&ent.name);
+            let _ = self.tt.draw_text_styled(&mut self.fb, 108, name_y, (w - 280) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, disp, pal.text_primary, clip_y0, clip_y1);
+            let right_lbl = if ent.is_dir {
+                "Open >".to_string()
+            } else if let Some(lp) = ent.last_page {
+                format!("p. {lp}")
+            } else {
+                "PDF".to_string()
+            };
+            let _ = self.tt.draw_text_styled(&mut self.fb, (w - 184) as i32, val_y, 120.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &right_lbl, pal.text_secondary, clip_y0, clip_y1);
+            y += 72;
+        }
+    }
+
     fn render_settings(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         self.draw_top_status_strip(pal);
@@ -1699,6 +1925,7 @@ impl StudyApp {
                     ("menu", "Home"),
                     ("decks", "Decks"),
                     ("card", "Resume review"),
+                    ("file", "Slides"),
                     ("stats", "Study stats"),
                     ("settings", "Settings"),
                 ];
