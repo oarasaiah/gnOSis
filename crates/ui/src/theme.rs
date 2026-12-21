@@ -23,6 +23,76 @@ impl ThemeMode {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentColor {
+    Sage,
+    Ocean,
+    Indigo,
+    Amber,
+    Crimson,
+    Teal,
+    Slate,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 7] = [
+        AccentColor::Sage,
+        AccentColor::Ocean,
+        AccentColor::Indigo,
+        AccentColor::Amber,
+        AccentColor::Crimson,
+        AccentColor::Teal,
+        AccentColor::Slate,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentColor::Sage => "Sage Green",
+            AccentColor::Ocean => "Ocean Blue",
+            AccentColor::Indigo => "Indigo",
+            AccentColor::Amber => "Amber Gold",
+            AccentColor::Crimson => "Crimson Rose",
+            AccentColor::Teal => "Teal",
+            AccentColor::Slate => "Monochrome Slate",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccentColor::Sage => "sage",
+            AccentColor::Ocean => "ocean",
+            AccentColor::Indigo => "indigo",
+            AccentColor::Amber => "amber",
+            AccentColor::Crimson => "crimson",
+            AccentColor::Teal => "teal",
+            AccentColor::Slate => "slate",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "ocean" | "blue" => AccentColor::Ocean,
+            "indigo" | "violet" | "purple" => AccentColor::Indigo,
+            "amber" | "gold" | "yellow" => AccentColor::Amber,
+            "crimson" | "rose" | "red" => AccentColor::Crimson,
+            "teal" | "cyan" => AccentColor::Teal,
+            "slate" | "mono" | "monochrome" => AccentColor::Slate,
+            _ => AccentColor::Sage,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextScale {
     Small,
@@ -177,10 +247,97 @@ pub const fn hex_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
 
 impl ThemePalette {
     pub const fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
+        Self::for_mode_and_accent(mode, AccentColor::Sage)
+    }
+
+    /// Returns the Light or Dark palette with the user's chosen AccentColor applied consistently
+    /// across focus rings, tinted focus fills, solid accents, progress bars, and charts.
+    pub const fn for_mode_and_accent(mode: ThemeMode, accent: AccentColor) -> Self {
+        let mut p = match mode {
             ThemeMode::Light => Self::light(),
             ThemeMode::Dark => Self::dark(),
-        }
+        };
+        let (ring, fill, solid, wash) = match (mode, accent) {
+            (_, AccentColor::Sage) => return p,
+            (ThemeMode::Light, AccentColor::Ocean) => (
+                hex_rgba(0x1E, 0x56, 0x8F, 0xFF),
+                hex_rgba(0xDC, 0xE9, 0xF5, 0xFF),
+                hex_rgba(0x1E, 0x56, 0x8F, 0xFF),
+                hex_rgba(0xCF, 0xE2, 0xF3, 0xFF),
+            ),
+            (ThemeMode::Dark, AccentColor::Ocean) => (
+                hex_rgba(0x88, 0xC2, 0xF8, 0xFF),
+                hex_rgba(0x28, 0x3D, 0x52, 0xFF),
+                hex_rgba(0x96, 0xCA, 0xFA, 0xFF),
+                hex_rgba(0x2B, 0x42, 0x59, 0xFF),
+            ),
+            (ThemeMode::Light, AccentColor::Indigo) => (
+                hex_rgba(0x4F, 0x3D, 0x99, 0xFF),
+                hex_rgba(0xE6, 0xE1, 0xF7, 0xFF),
+                hex_rgba(0x4F, 0x3D, 0x99, 0xFF),
+                hex_rgba(0xDC, 0xD6, 0xF3, 0xFF),
+            ),
+            (ThemeMode::Dark, AccentColor::Indigo) => (
+                hex_rgba(0xB8, 0xA8, 0xFA, 0xFF),
+                hex_rgba(0x37, 0x30, 0x54, 0xFF),
+                hex_rgba(0xC2, 0xB4, 0xFC, 0xFF),
+                hex_rgba(0x3D, 0x35, 0x5E, 0xFF),
+            ),
+            (ThemeMode::Light, AccentColor::Amber) => (
+                hex_rgba(0x96, 0x5B, 0x10, 0xFF),
+                hex_rgba(0xF6, 0xEA, 0xD4, 0xFF),
+                hex_rgba(0x96, 0x5B, 0x10, 0xFF),
+                hex_rgba(0xF2, 0xE1, 0xC2, 0xFF),
+            ),
+            (ThemeMode::Dark, AccentColor::Amber) => (
+                hex_rgba(0xF5, 0xC6, 0x76, 0xFF),
+                hex_rgba(0x48, 0x3B, 0x26, 0xFF),
+                hex_rgba(0xF7, 0xCE, 0x86, 0xFF),
+                hex_rgba(0x4F, 0x40, 0x29, 0xFF),
+            ),
+            (ThemeMode::Light, AccentColor::Crimson) => (
+                hex_rgba(0x99, 0x36, 0x42, 0xFF),
+                hex_rgba(0xF5, 0xDF, 0xE2, 0xFF),
+                hex_rgba(0x99, 0x36, 0x42, 0xFF),
+                hex_rgba(0xF0, 0xD3, 0xD7, 0xFF),
+            ),
+            (ThemeMode::Dark, AccentColor::Crimson) => (
+                hex_rgba(0xF4, 0x9A, 0xA4, 0xFF),
+                hex_rgba(0x4A, 0x2C, 0x31, 0xFF),
+                hex_rgba(0xF7, 0xAA, 0xB2, 0xFF),
+                hex_rgba(0x52, 0x31, 0x36, 0xFF),
+            ),
+            (ThemeMode::Light, AccentColor::Teal) => (
+                hex_rgba(0x16, 0x66, 0x6B, 0xFF),
+                hex_rgba(0xD8, 0xEC, 0xED, 0xFF),
+                hex_rgba(0x16, 0x66, 0x6B, 0xFF),
+                hex_rgba(0xCC, 0xE5, 0xE7, 0xFF),
+            ),
+            (ThemeMode::Dark, AccentColor::Teal) => (
+                hex_rgba(0x7E, 0xD4, 0xD8, 0xFF),
+                hex_rgba(0x26, 0x44, 0x47, 0xFF),
+                hex_rgba(0x8E, 0xDC, 0xE0, 0xFF),
+                hex_rgba(0x2B, 0x4B, 0x4E, 0xFF),
+            ),
+            (ThemeMode::Light, AccentColor::Slate) => (
+                hex_rgba(0x36, 0x3D, 0x3B, 0xFF),
+                hex_rgba(0xE4, 0xE6, 0xE2, 0xFF),
+                hex_rgba(0x36, 0x3D, 0x3B, 0xFF),
+                hex_rgba(0xDC, 0xDE, 0xDA, 0xFF),
+            ),
+            (ThemeMode::Dark, AccentColor::Slate) => (
+                hex_rgba(0xCC, 0xD2, 0xCC, 0xFF),
+                hex_rgba(0x38, 0x3D, 0x38, 0xFF),
+                hex_rgba(0xD8, 0xDD, 0xD8, 0xFF),
+                hex_rgba(0x3E, 0x43, 0x3E, 0xFF),
+            ),
+        };
+        p.focus_ring = ring;
+        p.focus_fill = fill;
+        p.accent_solid = solid;
+        p.plot_line = solid;
+        p.plot_wash = wash;
+        p
     }
 
     pub const fn light() -> Self {

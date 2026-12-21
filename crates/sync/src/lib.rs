@@ -60,6 +60,70 @@ fn sync_once(b: &Backend, endpoint: &str, user: &str, pass: &str, prefer_upload:
     }
 }
 
+
+/// Synchronizes a local Anki 26.11 collection directly with official AnkiWeb (when `custom_endpoint`
+/// is `None` or empty) or a custom sync server. Password is used transiently and never persisted.
+pub fn sync_collection_ankiweb(
+    col_dir: &Path,
+    username: &str,
+    password: &str,
+    custom_endpoint: Option<&str>,
+) -> Result<String, String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("AnkiWeb username and password are required".into());
+    }
+    let b = open_backend_col(col_dir)?;
+    let ep = custom_endpoint.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let auth = b
+        .sync_login(SyncLoginRequest {
+            username: username.trim().to_string(),
+            password: password.to_string(),
+            endpoint: ep,
+        })
+        .map_err(|e| format!("AnkiWeb login failed: {e:?}"))?;
+    let resp = b
+        .sync_collection(SyncCollectionRequest {
+            auth: Some(auth.clone()),
+            sync_media: true,
+        })
+        .map_err(|e| format!("AnkiWeb sync failed: {e:?}"))?;
+    let req = ChangesRequired::try_from(resp.required).unwrap_or(ChangesRequired::NoChanges);
+    let summary = match req {
+        ChangesRequired::FullDownload => {
+            b.full_upload_or_download(FullUploadOrDownloadRequest {
+                auth: Some(auth),
+                upload: false,
+                server_usn: None,
+            })
+            .map_err(|e| format!("Full download failed: {e:?}"))?;
+            "Synced (downloaded from AnkiWeb)".to_string()
+        }
+        ChangesRequired::FullUpload => {
+            b.full_upload_or_download(FullUploadOrDownloadRequest {
+                auth: Some(auth),
+                upload: true,
+                server_usn: None,
+            })
+            .map_err(|e| format!("Full upload failed: {e:?}"))?;
+            "Synced (uploaded to AnkiWeb)".to_string()
+        }
+        ChangesRequired::FullSync => {
+            // Default to downloading from AnkiWeb so existing desktop progress is preserved
+            b.full_upload_or_download(FullUploadOrDownloadRequest {
+                auth: Some(auth),
+                upload: false,
+                server_usn: None,
+            })
+            .map_err(|e| format!("Full sync download failed: {e:?}"))?;
+            "Synced (downloaded desktop progress)".to_string()
+        }
+        ChangesRequired::NormalSync => "Synced with AnkiWeb".to_string(),
+        ChangesRequired::NoChanges => "Already up to date".to_string(),
+    };
+    let _ = b.close_collection(anki_proto::collection::CloseCollectionRequest { downgrade_to_schema11: false });
+    Ok(summary)
+}
+
 /// Runs a full two-client bidirectional sync test against a local official `anki-sync-server`:
 /// 1. Client A creates 10 synthetic FSRS cards, reviews 3, full-uploads to server.
 /// 2. Client B starts empty, full-downloads from server, verifies 10 cards & 3 reviews arrived.

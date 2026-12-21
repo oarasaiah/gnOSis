@@ -15,7 +15,7 @@ use ultrax_shared_study::BoundedByteCache;
 use ultrax_telemetry::{sample_system_telemetry, SystemTelemetrySnapshot};
 use ultrax_ui::icons::IconCache;
 use ultrax_ui::theme::{
-    MotionPolicy, TextScale, ThemeMode, ThemePalette, TypeMetrics, TypeRole, FOCUS_STROKE_PX,
+    AccentColor, MotionPolicy, TextScale, ThemeMode, ThemePalette, TypeMetrics, TypeRole, FOCUS_STROKE_PX,
     RADIUS_LG, RADIUS_MD, RADIUS_SM,
 };
 use ultrax_ui::{DirtyRect, Framebuffer, TextAlign, TrueTypeRenderer};
@@ -131,6 +131,8 @@ struct PersistedSettings {
     nerds_mode: bool,
     audio_output: String,
     timezone_idx: usize,
+    accent_color: String,
+    anki_sync_user: String,
 }
 
 impl Default for PersistedSettings {
@@ -145,6 +147,8 @@ impl Default for PersistedSettings {
             nerds_mode: false,
             audio_output: "speaker".into(),
             timezone_idx: 0,
+            accent_color: "sage".into(),
+            anki_sync_user: String::new(),
         }
     }
 }
@@ -178,6 +182,8 @@ impl PersistedSettings {
                 "nerds_mode" => out.nerds_mode = val == "true",
                 "audio_output" => out.audio_output = val.to_string(),
                 "timezone_idx" => if let Ok(n) = val.parse::<usize>() { out.timezone_idx = n; },
+                "accent_color" => out.accent_color = val.to_string(),
+                "anki_sync_user" => out.anki_sync_user = val.to_string(),
                 _ => {}
             }
         }
@@ -186,7 +192,7 @@ impl PersistedSettings {
 
     fn save_atomic(&self, path: &Path) {
         let json = format!(
-            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {},\n  \"nerds_mode\": {},\n  \"audio_output\": \"{}\",\n  \"timezone_idx\": {}\n}}\n",
+            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {},\n  \"nerds_mode\": {},\n  \"audio_output\": \"{}\",\n  \"timezone_idx\": {},\n  \"accent_color\": \"{}\",\n  \"anki_sync_user\": \"{}\"\n}}\n",
             self.theme_mode,
             self.text_scale,
             self.motion_policy,
@@ -195,7 +201,9 @@ impl PersistedSettings {
             self.wifi_enabled,
             self.nerds_mode,
             self.audio_output,
-            self.timezone_idx
+            self.timezone_idx,
+            self.accent_color,
+            self.anki_sync_user
         );
         let tmp = path.with_extension("json.tmp");
         if let Ok(mut f) = std::fs::File::create(&tmp) {
@@ -348,6 +356,9 @@ pub struct StudyApp {
     pub storage_cache: Option<crate::sys_tools::StorageBreakdown>,
     pub battery_history: crate::sys_tools::BatteryHistory,
     pub audio_output: crate::sys_tools::AudioOutput,
+    pub accent_color: AccentColor,
+    pub anki_sync_user: String,
+    pub col_dir: PathBuf,
     pub timezone_idx: usize,
     pub volume_hud_until: Option<Instant>,
     pub slides_return_activity: Activity,
@@ -449,6 +460,9 @@ impl StudyApp {
             storage_cache: None,
             battery_history: crate::sys_tools::BatteryHistory::load(col_dir.join("battery_history.jsonl")),
             audio_output: crate::sys_tools::AudioOutput::from_str(&saved.audio_output),
+            accent_color: AccentColor::from_str(&saved.accent_color),
+            anki_sync_user: saved.anki_sync_user.clone(),
+            col_dir: col_dir.to_path_buf(),
             timezone_idx: saved.timezone_idx.min(TIMEZONES.len() - 1),
             volume_hud_until: None,
             slides_return_activity: Activity::Slides,
@@ -546,6 +560,8 @@ impl StudyApp {
             nerds_mode: self.nerds_mode,
             audio_output: self.audio_output.as_str().into(),
             timezone_idx: self.timezone_idx,
+            accent_color: self.accent_color.as_str().into(),
+            anki_sync_user: self.anki_sync_user.clone(),
         };
         ps.save_atomic(&self.settings_path);
     }
@@ -672,14 +688,14 @@ impl StudyApp {
         let mut changed = false;
         if self.activity == Activity::Slides && self.slides.open_doc.is_some() {
             if ry != 0 {
-                let dz = -(ry as f32) / 100.0 * 0.08;
+                let dz = -(ry as f32) / 100.0 * 0.16;
                 if self.slides.adjust_zoom_delta(dz) {
                     changed = true;
                 }
             }
             if lx != 0 || ly != 0 {
-                let dx = (lx as f32 / 100.0 * 28.0).round() as i32;
-                let dy = (ly as f32 / 100.0 * 28.0).round() as i32;
+                let dx = (lx as f32 / 100.0 * 36.0).round() as i32;
+                let dy = (ly as f32 / 100.0 * 36.0).round() as i32;
                 let w = self.fb.width();
                 let h = self.fb.height();
                 if self.slides.pan_by(dx, dy, w, h) {
@@ -1290,7 +1306,7 @@ impl StudyApp {
                         self.settings_idx = (self.settings_idx + 1).min(6);
                     } else {
                         let max_idx = match self.settings_page {
-                            SettingsPage::Display => 3,
+                            SettingsPage::Display => 4,
                             SettingsPage::Network => 3,
                             SettingsPage::WifiScan => self.wifi_networks.len().saturating_sub(1),
                             SettingsPage::Audio => 1,
@@ -1299,7 +1315,7 @@ impl StudyApp {
                             SettingsPage::Battery => 1,
                             SettingsPage::System => if self.nerds_mode { 4 } else { 3 },
                             SettingsPage::Root => 6,
-                            SettingsPage::Clock => 3,
+                            SettingsPage::Clock => 2,
                         };
                         self.settings_sub_idx = (self.settings_sub_idx + 1).min(max_idx);
                     }
@@ -1355,7 +1371,12 @@ impl StudyApp {
                         Ok("Slides left".into())
                     }
                 }
-                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 2 => {
+                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 1 => {
+                    self.accent_color = self.accent_color.prev();
+                    self.save_settings();
+                    Ok(format!("Accent: {}", self.accent_color.label()))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 3 => {
                     self.brightness_pct = self.brightness_pct.saturating_sub(5).max(5);
                     let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
                     self.save_settings();
@@ -1417,7 +1438,12 @@ impl StudyApp {
                         Ok("Slides right".into())
                     }
                 }
-                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 2 => {
+                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 1 => {
+                    self.accent_color = self.accent_color.next();
+                    self.save_settings();
+                    Ok(format!("Accent: {}", self.accent_color.label()))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 3 => {
                     self.brightness_pct = (self.brightness_pct + 5).min(100);
                     let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
                     self.save_settings();
@@ -1474,7 +1500,7 @@ impl StudyApp {
                         self.transition_activity(Activity::Slides);
                         Ok("Opened Slides".into())
                     }
-                    4 => {
+                    5 => {
                         self.youtube.refresh_downloads();
                         self.transition_activity(Activity::YouTube);
                         Ok("Opened YouTube".into())
@@ -1579,11 +1605,16 @@ impl StudyApp {
                             Ok(format!("Theme: {}", self.theme_mode.label()))
                         }
                         1 => {
+                            self.accent_color = self.accent_color.next();
+                            self.save_settings();
+                            Ok(format!("Accent: {}", self.accent_color.label()))
+                        }
+                        2 => {
                             self.text_scale = self.text_scale.next();
                             self.save_settings();
                             Ok(format!("Text size: {}", self.text_scale.label()))
                         }
-                        2 => {
+                        3 => {
                             self.brightness_pct = if self.brightness_pct >= 95 { 25 } else { (self.brightness_pct + 15).min(100) };
                             let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
                             self.save_settings();
@@ -1687,24 +1718,18 @@ impl StudyApp {
                     },
                     SettingsPage::Battery => Ok("Battery telemetry records automatically".into()),
                     SettingsPage::Clock => match self.settings_sub_idx {
-                        0 => {
+                        1 => {
                             self.timezone_idx = (self.timezone_idx + 1) % TIMEZONES.len();
                             self.save_settings();
                             Ok(format!("Timezone: {}", TIMEZONES[self.timezone_idx].0))
                         }
-                        1 => {
+                        2 => {
                             let _ = std::process::Command::new("timedatectl").args(["set-ntp", "true"]).status();
-                            self.toast = Some("Requested Wi-Fi NTP time sync".into());
-                            Ok("Requested NTP sync".into())
+                            self.manual_clock_anchor = None;
+                            self.toast = Some("Auto-syncing time via Wi-Fi".into());
+                            Ok("Auto-syncing time via Wi-Fi".into())
                         }
-                        _ => {
-                            let mono = self.clock.mono_secs();
-                            let ts = self.clock_recovery_unix;
-                            let _ = self.backend.recover_clock_manual(ts, mono);
-                            self.manual_clock_anchor = Some((ts, mono));
-                            self.toast = Some("Applied local clock".into());
-                            Ok("Applied local clock".into())
-                        }
+                        _ => Ok("Time updates automatically".into()),
                     },
                     SettingsPage::System => match self.settings_sub_idx {
                         0 => {
@@ -1728,7 +1753,7 @@ impl StudyApp {
                             Ok("Opened Diagnostics".into())
                         }
                         _ => {
-                            self.toast = Some("Slot A active (OTA dev)".into());
+                            self.toast = Some("gnOSis · by oarasaiah · Slot A".into());
                             Ok("Slot A active".into())
                         }
                     },
@@ -1745,16 +1770,6 @@ impl StudyApp {
                 _ => Ok("Confirmed".into()),
             },
             AppAction::Reveal => self.handle_reveal_inner(),
-            AppAction::Grade(g) if self.activity == Activity::Slides => {
-                if self.slides.open_doc.is_some() {
-                    match g {
-                        StudyGrade::Again | StudyGrade::Hard => self.slides.step_page(-1),
-                        StudyGrade::Good | StudyGrade::Easy => self.slides.step_page(1),
-                    }
-                } else {
-                    Err("Open a PDF slide deck first".into())
-                }
-            }
             AppAction::Grade(g) if self.activity == Activity::Slides && self.overlay == Overlay::None && self.slides.open_doc.is_some() => {
                 match g {
                     StudyGrade::Again => self.slides.jump_first(),
@@ -2008,7 +2023,7 @@ impl StudyApp {
     }
 
     pub fn render_frame(&mut self) {
-        let pal = ThemePalette::for_mode(self.theme_mode);
+        let pal = ThemePalette::for_mode_and_accent(self.theme_mode, self.accent_color);
         let w = self.fb.width();
         let h = self.fb.height();
         self.fb.fill_rect(DirtyRect::full(w, h), pal.bg_canvas);
@@ -2109,7 +2124,7 @@ impl StudyApp {
             &mut self.fb, 78, 250, 620.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
             &due_str, pal.text_secondary, 0, h as i32,
         );
-        self.fb.draw_icon(&mut self.icon_cache, "mark", (w - 170) as i32, 174, 92, None);
+        self.fb.draw_brand_logo(&mut self.icon_cache, (w - 174) as i32, 170, 100, pal.accent_solid);
 
         // Apps 4x2 grid
         let _ = self.tt.draw_text_styled(
@@ -2328,7 +2343,7 @@ impl StudyApp {
         if !self.revealed {
             let cy = (h.saturating_sub(42)) as i32;
             let cx = (w / 2 - 58) as i32;
-            self.fb.draw_button_cap(&mut self.tt, cx, cy, 30, 30, "B", true, pal.btn_b_yellow, pal.btn_b_yellow);
+            self.fb.draw_button_cap(&mut self.tt, cx, cy, 30, 30, "A", true, pal.btn_a_red, pal.btn_a_red);
             let _ = self.tt.draw_text_styled(
                 &mut self.fb, cx + 40, cy + 2, 120.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
                 "Reveal", pal.text_secondary, 0, h as i32,
@@ -2440,24 +2455,34 @@ impl StudyApp {
             self.fb.fill_rect(DirtyRect::full(w, h), bg);
             match self.slides.current_page_rgba(w, h) {
                 Ok((iw, ih, rgba)) => {
-                    let ox = (w as i32 - iw as i32) / 2 - doc.pan_x;
-                    let oy = (h as i32 - ih as i32) / 2 - doc.pan_y;
-                    let dst_w = w as i32;
-                    let dst_h = h as i32;
+                    let eff_w = ((w as f32) * doc.zoom).round().max(1.0);
+                    let eff_h = ((h as f32) * doc.zoom).round().max(1.0);
+                    // Aspect-preserving target display box at current zoom
+                    let img_aspect = (iw as f32) / (ih.max(1) as f32);
+                    let box_aspect = eff_w / eff_h;
+                    let (disp_w, disp_h) = if img_aspect > box_aspect {
+                        (eff_w, eff_w / img_aspect)
+                    } else {
+                        (eff_h * img_aspect, eff_h)
+                    };
+                    let ox = ((w as f32 - disp_w) * 0.5).round() as i32 - doc.pan_x;
+                    let oy = ((h as f32 - disp_h) * 0.5).round() as i32 - doc.pan_y;
+                    let scale_x = (iw as f32) / disp_w.max(1.0);
+                    let scale_y = (ih as f32) / disp_h.max(1.0);
+                    let dst_y0 = oy.max(0) as u32;
+                    let dst_y1 = (oy + disp_h.round() as i32).min(h as i32).max(0) as u32;
+                    let dst_x0 = ox.max(0) as u32;
+                    let dst_x1 = (ox + disp_w.round() as i32).min(w as i32).max(0) as u32;
                     let fb_w_usize = w as usize;
                     let dst_buf = self.fb.pixels_mut();
-                    for sy in 0..ih as i32 {
-                        let dy = oy + sy;
-                        if dy < 0 || dy >= dst_h {
-                            continue;
-                        }
-                        for sx in 0..iw as i32 {
-                            let dx = ox + sx;
-                            if dx < 0 || dx >= dst_w {
-                                continue;
-                            }
-                            let si = ((sy as u32 * iw + sx as u32) * 4) as usize;
-                            let di = (dy as usize * fb_w_usize + dx as usize) * 4;
+                    for dy in dst_y0..dst_y1 {
+                        let sy = (((dy as i32 - oy) as f32) * scale_y).floor().clamp(0.0, (ih - 1) as f32) as u32;
+                        let srow = (sy * iw) as usize;
+                        let drow = (dy as usize) * fb_w_usize;
+                        for dx in dst_x0..dst_x1 {
+                            let sx = (((dx as i32 - ox) as f32) * scale_x).floor().clamp(0.0, (iw - 1) as f32) as u32;
+                            let si = (srow + sx as usize) * 4;
+                            let di = (drow + dx as usize) * 4;
                             if doc.night_invert {
                                 dst_buf[di] = 255 - rgba[si];
                                 dst_buf[di + 1] = 255 - rgba[si + 1];
@@ -2548,7 +2573,7 @@ impl StudyApp {
             let right_lbl = if ent.is_dir {
                 "Open >".to_string()
             } else {
-                format!("Slide {}", ent.last_page.unwrap_or(1))
+                crate::sys_tools::format_bytes(ent.size_bytes)
             };
             let _ = self.tt.draw_text_styled(&mut self.fb, (w - 184) as i32, val_y, 120.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &right_lbl, pal.text_secondary, clip_y0, clip_y1);
             y += 72;
@@ -2693,7 +2718,7 @@ impl StudyApp {
                     (5, "battery", "Battery & Power", self.last_telemetry.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "Health >".into())),
                 ],
                 &[
-                    (6, "settings", "System & Updates", if self.nerds_mode { "Nerds ON >".into() } else { "Slot A >".into() }),
+                    (6, "settings", "System & Updates", if self.nerds_mode { "Nerds ON >".into() } else { "gnOSis >".into() }),
                 ],
             ];
             let mut gy = 132u32;
@@ -2727,8 +2752,9 @@ impl StudyApp {
         match self.settings_page {
             SettingsPage::Display => {
                 rows.push(("sun", "Theme".into(), self.theme_mode.label().into()));
+                rows.push(("star", "Accent color".into(), self.accent_color.label().into()));
                 rows.push(("type", "Text size".into(), self.text_scale.label().into()));
-                rows.push(("display", "Brightness (Left/Right)".into(), format!("{}%", self.brightness_pct)));
+                rows.push(("display", "Brightness".into(), format!("{}%", self.brightness_pct)));
                 rows.push(("motion", "Motion".into(), self.motion_policy.label().into()));
             }
             SettingsPage::Network => {
@@ -2852,8 +2878,7 @@ impl StudyApp {
                 let (_, full_local) = format_local_clock(self.effective_wall_secs(), tz.2);
                 rows.push(("clock", "Local time".into(), full_local));
                 rows.push(("settings", "Timezone".into(), format!("{} ({})", tz.0, tz.1)));
-                rows.push(("wifi", "Sync time via Wi-Fi (NTP)".into(), "Press B".into()));
-                rows.push(("check", "Apply manual time".into(), "Press B".into()));
+                rows.push(("wifi", "Auto-detect timezone & sync".into(), "Wi-Fi".into()));
             }
             SettingsPage::System => {
                 rows.push(("pulse", "Stats for Nerds".into(), if self.nerds_mode { "Enabled".into() } else { "Off".into() }));
@@ -3052,7 +3077,7 @@ impl StudyApp {
                 }
                 // Tucked-away controller reference (never clutters the study screen!)
                 self.fb.draw_hline(px + 32, ry + 10, pw - 64, pal.border_subtle);
-                let left_ref = ["B (Yellow) - Select / Reveal", "A (Red) - Back", "X (Blue) - Undo / Invert", "Y (Green) - Actions"];
+                let left_ref = ["A (Red) - Select / Reveal", "B (Yellow) - Back", "X (Blue) - Undo / Invert", "Y (Green) - Actions"];
                 let right_ref = ["L1 Again · L2 Hard · R2 Good · R1 Easy", "Sticks - Zoom & Pan (Click: Reset)", "SELECT - Quick Controls · START - Switcher", "POWER - Safe Restart / Power Off"];
                 for i in 0..4 {
                     let ly = (ry + 22 + (i as u32) * 32) as i32;
@@ -3068,27 +3093,25 @@ impl StudyApp {
                 let panel = DirtyRect { x: mpx, y: mpy, w: mpw, h: mph };
                 self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
                 self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
-                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 32) as i32, (mpy + 24) as i32, (mpw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Power & restart", pal.text_primary, mpy as i32, (mpy + 76) as i32);
-                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 32) as i32, (mpy + 78) as i32, (mpw - 64) as f32, mt.px * 0.92, mt.line_h, 400, false, TextAlign::Left, "Study progress and database will be saved safely.", pal.text_secondary, (mpy + 72) as i32, (mpy + 116) as i32);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (mpx + 32) as i32, (mpy + 28) as i32, (mpw - 64) as f32, hd.px * 0.85, hd.line_h, 600, TextAlign::Left, "Power", pal.text_primary, mpy as i32, (mpy + 82) as i32);
                 let opts = [
-                    ("close", "Cancel", "Return to StudyOS"),
-                    ("sync", "Restart device", "Save & reboot"),
-                    ("power", "Power off", "Save & shut down"),
+                    ("close", "Cancel"),
+                    ("restart", "Restart"),
+                    ("power", "Power off"),
                 ];
                 let row_h = 68u32;
-                let mut ry = mpy + 128;
-                for (i, (ic, lbl, sub)) in opts.iter().enumerate() {
+                let mut ry = mpy + 104;
+                for (i, (ic, lbl)) in opts.iter().enumerate() {
                     let focused = i == self.overlay_idx;
                     let r = DirtyRect { x: mpx + 24, y: ry, w: mpw - 48, h: row_h };
                     self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
-                    self.fb.draw_icon(&mut self.icon_cache, ic, (mpx + 42) as i32, (ry + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let fg = if i == 2 { pal.status_error } else { pal.text_primary };
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (mpx + 42) as i32, (ry + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { fg }));
                     let clip_y0 = ry as i32;
                     let clip_y1 = (ry + row_h) as i32;
                     let lbl_y = (ry + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
-                    let sub_y = (ry + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 80) as i32, lbl_y, 240.0, rw.px * 0.92, rw.line_h, 500, false, TextAlign::Left, lbl, pal.text_primary, clip_y0, clip_y1);
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + mpw - 280) as i32, sub_y, 240.0, mt.px, mt.line_h, 400, false, TextAlign::Right, sub, pal.text_secondary, clip_y0, clip_y1);
-                    ry += 72;
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, (mpx + 80) as i32, lbl_y, (mpw - 120) as f32, rw.px * 0.94, rw.line_h, 500, TextAlign::Left, lbl, fg, clip_y0, clip_y1);
+                    ry += 74;
                 }
             }
             Overlay::ClockRecovery => {
@@ -3207,4 +3230,73 @@ impl StudyApp {
 pub fn sample_all_threads_ctxt_switches() -> (usize, u64, u64) {
     let m = ultrax_telemetry::sample_proc_metrics();
     (m.threads as usize, m.voluntary_ctxt_switches, m.nonvoluntary_ctxt_switches)
+}
+
+
+/// Renders a single frame of the `gnOSis` boot splash with tinted logo, wordmark,
+/// full title, `by oarasaiah` credit, and animated progress loader bar.
+pub fn render_boot_splash_frame(
+    fb: &mut Framebuffer,
+    tt: &mut TrueTypeRenderer,
+    icons: &mut IconCache,
+    pal: &ThemePalette,
+    progress: f32,
+    status: &str,
+) {
+    let w = fb.width();
+    let h = fb.height();
+    fb.fill_rect(DirtyRect::full(w, h), pal.bg_canvas);
+
+    let logo_sz = 200u32;
+    fb.draw_brand_logo(icons, ((w - logo_sz) / 2) as i32, 150, logo_sz, pal.accent_solid);
+
+    let hd = TypeMetrics::for_role(TypeRole::Heading, TextScale::Default);
+    let mt = TypeMetrics::for_role(TypeRole::Meta, TextScale::Default);
+
+    let _ = tt.draw_text_single_line(
+        fb, 48, 372, (w - 96) as f32, hd.px * 1.15, hd.line_h * 1.15, 600, TextAlign::Center,
+        "gnOSis", pal.text_primary, 360, 444,
+    );
+    let _ = tt.draw_text_single_line(
+        fb, 48, 444, (w - 96) as f32, mt.px * 0.96, mt.line_h, 400, TextAlign::Center,
+        "General Noetic Operating System for Independent Study", pal.text_secondary, 438, 484,
+    );
+
+    // Sleek animated progress loader bar
+    let bar_w = 340u32;
+    let bar_x = (w - bar_w) / 2;
+    let bar_y = 516u32;
+    fb.fill_rounded_rect(DirtyRect { x: bar_x, y: bar_y, w: bar_w, h: 6 }, 3.0, pal.border_subtle);
+    let fill_w = ((bar_w as f32) * progress.clamp(0.05, 1.0)).round() as u32;
+    fb.fill_rounded_rect(DirtyRect { x: bar_x, y: bar_y, w: fill_w.min(bar_w), h: 6 }, 3.0, pal.accent_solid);
+
+    let _ = tt.draw_text_single_line(
+        fb, 48, 536, (w - 96) as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Center,
+        status, pal.text_muted, 530, 572,
+    );
+    let _ = tt.draw_text_single_line(
+        fb, 48, (h - 68) as i32, (w - 96) as f32, mt.px * 0.9, mt.line_h, 400, TextAlign::Center,
+        "by oarasaiah", pal.text_muted, (h - 74) as i32, h as i32,
+    );
+}
+
+pub fn show_animated_boot_splash(
+    col_dir: &Path,
+    presenter: &mut ultrax_ui::fbdev::FbdevPresenter,
+    progress: f32,
+    status: &str,
+) -> Result<(), String> {
+    use ultrax_ui::fbdev::DisplayPresenter;
+    let saved = PersistedSettings::load(&col_dir.join("settings.json"));
+    let pal = ThemePalette::for_mode_and_accent(saved.to_theme_mode(), AccentColor::from_str(&saved.accent_color));
+    let mut fb = Framebuffer::with_size(presenter.width(), presenter.height());
+    let mut tt = TrueTypeRenderer::load_default();
+    let mut icons = IconCache::new();
+    render_boot_splash_frame(&mut fb, &mut tt, &mut icons, &pal, progress, status);
+    presenter.present(&mut fb)
+}
+
+pub fn render_standalone_boot_splash(col_dir: &Path, fb_path: &Path) -> Result<(), String> {
+    let mut presenter = ultrax_ui::fbdev::FbdevPresenter::open(fb_path)?;
+    show_animated_boot_splash(col_dir, &mut presenter, 0.20, "Booting gnOSis...")
 }

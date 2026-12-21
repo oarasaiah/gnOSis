@@ -1016,3 +1016,7 @@ mod hardened_media_tests {
         assert_eq!(out.len(), 2 * 2 * 4);
     }
 }
+
+pub fn decode_png_bytes_bounded_rgba(bytes: &[u8], max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_png_streaming_bounded(bytes, max_w, max_h)
+}

@@ -123,3 +123,14 @@ impl Default for IconCache {
         Self::new()
     }
 }
+
+impl IconCache {
+    pub fn get_custom(&mut self, key: &str) -> Option<(u32, u32, Vec<u8>)> {
+        self.cache.get(key).cloned()
+    }
+
+    pub fn insert_custom(&mut self, key: String, w: u32, h: u32, rgba: Vec<u8>) {
+        let bytes = rgba.len();
+        self.cache.insert(key, bytes, (w, h, rgba));
+    }
+}

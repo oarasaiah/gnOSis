@@ -1,0 +1,13 @@
+[Unit]
+Description=gnOSis Early Boot Splash Screen
+DefaultDependencies=no
+After=local-fs.target data.mount
+Before=ultrax-study.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ultrax/current/ultrax-launcher --splash /data/study --fb /dev/fb0
+StandardInput=null
+
+[Install]
+WantedBy=sysinit.target

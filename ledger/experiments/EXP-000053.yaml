@@ -1,0 +1,20 @@
+id: EXP-000053
+kind: experiment
+agent: antigravity
+started_utc: "2026-12-21T07:30:00Z"
+gate: G3
+requirements: [R02, R04, R05, R07, R08, R15]
+title: "gnOSis Rebrand, Logo Boot Splash, 7 Accent Colors, Instant In-RAM PDF Zoom, Rear Jumps, Concise Power, Timezone-Only Clock & AnkiWeb Sync"
+status: verified
+summary: >
+  Rebranded StudyOS to gnOSis (General Noetic Operating System for Independent Study, by oarasaiah),
+  embedded 256x256 RGBA gnosis_logo.png with dynamic accent tinting across Boot Splash (--splash & animated
+  handheld loader), Home hero, Settings About, and GitHub README; added 7 Light/Dark AccentColor palettes;
+  fixed shadowed Slides AppAction::Grade arm so L1/L2/R2/R1 jump to 0%/33%/67%/100%; fixed Slides prefetch
+  cache key (# -> @) and added instant in-RAM crop+scale zoom from a cached 2x base page; switched Slides
+  directory right column to file size; fixed Home tile index 5 for YouTube; unified A=Select/Reveal & B=Back
+  prompts; simplified Power modal; removed broken manual clock apply (Timezone + Wi-Fi NTP only); and exposed
+  universal sync_collection_ankiweb in ultrax-sync.
+evidence:
+  cargo_test_workspace: "52/52 PASS"
+  arm64_abi_check: "PASS (GLIBC_2.35, sha256=1cf3251089723bd825458432dd3118c5ddcbb07b2f324cde4b3645e43d946061)"

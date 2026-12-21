@@ -19,6 +19,7 @@ pub struct SlideEntry {
     pub path: PathBuf,
     pub rel_key: String,
     pub is_dir: bool,
+    pub size_bytes: u64,
     pub last_page: Option<u32>,
 }
 
@@ -96,7 +97,7 @@ impl SlidesState {
                                 break;
                             }
                         }
-                        let key = format!("{}#p{}#{}x{}", req.rel_key, page, req.box_w, req.box_h);
+                        let key = format!("{}#p{}@{}x{}", req.rel_key, page, req.box_w, req.box_h);
                         let already = cache_bg
                             .lock()
                             .ok()
@@ -160,12 +161,14 @@ impl SlidesState {
                     .strip_prefix(&self.root_dir)
                     .map(|r| r.to_string_lossy().to_string())
                     .unwrap_or_else(|_| name.clone());
+                let size_bytes = if is_dir { 0 } else { ent.metadata().map(|m| m.len()).unwrap_or(0) };
                 let last_page = self.last_pages.get(&rel_key).copied();
                 let item = SlideEntry {
                     name,
                     path,
                     rel_key,
                     is_dir,
+                    size_bytes,
                     last_page,
                 };
                 if is_dir {
@@ -291,19 +294,25 @@ impl SlidesState {
         Ok(format!("Zoom {:.1}x", doc.zoom))
     }
 
+    /// Returns the cached base RGBA for the current page (1.0x when unzoomed, or a single crisp
+    /// 2.0x high-res base when zoomed) so interactive joystick zoom/pan runs in RAM at ~30 FPS
+    /// without re-invoking `pdftoppm` on every zoom step!
     pub fn current_page_rgba(&mut self, fb_w: u32, fb_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
         let Some(doc) = self.open_doc.as_ref() else {
             return Err("No slide open".into());
         };
-        let max_w = ((fb_w as f32) * doc.zoom).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
-        let max_h = ((fb_h as f32) * doc.zoom).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
+        let render_scale = if doc.zoom > 1.02 { 2.0f32 } else { 1.0f32 };
+        let max_w = ((fb_w as f32) * render_scale).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
+        let max_h = ((fb_h as f32) * render_scale).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
         let cache_key = format!("{}#p{}@{}x{}", doc.rel_key, doc.current_page, max_w, max_h);
         if let Some(hit) = self.page_cache.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
-            return Ok(hit.clone());
+            return Ok(hit);
         }
         let rendered = render_pdf_page_rgba(&doc.path, doc.current_page, max_w, max_h, doc.aspect)?;
         let bytes = rendered.2.len();
-        if let Ok(mut c) = self.page_cache.lock() { c.insert(cache_key, bytes, rendered.clone()); }
+        if let Ok(mut c) = self.page_cache.lock() {
+            c.insert(cache_key, bytes, rendered.clone());
+        }
         Ok(rendered)
     }
 

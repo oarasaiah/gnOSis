@@ -316,6 +316,36 @@ impl Framebuffer {
         self.fill_rect_alpha(DirtyRect { x, y, w, h: 1 }, rgba);
     }
 
+
+    /// Draws the embedded `gnOSis` logo (`assets/branding/gnosis_logo.png`) scaled to `size x size`
+    /// and tinted with `tint` while preserving smooth RGBA alpha antialiasing.
+    pub fn draw_brand_logo(
+        &mut self,
+        cache: &mut icons::IconCache,
+        x: i32,
+        y: i32,
+        size: u32,
+        tint: [u8; 4],
+    ) {
+        let key = format!("__gnosis_logo@{}#{:02x}{:02x}{:02x}", size, tint[0], tint[1], tint[2]);
+        if let Some((w, h, rgba)) = cache.get_custom(&key) {
+            self.blit_rgba(x, y, w, h, &rgba);
+            return;
+        }
+        const LOGO_PNG: &[u8] = include_bytes!("../../../assets/branding/gnosis_logo.png");
+        if let Ok((w, h, mut rgba)) = ultrax_media::decode_png_bytes_bounded_rgba(LOGO_PNG, size.max(16), size.max(16)) {
+            for px in rgba.chunks_exact_mut(4) {
+                if px[3] > 0 {
+                    px[0] = tint[0];
+                    px[1] = tint[1];
+                    px[2] = tint[2];
+                }
+            }
+            cache.insert_custom(key, w, h, rgba.clone());
+            self.blit_rgba(x, y, w, h, &rgba);
+        }
+    }
+
     pub fn draw_icon(
         &mut self,
         cache: &mut icons::IconCache,

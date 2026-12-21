@@ -1,33 +1,32 @@
-# R36 Ultra X Study OS
+<p align="center">
+  <img src="assets/branding/gnosis_logo.png" alt="gnOSis logo" width="160" />
+</p>
 
-A dedicated, distraction-free, offline-first study OS built in Rust for affordable Linux handhelds and single-board computers (**1 GiB+ RAM**, ARM64 / x86_64). Built first for the **R36 Ultra X** handheld (4.5" 1024×768 IPS, 1 GiB RAM, 4 rear buttons, Wi-Fi) and designed to generalize across Linux SBCs.
+<h1 align="center">gnOSis</h1>
+<p align="center"><strong>General Noetic Operating System for Independent Study</strong><br/>by <a href="https://github.com/oarasaiah">oarasaiah</a></p>
 
-*Active early development — not yet ready for general end-user installation.*
+A standalone, distraction-free, offline-first study operating system written in native Rust for any Linux single-board computer or handheld with **>= 1 GiB RAM** (ARM64 / x86_64). Designed around the **R36 Ultra X** (`1024×768` 4:3 IPS, RK3326, 1 GiB RAM) as the reference handheld.
+
+> **Status**: Active early development (not yet a general end-user release). Core native study apps, PDF slides, audio routing, Wi-Fi, and power telemetry are running live on physical R36 Ultra X hardware.
 
 ---
 
-## Features & Status
+## Core Features
 
-### Verified Now (Native Software, QEMU ARM64 & Physical R36 Ultra X)
-- **Live RK3326 Hardware Boot & USB-C Dev Workflow**: Boots in ~13s directly to the Home screen on `/dev/fb0` (`1024×768 @ 32 bpp`), using **`~17 MiB` app PSS** and **`~900+ MiB` free RAM** (`0 KiB` swap), with real `rk817` PMIC power telemetry (`~1.5 W` at 408 MHz), `rockchip-rk817` ALSA audio, `rk915` Wi-Fi, safe Power/Restart confirmation modal, and wired USB-C Gadget (`ACM` + `RNDIS` + opt-in key-only dev SSH on `10.66.0.1:22` for live hot-deploys).
-- **Anki Flashcard Engine**: Powered by official Anki `26.11` `rslib` (FSRS), with on-device `.apkg` import (`--import-apkg` & Inbox import), offline reviews, deck tree navigation, undo, flags, suspend/bury, study stats, and CLI-tested local sync interoperability.
-- **PDF Lecture Slides**: Native slide library & full-bleed `1024×768` reader (`poppler-utils` `pdftoppm`/`pdfinfo`, `~352 ms` render on 408 MHz RK3326), 16 MiB bounded LRU page cache, crisp vector zoom & pan, night-mode invert, and persistent last-viewed page (`slides_state.json`).
-- **Phase 2 Design System, Grouped Settings & Files**: Light (*Warm Paper*) & Dark (*Low-Glare Charcoal*) themes, Atkinson Hyperlegible Next typography, **68 embedded SVG icons**, atomic persistent `settings.json`, iOS-style grouped Settings (Display, Wi-Fi scan/join + shared On-Screen Gamepad Keyboard, ALSA Audio, Storage breakdown, Battery Health history & sparkline, System with *"Stats for Nerds"* developer toggle), and user-oriented `/data/study/` Files manager (Copy/Cut/Paste/Rename/New Folder/Delete).
-- **Offline Reliability & Reproducible Images**: Monotonic-anchored offline clock protection & recovery, 100% rootless metadata-preserving 3-partition MBR image builder (`firmware/recipes/build_sbc_image.sh`), independent verifier (`scripts/verify_sbc_image.sh`), and desktop browser preview (`--web-preview`).
+### Implemented & Running on Hardware
+- **Native Rust UI & Branding**: Boots via an animated `gnOSis` splash screen directly into Home, rendering straight to `/dev/fb0` with zero WebKit/Chromium/Qt/Electron overhead (`Atkinson Hyperlegible Next` + DejaVu fallback, Warm Paper / Charcoal themes, **7 selectable accent colors** across Light & Dark modes).
+- **Anki (`26.11` `rslib` + FSRS)**: Official Anki backend with FSRS scheduling, hierarchical deck tree, Cloze/CSS/table/SVG/Canvas card rendering, `.apkg` import, AnkiWeb sync client (`ultrax-sync`), dual-stick image zoom & pan, and pre-reveal grading protection.
+- **PDF Lecture Slides**: Native `poppler-utils` renderer with background page prefetch, input coalescing, instant in-RAM smooth joystick zoom & pan, rear-button fractional jumps (`L1`/`L2`/`R2`/`R1` → 0% / 33% / 67% / 100%), night invert, 2.6s auto-hiding HUD, and automatic last-page resume.
+- **iOS-Style Grouped Settings & Quick Controls**: Live `SELECT` Control Center (brightness with perceptual gamma curve, volume synced with hardware rocker + floating HUD, separate Speaker vs AUX output routing, theme, Wi-Fi, Home, Power), shared gamepad On-Screen Keyboard (OSK), Wi-Fi scan/join + DHCP, Storage breakdown, permanent lifetime Battery Health & cycle logger, Timezone & auto NTP sync, and Developer Diagnostics ("Stats for Nerds").
+- **Files Manager**: Sandboxed `/data/study/` browser (Decks, Slides, Lectures, Videos, Notebooks, Inbox) with Copy/Cut/Paste, Rename, New Folder, Delete, cursor-stack restoration, and return-to-caller navigation.
+- **Offline Reliability & Reproducible Images**: Monotonic-anchored clock protection, rootless 3-partition MBR microSD image builder (`firmware/recipes/build_sbc_image.sh`), independent verifier (`scripts/verify_sbc_image.sh`), and desktop browser preview (`--web-preview`).
 
-### In Progress (Next Study Modules & Hardware Polish)
+### In Progress & Planned
 - **Lecture Recordings & Synced Transcripts**: Audio/video playback with Canvas/Kaltura JSON→SRT interactive transcripts and background audio handoff.
-- **Standalone YouTube**: Low-memory native client (`rustypipe` + `yt-dlp` + `mpv`) with sign-in, offline downloads, and background audio.
-- **Tailscale / Taildrop & LocalSend**: Wireless deck/slide/lecture transfer into `/data/study/Inbox`.
-- **Clean Option B Kernel & Executable A/B OTA**: Custom RK3326 kernel (`CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_PSTORE_RAM=y`) and verified A/B slot installation.
-
-### Planned Study Modules
-- **PDF Lecture Slides**: Fast slide viewer with paging and zoom.
-- **Lecture Recordings & Transcripts**: Audio and video playback with synced JSON transcripts and subtitles.
-- **NotebookLM Offline**: Sync notebooks over Wi-Fi or USB for offline reading and Audio Overview playback.
-- **YouTube**: Sign in, watch videos, and download videos for offline viewing.
-- **Quizlet**: Study Quizlet sets alongside Anki decks.
-- **Multitasking & Background Audio**: Switch between open study windows and keep lectures, podcasts, or videos playing in the background while reviewing flashcards or slides.
+- **Standalone YouTube**: Native 5-tab UI ready; integrating low-memory `rustypipe` + `yt-dlp` + `mpv` backend for sign-in, streaming, and offline downloads.
+- **NotebookLM Offline & Quizlet**: Offline study guides, flashcards, quizzes, and Audio Overview playback.
+- **Wireless Transfers**: Tailscale / Taildrop and LocalSend into `/data/study/Inbox`.
+- **Clean Option B Kernel & A/B OTA**: Custom RK3326 kernel (`CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_PSTORE_RAM=y`) and verified A/B slot installation.
 
 ---
 
@@ -37,46 +36,20 @@ Development and cross-compilation run inside reproducible Docker containers (`in
 
 ```bash
 # Run workspace unit tests (offline)
-./infra/dev/run_dev.sh cargo test --workspace --offline
-
-# Build native release binary
-./infra/dev/run_dev.sh cargo build --release --offline -p ultrax-launcher
+./infra/dev/run_dev.sh bash -lc "cargo test --workspace --offline"
 
 # Cross-compile ARM64 release binary (Debian Bookworm sysroot, GLIBC <= 2.35) & verify ABI
-./infra/dev/run_bookworm_arm64.sh cargo build --release --offline --target aarch64-unknown-linux-gnu -p ultrax-launcher
+./infra/dev/run_bookworm_arm64.sh bash -c "cd /workspace/repo && cargo build --release --offline --target aarch64-unknown-linux-gnu -p ultrax-launcher"
 ./infra/dev/run_dev.sh bash scripts/check_arm64_abi.sh
 
-# Launch localhost interactive browser preview (IRL 4.5" physical-size scaler + live telemetry HUD)
+# Launch localhost interactive browser preview
 ./infra/dev/run_dev.sh bash -c "target/release/ultrax-launcher --web-preview 8765 /tmp/ultrax_web_demo --seed-demo"
-# Open http://127.0.0.1:8765/
-
-# Dry-run board-agnostic microSD image recipe (full build uses local stock backup + Debian ARM64 base)
-./infra/dev/run_dev.sh bash firmware/recipes/build_sbc_image.sh --board r36-ultra-x --dry-run
 ```
 
 ---
 
-## Architecture & Technical Details
+## Architecture & Documentation
 
-### Workspace Crates
-
-| Crate | Responsibility |
-|---|---|
-| `ultrax-launcher` | Unified `StudyApp` multi-activity shell, CLI, `--handheld`, `--interactive`, `--web-preview`, optional `--gui-preview` |
-| `ultrax-anki-adapter` | Official Anki `26.11` `rslib` wrapper, `StudyClock`, `ClockGuard` gating, exact-card grading, stats |
-| `ultrax-render` | `html5ever` DOM, `cssparser` styling, Cloze/conditionals, `resvg` SVG rasterization, sandboxed `rquickjs` Canvas 2D |
-| `ultrax-ui` | Software `Framebuffer`, Linux `/dev/fb0` presenter, `cosmic-text` TrueType rendering, layout painting, PNG export |
-| `ultrax-media` | Bounded-RAM PNG/JPEG/WebP/GIF/SVG decoding, atomic `DerivativeCache`, shared foreground/background `AudioEngine` |
-| `ultrax-sync` | Official Anki sync protocol client & two-client verification harness |
-| `ultrax-clock-guard` | Offline monotonic + revlog wall-clock integrity guard and recovery |
-| `ultrax-storage` | Power-loss-safe `write_atomic_durable()` and marker-guarded `SafeDisposableDir` |
-| `ultrax-ota` | Ed25519 manifest verification and persisted ping-pong A/B `FsOtaInstaller` |
-| `ultrax-platform` | Board-agnostic `LinuxPlatform` detection, `SysfsPowerControl` (backlight/governor/LEDs/rfkill), Tailscale lifecycle |
-| `ultrax-input` | Event-driven Linux `evdev` multiplexer, configurable keymaps, debounce, and pre-reveal grading protection |
-| `ultrax-telemetry` | `/proc` & `/sys` memory, CPU, thermal, PMIC power, wakeup sampling & RAM-buffered JSONL logger |
-| `ultrax-shared-study` | Shared bounded-memory byte-budget cache (`BoundedByteCache`) for cross-module reuse |
-
-### Deep Documentation
 - [Anki Compatibility Matrix](docs/compatibility/ANKI_COMPATIBILITY_MATRIX.md)
 - [Resource Budget](docs/requirements/RESOURCE_BUDGET.md)
 - [Architecture Decision Records](docs/adr/)

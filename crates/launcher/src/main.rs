@@ -318,12 +318,19 @@ fn run_handheld(
     use ultrax_ui::fbdev::{DisplayPresenter, FbdevPresenter};
 
     let mut presenter = FbdevPresenter::open(&fb_path)?;
+    let _ = app::show_animated_boot_splash(&col_dir, &mut presenter, 0.35, "Starting gnOSis...");
     let mut app = app::StudyApp::open_with_size(
         &col_dir,
         Box::new(ultrax_anki_adapter::SystemStudyClock::new()),
         presenter.width(),
         presenter.height(),
     )?;
+    if app.motion_policy != ultrax_ui::theme::MotionPolicy::Off {
+        for (pct, msg) in [(0.65f32, "Loading study library..."), (1.0f32, "Ready")] {
+            let _ = app::show_animated_boot_splash(&col_dir, &mut presenter, pct, msg);
+            std::thread::sleep(std::time::Duration::from_millis(220));
+        }
+    }
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Home));
     presenter.present(&mut app.fb)?;
 
@@ -492,6 +499,15 @@ fn main() {
         }
         Some("--bench-media-file") => {
             match args.get(2).map(PathBuf::from) { Some(p) => run_bench_media_file(p), None => Err("missing file path".into()) }
+        }
+        Some("--splash") => {
+            let col_dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/data/study"));
+            let fb = if args.get(3).map(|s| s.as_str()) == Some("--fb") {
+                args.get(4).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/dev/fb0"))
+            } else {
+                PathBuf::from("/dev/fb0")
+            };
+            app::render_standalone_boot_splash(&col_dir, &fb)
         }
         Some("--handheld") => match args.get(2).map(PathBuf::from) {
             Some(col_dir) => {
