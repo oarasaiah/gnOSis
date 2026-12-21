@@ -234,6 +234,7 @@ pub fn run_web_preview(port: u16, col_dir: &Path, seed_demo: bool) -> Result<(),
     }
 
     let mut app = StudyApp::open(col_dir, Box::new(SystemStudyClock::new()))?;
+    let _ = app.handle_action(AppAction::SwitchActivity(crate::app::Activity::Home));
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
     println!("WEB_PREVIEW_LISTENING=http://{addr}/");

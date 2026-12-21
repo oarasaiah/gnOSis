@@ -49,6 +49,104 @@ pub enum SystemPowerRequest {
     PowerOff,
 }
 
+#[derive(Debug, Clone)]
+struct PersistedSettings {
+    theme_mode: String,
+    text_scale: String,
+    motion_policy: String,
+    brightness_pct: u8,
+    volume_pct: u8,
+    wifi_enabled: bool,
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            theme_mode: "light".into(),
+            text_scale: "default".into(),
+            motion_policy: "standard".into(),
+            brightness_pct: 65,
+            volume_pct: 45,
+            wifi_enabled: false,
+        }
+    }
+}
+
+impl PersistedSettings {
+    fn load(path: &Path) -> Self {
+        let mut out = Self::default();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return out;
+        };
+        for line in raw.lines() {
+            let l = line.trim().trim_end_matches(',');
+            let Some((k, v)) = l.split_once(':') else { continue };
+            let key = k.trim().trim_matches('"');
+            let val = v.trim().trim_matches('"');
+            match key {
+                "theme_mode" => out.theme_mode = val.to_string(),
+                "text_scale" => out.text_scale = val.to_string(),
+                "motion_policy" => out.motion_policy = val.to_string(),
+                "brightness_pct" => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        out.brightness_pct = n;
+                    }
+                }
+                "volume_pct" => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        out.volume_pct = n;
+                    }
+                }
+                "wifi_enabled" => out.wifi_enabled = val == "true",
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn save_atomic(&self, path: &Path) {
+        let json = format!(
+            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {}\n}}\n",
+            self.theme_mode,
+            self.text_scale,
+            self.motion_policy,
+            self.brightness_pct,
+            self.volume_pct,
+            self.wifi_enabled
+        );
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(mut f) = std::fs::File::create(&tmp) {
+            use std::io::Write;
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    fn to_theme_mode(&self) -> ThemeMode {
+        match self.theme_mode.as_str() {
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::Light,
+        }
+    }
+
+    fn to_text_scale(&self) -> TextScale {
+        match self.text_scale.as_str() {
+            "small" => TextScale::Small,
+            "large" => TextScale::Large,
+            _ => TextScale::Default,
+        }
+    }
+
+    fn to_motion_policy(&self) -> MotionPolicy {
+        match self.motion_policy.as_str() {
+            "reduced" => MotionPolicy::Reduced,
+            "off" => MotionPolicy::Off,
+            _ => MotionPolicy::Standard,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     None,
@@ -131,6 +229,7 @@ pub struct StudyApp {
     pub clock: Box<dyn StudyClock>,
     pub platform: LinuxPlatform,
     pub media_dir: PathBuf,
+    pub settings_path: PathBuf,
     pub decks: Vec<(DeckId, String)>,
     pub deck_rows: Vec<DeckRow>,
     pub selected_deck_idx: usize,
@@ -179,6 +278,12 @@ impl StudyApp {
         let col_path = col_dir.join("collection.anki2");
         let ckpt_path = col_dir.join("clock.ckpt");
         let media_dir = col_dir.join("collection.media");
+        let settings_path = col_dir.join("settings.json");
+        let saved = PersistedSettings::load(&settings_path);
+        let init_brightness = saved.brightness_pct.clamp(5, 100);
+        let init_volume = saved.volume_pct.min(100);
+        let _ = ultrax_platform::power::SysfsPowerControl::system_default()
+            .set_backlight_pct(init_brightness);
         let platform = LinuxPlatform::detect();
         let mut backend = StudyBackend::open_with_wall_hint(
             &col_path,
@@ -202,13 +307,14 @@ impl StudyApp {
         let mut app = Self {
             activity: Activity::AnkiReview,
             overlay: Overlay::None,
-            theme_mode: ThemeMode::Light,
-            text_scale: TextScale::Default,
-            motion_policy: MotionPolicy::Standard,
+            theme_mode: saved.to_theme_mode(),
+            text_scale: saved.to_text_scale(),
+            motion_policy: saved.to_motion_policy(),
             backend,
             clock,
             platform,
             media_dir,
+            settings_path,
             decks,
             deck_rows,
             selected_deck_idx: 0,
@@ -216,9 +322,9 @@ impl StudyApp {
             settings_idx: 0,
             overlay_idx: 0,
             pending_power: None,
-            brightness_pct: 65,
-            volume_pct: 45,
-            wifi_enabled: false,
+            brightness_pct: init_brightness,
+            volume_pct: init_volume,
+            wifi_enabled: saved.wifi_enabled,
             current_card,
             presented_card_id: None,
             clock_recovery_unix: 1_770_000_000,
@@ -256,6 +362,30 @@ impl StudyApp {
         }
     }
 
+
+    pub fn save_settings(&self) {
+        let ps = PersistedSettings {
+            theme_mode: match self.theme_mode {
+                ThemeMode::Light => "light".into(),
+                ThemeMode::Dark => "dark".into(),
+            },
+            text_scale: match self.text_scale {
+                TextScale::Small => "small".into(),
+                TextScale::Default => "default".into(),
+                TextScale::Large => "large".into(),
+            },
+            motion_policy: match self.motion_policy {
+                MotionPolicy::Standard => "standard".into(),
+                MotionPolicy::Reduced => "reduced".into(),
+                MotionPolicy::Off => "off".into(),
+            },
+            brightness_pct: self.brightness_pct,
+            volume_pct: self.volume_pct,
+            wifi_enabled: self.wifi_enabled,
+        };
+        ps.save_atomic(&self.settings_path);
+    }
+
     fn toggle_wifi_checked(&mut self) -> Result<String, String> {
         let target = !self.wifi_enabled;
         match ultrax_platform::power::SysfsPowerControl::system_default()
@@ -263,6 +393,7 @@ impl StudyApp {
         {
             Ok(n) if n > 0 => {
                 self.wifi_enabled = target;
+                self.save_settings();
                 Ok(if target { "Wi-Fi on".into() } else { "Offline".into() })
             }
             Ok(_) => {
@@ -323,14 +454,17 @@ impl StudyApp {
         let res: Result<String, String> = match action {
             AppAction::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggle();
+                self.save_settings();
                 Ok(format!("Theme: {}", self.theme_mode.label()))
             }
             AppAction::CycleTextScale => {
                 self.text_scale = self.text_scale.next();
+                self.save_settings();
                 Ok(format!("Text size: {}", self.text_scale.label()))
             }
             AppAction::CycleMotion => {
                 self.motion_policy = self.motion_policy.next();
+                self.save_settings();
                 Ok(format!("Motion: {}", self.motion_policy.label()))
             }
             AppAction::ToggleActions => {
@@ -368,10 +502,12 @@ impl StudyApp {
                 self.brightness_pct = (self.brightness_pct as i32 + d).clamp(5, 100) as u8;
                 let _ = ultrax_platform::power::SysfsPowerControl::system_default()
                     .set_backlight_pct(self.brightness_pct);
+                self.save_settings();
                 Ok(format!("Brightness {}%", self.brightness_pct))
             }
             AppAction::AdjustVolume(d) => {
                 self.volume_pct = (self.volume_pct as i32 + d).clamp(0, 100) as u8;
+                self.save_settings();
                 Ok(format!("Volume {}%", self.volume_pct))
             }
             AppAction::ToggleWifi => self.toggle_wifi_checked(),
@@ -488,14 +624,17 @@ impl StudyApp {
                     self.brightness_pct = self.brightness_pct.saturating_sub(5).max(5);
                     let _ = ultrax_platform::power::SysfsPowerControl::system_default()
                         .set_backlight_pct(self.brightness_pct);
+                    self.save_settings();
                     Ok(format!("Brightness {}%", self.brightness_pct))
                 }
                 1 => {
                     self.volume_pct = self.volume_pct.saturating_sub(5);
+                    self.save_settings();
                     Ok(format!("Volume {}%", self.volume_pct))
                 }
                 2 => {
                     self.theme_mode = self.theme_mode.toggle();
+                    self.save_settings();
                     Ok(format!("Theme: {}", self.theme_mode.label()))
                 }
                 3 => self.toggle_wifi_checked(),
@@ -506,14 +645,17 @@ impl StudyApp {
                     self.brightness_pct = (self.brightness_pct + 5).min(100);
                     let _ = ultrax_platform::power::SysfsPowerControl::system_default()
                         .set_backlight_pct(self.brightness_pct);
+                    self.save_settings();
                     Ok(format!("Brightness {}%", self.brightness_pct))
                 }
                 1 => {
                     self.volume_pct = (self.volume_pct + 5).min(100);
+                    self.save_settings();
                     Ok(format!("Volume {}%", self.volume_pct))
                 }
                 2 => {
                     self.theme_mode = self.theme_mode.toggle();
+                    self.save_settings();
                     Ok(format!("Theme: {}", self.theme_mode.label()))
                 }
                 3 => self.toggle_wifi_checked(),
@@ -566,6 +708,7 @@ impl StudyApp {
                 Overlay::QuickControls => match self.overlay_idx {
                     2 => {
                         self.theme_mode = self.theme_mode.toggle();
+                        self.save_settings();
                         Ok(format!("Theme: {}", self.theme_mode.label()))
                     }
                     3 => self.toggle_wifi_checked(),
@@ -752,14 +895,17 @@ impl StudyApp {
                 Activity::Settings => match self.settings_idx {
                     0 => {
                         self.theme_mode = self.theme_mode.toggle();
+                        self.save_settings();
                         Ok(format!("Theme: {}", self.theme_mode.label()))
                     }
                     1 => {
                         self.text_scale = self.text_scale.next();
+                        self.save_settings();
                         Ok(format!("Text size: {}", self.text_scale.label()))
                     }
                     2 => {
                         self.motion_policy = self.motion_policy.next();
+                        self.save_settings();
                         Ok(format!("Motion: {}", self.motion_policy.label()))
                     }
                     3 => self.toggle_wifi_checked(),

@@ -319,6 +319,7 @@ fn run_handheld(
         presenter.width(),
         presenter.height(),
     )?;
+    let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Home));
     presenter.present(&mut app.fb)?;
 
     let mut evdev = EvdevMultiplexer::open_all()?;
@@ -960,6 +961,34 @@ mod integrity_tests {
         app.handle_action(app::AppAction::Confirm);
         assert_eq!(app.pending_power, Some(app::SystemPowerRequest::PowerOff));
         let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_persist_atomically_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("ultrax_settings_persist_{}", std::process::id()));
+        let col_dir = dir.join("col");
+        std::fs::create_dir_all(&col_dir).unwrap();
+        {
+            let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_740_000_000, 100));
+            let mut app = app::StudyApp::open_with_size(&col_dir, clock, 1024, 768).unwrap();
+            assert_eq!(app.theme_mode, ultrax_ui::theme::ThemeMode::Light);
+            app.handle_action(app::AppAction::ToggleTheme);
+            app.handle_action(app::AppAction::CycleTextScale);
+            app.handle_action(app::AppAction::CycleMotion);
+            app.handle_action(app::AppAction::AdjustBrightness(-15));
+            assert!(col_dir.join("settings.json").exists());
+            let _ = app.close();
+        }
+        {
+            let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_740_000_010, 110));
+            let app2 = app::StudyApp::open_with_size(&col_dir, clock, 1024, 768).unwrap();
+            assert_eq!(app2.theme_mode, ultrax_ui::theme::ThemeMode::Dark);
+            assert_eq!(app2.text_scale, ultrax_ui::theme::TextScale::Large);
+            assert_eq!(app2.motion_policy, ultrax_ui::theme::MotionPolicy::Reduced);
+            assert_eq!(app2.brightness_pct, 50);
+            let _ = app2.close();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
