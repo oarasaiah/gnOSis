@@ -1,5 +1,8 @@
 //! Official Anki 26.11 `rslib` backend adapter gated by `ClockGuard` (R03, R04, R26).
 
+pub mod deck_options;
+pub use deck_options::*;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -757,7 +760,7 @@ impl StudyBackend {
     pub fn import_apkg(&mut self, apkg_path: &Path) -> Result<(usize, usize), String> {
         let out = self
             .col
-            .import_apkg(apkg_path, Default::default())
+            .import_apkg(apkg_path, anki_proto::import_export::ImportAnkiPackageOptions { with_scheduling: true, with_deck_configs: true, ..Default::default() })
             .map_err(|e| format!("import_apkg({}): {e}", apkg_path.display()))?;
         let imported_notes = out.output.new.len() + out.output.updated.len();
         let decks = self.list_decks().map(|d| d.len()).unwrap_or(0);

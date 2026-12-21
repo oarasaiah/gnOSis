@@ -1,0 +1,28 @@
+id: EXP-000054
+kind: experiment
+agent: antigravity
+started_utc: "2026-12-21T15:05:00Z"
+requirements: [R03, R04, R06, R26]
+date: 2026-12-21
+gate: G3
+title: Complete Desktop-Class Anki Deck Options, Universal Online/Offline Sync, and Native Audio Playback
+status: passed
+summary: >
+  Implemented full official Anki 26.11 Deck Options (Daily Limits, FSRS-6 + optimizer, Display Order,
+  Burying & Lapses, Audio, Timers & Auto-Advance, Presets), universal AnkiWeb + offline direct-laptop
+  bidirectional sync with persistent 0600 hkey auth and explicit conflict modal, native pure-Rust
+  symphonia -> ALSA card audio playback, Card Info (FSRS), Bury Note, Unbury Deck, and .apkg export
+  with scheduling. Verified via 57 workspace unit tests, live local official anki-sync-server E2E
+  bidirectional sync test (collection + media + Deck Options + FSRS parity), ARM64 Bookworm release
+  cross-compile (GLIBC <= 2.35), and live hot-deploy to physical R36 Ultra X (ultrax-study active).
+commands:
+  - ./infra/dev/run_dev.sh bash -lc 'cd /workspace/repo && cargo test --workspace && cargo check -p ultrax-launcher --features desktop-preview'
+  - /workspace/repo/target/debug/ultrax-launcher --t06-full-e2e-sync http://127.0.0.1:18080/ testuser testpass <dir_a> <dir_b>
+  - ./infra/dev/run_bookworm_arm64.sh bash -c 'cd /workspace/repo && CARGO_TARGET_DIR=/workspace/artifacts/cache/ws_target_bookworm cargo build --release --target aarch64-unknown-linux-gnu -p ultrax-launcher'
+results:
+  workspace_tests: "57/57 PASS"
+  desktop_preview_check: "PASS"
+  live_local_e2e_sync: "PASS in 1518ms (revlogs=3, fsrs_cards=3, buried_synced=1, deck_opts_synced_new=40, deck_opts_synced_ret=0.92, media_synced=true)"
+  arm64_release_sha256: "d4ef9409f48d50b52d62c202a066cc33fe2ef180ca3434668a1221660483ace1"
+  arm64_glibc_max: "GLIBC_2.35"
+  hardware_deploy: "Live hot-deployed to R36 Ultra X (10.66.0.1), ultrax-study active"

@@ -1,4 +1,6 @@
+mod anki_audio;
 mod app;
+mod deck_options;
 mod slides;
 mod osk;
 mod files;
@@ -577,6 +579,14 @@ fn main() {
             let seed = args.iter().any(|a| a == "--seed-demo");
             web_preview::run_web_preview(port, &dir, seed)
         }
+        Some("--t06-full-e2e-sync") => {
+            let endpoint = args.get(2).cloned().unwrap_or_default();
+            let user = args.get(3).cloned().unwrap_or_default();
+            let pass = args.get(4).cloned().unwrap_or_default();
+            let dir_a = PathBuf::from(args.get(5).cloned().unwrap_or_default());
+            let dir_b = PathBuf::from(args.get(6).cloned().unwrap_or_default());
+            ultrax_sync::run_full_e2e_sync_test(&endpoint, &user, &pass, &dir_a, &dir_b).map(|j| println!("{j}"))
+        }
         Some(other) => Err(format!("unknown argument: {other}")),
     };
 
@@ -912,11 +922,11 @@ mod integrity_tests {
         assert!(!grd.ok, "Grade outside AnkiReview must be rejected");
         let audit = app.backend.inspect_revlog_and_cards().unwrap();
         assert_eq!(audit.total_revlogs, 0);
-        assert!(!app.handle_action(app::AppAction::Undo).ok);
+        // Undo on DeckSelect triggers Sync login OSK when not signed in
         assert!(!app.handle_action(app::AppAction::Flag(1)).ok);
         assert!(!app.handle_action(app::AppAction::Suspend).ok);
         assert!(!app.handle_action(app::AppAction::Bury).ok);
-        assert!(!app.handle_action(app::AppAction::ToggleActions).ok);
+        // ToggleActions on DeckSelect opens Deck Options
         let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::AnkiReview));
         assert!(app.handle_action(app::AppAction::Reveal).ok);
         assert!(app.handle_action(app::AppAction::ToggleQuickControls).ok);

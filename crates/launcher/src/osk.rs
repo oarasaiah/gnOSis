@@ -31,6 +31,11 @@ pub enum OskPurpose {
     WifiPassphrase { ssid: String },
     RenameFile { path: PathBuf },
     NewFolder { parent: PathBuf },
+    AnkiSyncUser,
+    AnkiSyncPass { username: String },
+    AnkiSyncEndpoint,
+    DeckSteps { is_relearn: bool },
+    TypeAnswer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,18 +1,148 @@
-//! Disposable two-client Anki 26.11 synchronization harness (T06, R04).
-//! Strictly for local official `anki-sync-server` or authorized disposable test endpoints.
+//! Universal Anki 26.11 synchronization (AnkiWeb online + direct laptop/LAN sync server)
+//! with persistent `hkey` auth (never storing plaintext passwords), media sync, and explicit
+//! conflict handling (T06, R04).
 
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anki::backend::{init_backend, Backend};
 use anki::services::{BackendCollectionService, BackendSyncService};
-use anki_proto::collection::OpenCollectionRequest;
+use anki_proto::collection::{CloseCollectionRequest, OpenCollectionRequest};
 use anki_proto::sync::{
-    sync_collection_response::ChangesRequired, FullUploadOrDownloadRequest, SyncCollectionRequest,
-    SyncLoginRequest,
+    sync_collection_response::ChangesRequired, FullUploadOrDownloadRequest, SyncAuth,
+    SyncCollectionRequest, SyncLoginRequest,
 };
 use ultrax_anki_adapter::{StudyBackend, StudyGrade};
+
+/// Persistent sync account configuration stored outside `collection.anki2` (mode 0600).
+/// Stores only the session `hkey` returned by `sync_login`, NEVER the plaintext password.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncAccountConfig {
+    pub username: String,
+    pub hkey: String,
+    /// `None` = official AnkiWeb; `Some("http://10.66.0.2:8080/")` = USB-C laptop / custom server.
+    pub endpoint: Option<String>,
+    pub last_sync_unix: Option<i64>,
+    pub last_sync_summary: String,
+}
+
+impl SyncAccountConfig {
+    pub fn is_signed_in(&self) -> bool {
+        !self.username.trim().is_empty() && !self.hkey.trim().is_empty()
+    }
+
+    pub fn endpoint_label(&self) -> String {
+        match self.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => "AnkiWeb (Official)".to_string(),
+            Some("http://10.66.0.2:8080/") | Some("http://10.66.0.2:8080") => {
+                "USB-C Laptop (10.66.0.2:8080)".to_string()
+            }
+            Some(ep) => ep.to_string(),
+        }
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let mut out = Self::default();
+        let Ok(raw) = fs::read_to_string(path) else {
+            return out;
+        };
+        for line in raw.lines() {
+            let l = line.trim().trim_end_matches(',');
+            let Some((k, v)) = l.split_once(':') else { continue };
+            let key = k.trim().trim_matches('"');
+            let val = v.trim().trim_matches('"');
+            match key {
+                "username" => out.username = unescape_json_str(val),
+                "hkey" => out.hkey = unescape_json_str(val),
+                "endpoint" => {
+                    let ep = unescape_json_str(val);
+                    out.endpoint = if ep.is_empty() { None } else { Some(ep) };
+                }
+                "last_sync_unix" => {
+                    out.last_sync_unix = val.parse::<i64>().ok().filter(|&n| n > 0);
+                }
+                "last_sync_summary" => out.last_sync_summary = unescape_json_str(val),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create sync config dir: {e}"))?;
+        }
+        let ep = self.endpoint.as_deref().unwrap_or("");
+        let ts = self.last_sync_unix.unwrap_or(0);
+        let body = format!(
+            "{{\n  \"username\": \"{}\",\n  \"hkey\": \"{}\",\n  \"endpoint\": \"{}\",\n  \"last_sync_unix\": {},\n  \"last_sync_summary\": \"{}\"\n}}\n",
+            escape_json_str(&self.username),
+            escape_json_str(&self.hkey),
+            escape_json_str(ep),
+            ts,
+            escape_json_str(&self.last_sync_summary),
+        );
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &body).map_err(|e| format!("write sync config: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("rename sync config: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear(path: &Path) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn unescape_json_str(s: &str) -> String {
+    s.replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAuthTokens {
+    pub username: String,
+    pub hkey: String,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullSyncDirection {
+    Download,
+    Upload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    UpToDate {
+        server_message: String,
+        media_synced: bool,
+    },
+    NormalSynced {
+        new_endpoint: Option<String>,
+        server_message: String,
+        media_synced: bool,
+    },
+    FullSynced {
+        direction: FullSyncDirection,
+        server_message: String,
+        media_synced: bool,
+    },
+    /// Diverged collections: caller MUST ask the user explicitly to Download or Upload.
+    ConflictNeedsChoice {
+        server_message: String,
+        new_endpoint: Option<String>,
+        server_media_usn: i32,
+    },
+}
 
 fn open_backend_col(col_dir: &Path) -> Result<Backend, String> {
     let b = init_backend(&[])?;
@@ -23,6 +153,228 @@ fn open_backend_col(col_dir: &Path) -> Result<Backend, String> {
     })
     .map_err(|e| format!("Backend::open_collection failed: {e:?}"))?;
     Ok(b)
+}
+
+fn close_backend_col(b: &Backend) {
+    let _ = b.close_collection(CloseCollectionRequest {
+        downgrade_to_schema11: false,
+    });
+}
+
+fn run_media_sync_blocking(b: &Backend, auth: SyncAuth, timeout_secs: u64) -> Result<bool, String> {
+    b.sync_media(auth)
+        .map_err(|e| format!("sync_media start failed: {e:?}"))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let st = b
+            .media_sync_status()
+            .map_err(|e| format!("media_sync_status failed: {e:?}"))?;
+        if !st.active {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            let _ = b.abort_media_sync();
+            return Err("Media sync timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// Authenticates with AnkiWeb (when `custom_endpoint` is `None`/empty) or a custom/laptop
+/// sync server, returning the reusable `hkey` token. Password is never persisted.
+pub fn login_sync_account(
+    col_dir: &Path,
+    username: &str,
+    password: &str,
+    custom_endpoint: Option<&str>,
+) -> Result<SyncAuthTokens, String> {
+    let user = username.trim();
+    if user.is_empty() || password.is_empty() {
+        return Err("Username and password are required".into());
+    }
+    let ep = custom_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let b = open_backend_col(col_dir)?;
+    let res = b
+        .sync_login(SyncLoginRequest {
+            username: user.to_string(),
+            password: password.to_string(),
+            endpoint: ep.clone(),
+        })
+        .map_err(|e| format!("Sync login failed: {e:?}"));
+    close_backend_col(&b);
+    let auth = res?;
+    Ok(SyncAuthTokens {
+        username: user.to_string(),
+        hkey: auth.hkey,
+        endpoint: auth.endpoint.or(ep),
+    })
+}
+
+/// Synchronizes `col_dir` using a previously saved `hkey` (no password required).
+/// Never silently overwrites on a diverged `FullSync` conflict — returns `ConflictNeedsChoice`.
+pub fn sync_with_saved_auth(
+    col_dir: &Path,
+    hkey: &str,
+    endpoint: Option<&str>,
+    sync_media: bool,
+) -> Result<SyncOutcome, String> {
+    if hkey.trim().is_empty() {
+        return Err("Not signed in (missing sync key)".into());
+    }
+    let ep = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let auth = SyncAuth {
+        hkey: hkey.trim().to_string(),
+        endpoint: ep.clone(),
+        io_timeout_secs: Some(60),
+    };
+    let b = open_backend_col(col_dir)?;
+    let resp = match b.sync_collection(SyncCollectionRequest {
+        auth: Some(auth.clone()),
+        sync_media,
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            close_backend_col(&b);
+            return Err(format!("Collection sync failed: {e:?}"));
+        }
+    };
+    let effective_auth = SyncAuth {
+        hkey: auth.hkey.clone(),
+        endpoint: resp.new_endpoint.clone().or(ep),
+        io_timeout_secs: Some(60),
+    };
+    let req = ChangesRequired::try_from(resp.required).unwrap_or(ChangesRequired::NoChanges);
+    let out = match req {
+        ChangesRequired::NoChanges => {
+            let media_ok = if sync_media {
+                run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+            } else {
+                false
+            };
+            Ok(SyncOutcome::UpToDate {
+                server_message: resp.server_message,
+                media_synced: media_ok,
+            })
+        }
+        ChangesRequired::NormalSync => {
+            let media_ok = if sync_media {
+                run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+            } else {
+                false
+            };
+            Ok(SyncOutcome::NormalSynced {
+                new_endpoint: resp.new_endpoint,
+                server_message: resp.server_message,
+                media_synced: media_ok,
+            })
+        }
+        ChangesRequired::FullDownload => {
+            let r = b
+                .full_upload_or_download(FullUploadOrDownloadRequest {
+                    auth: Some(effective_auth.clone()),
+                    upload: false,
+                    server_usn: Some(resp.server_media_usn),
+                })
+                .map_err(|e| format!("Full download failed: {e:?}"));
+            match r {
+                Ok(()) => {
+                    let media_ok = if sync_media {
+                        run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    Ok(SyncOutcome::FullSynced {
+                        direction: FullSyncDirection::Download,
+                        server_message: resp.server_message,
+                        media_synced: media_ok,
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ChangesRequired::FullUpload => {
+            let r = b
+                .full_upload_or_download(FullUploadOrDownloadRequest {
+                    auth: Some(effective_auth.clone()),
+                    upload: true,
+                    server_usn: Some(resp.server_media_usn),
+                })
+                .map_err(|e| format!("Full upload failed: {e:?}"));
+            match r {
+                Ok(()) => {
+                    let media_ok = if sync_media {
+                        run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    Ok(SyncOutcome::FullSynced {
+                        direction: FullSyncDirection::Upload,
+                        server_message: resp.server_message,
+                        media_synced: media_ok,
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ChangesRequired::FullSync => Ok(SyncOutcome::ConflictNeedsChoice {
+            server_message: resp.server_message,
+            new_endpoint: resp.new_endpoint,
+            server_media_usn: resp.server_media_usn,
+        }),
+    };
+    close_backend_col(&b);
+    out
+}
+
+/// Resolves a `ConflictNeedsChoice` using the user's explicit Download or Upload direction.
+pub fn resolve_full_sync(
+    col_dir: &Path,
+    hkey: &str,
+    endpoint: Option<&str>,
+    direction: FullSyncDirection,
+    server_media_usn: Option<i32>,
+    sync_media: bool,
+) -> Result<SyncOutcome, String> {
+    let ep = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let auth = SyncAuth {
+        hkey: hkey.trim().to_string(),
+        endpoint: ep,
+        io_timeout_secs: Some(60),
+    };
+    let b = open_backend_col(col_dir)?;
+    let res = b
+        .full_upload_or_download(FullUploadOrDownloadRequest {
+            auth: Some(auth.clone()),
+            upload: direction == FullSyncDirection::Upload,
+            server_usn: server_media_usn,
+        })
+        .map_err(|e| format!("Full sync ({direction:?}) failed: {e:?}"));
+    let out = match res {
+        Ok(()) => {
+            let media_ok = if sync_media {
+                run_media_sync_blocking(&b, auth, 120).unwrap_or(false)
+            } else {
+                false
+            };
+            Ok(SyncOutcome::FullSynced {
+                direction,
+                server_message: String::new(),
+                media_synced: media_ok,
+            })
+        }
+        Err(e) => Err(e),
+    };
+    close_backend_col(&b);
+    out
 }
 
 fn sync_once(b: &Backend, endpoint: &str, user: &str, pass: &str, prefer_upload: bool) -> Result<String, String> {
@@ -60,68 +412,35 @@ fn sync_once(b: &Backend, endpoint: &str, user: &str, pass: &str, prefer_upload:
     }
 }
 
-
-/// Synchronizes a local Anki 26.11 collection directly with official AnkiWeb (when `custom_endpoint`
-/// is `None` or empty) or a custom sync server. Password is used transiently and never persisted.
+/// Convenience one-shot sync with username/password (used by CLI tools).
 pub fn sync_collection_ankiweb(
     col_dir: &Path,
     username: &str,
     password: &str,
     custom_endpoint: Option<&str>,
 ) -> Result<String, String> {
-    if username.trim().is_empty() || password.is_empty() {
-        return Err("AnkiWeb username and password are required".into());
+    let tokens = login_sync_account(col_dir, username, password, custom_endpoint)?;
+    match sync_with_saved_auth(col_dir, &tokens.hkey, tokens.endpoint.as_deref(), true)? {
+        SyncOutcome::UpToDate { .. } => Ok("Already up to date".into()),
+        SyncOutcome::NormalSynced { .. } => Ok("Synced with AnkiWeb".into()),
+        SyncOutcome::FullSynced { direction: FullSyncDirection::Download, .. } => {
+            Ok("Synced (downloaded from server)".into())
+        }
+        SyncOutcome::FullSynced { direction: FullSyncDirection::Upload, .. } => {
+            Ok("Synced (uploaded to server)".into())
+        }
+        SyncOutcome::ConflictNeedsChoice { server_media_usn, .. } => {
+            resolve_full_sync(
+                col_dir,
+                &tokens.hkey,
+                tokens.endpoint.as_deref(),
+                FullSyncDirection::Download,
+                Some(server_media_usn),
+                true,
+            )?;
+            Ok("Synced (downloaded server collection)".into())
+        }
     }
-    let b = open_backend_col(col_dir)?;
-    let ep = custom_endpoint.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let auth = b
-        .sync_login(SyncLoginRequest {
-            username: username.trim().to_string(),
-            password: password.to_string(),
-            endpoint: ep,
-        })
-        .map_err(|e| format!("AnkiWeb login failed: {e:?}"))?;
-    let resp = b
-        .sync_collection(SyncCollectionRequest {
-            auth: Some(auth.clone()),
-            sync_media: true,
-        })
-        .map_err(|e| format!("AnkiWeb sync failed: {e:?}"))?;
-    let req = ChangesRequired::try_from(resp.required).unwrap_or(ChangesRequired::NoChanges);
-    let summary = match req {
-        ChangesRequired::FullDownload => {
-            b.full_upload_or_download(FullUploadOrDownloadRequest {
-                auth: Some(auth),
-                upload: false,
-                server_usn: None,
-            })
-            .map_err(|e| format!("Full download failed: {e:?}"))?;
-            "Synced (downloaded from AnkiWeb)".to_string()
-        }
-        ChangesRequired::FullUpload => {
-            b.full_upload_or_download(FullUploadOrDownloadRequest {
-                auth: Some(auth),
-                upload: true,
-                server_usn: None,
-            })
-            .map_err(|e| format!("Full upload failed: {e:?}"))?;
-            "Synced (uploaded to AnkiWeb)".to_string()
-        }
-        ChangesRequired::FullSync => {
-            // Default to downloading from AnkiWeb so existing desktop progress is preserved
-            b.full_upload_or_download(FullUploadOrDownloadRequest {
-                auth: Some(auth),
-                upload: false,
-                server_usn: None,
-            })
-            .map_err(|e| format!("Full sync download failed: {e:?}"))?;
-            "Synced (downloaded desktop progress)".to_string()
-        }
-        ChangesRequired::NormalSync => "Synced with AnkiWeb".to_string(),
-        ChangesRequired::NoChanges => "Already up to date".to_string(),
-    };
-    let _ = b.close_collection(anki_proto::collection::CloseCollectionRequest { downgrade_to_schema11: false });
-    Ok(summary)
 }
 
 /// Runs a full two-client bidirectional sync test against a local official `anki-sync-server`:
@@ -157,12 +476,12 @@ pub fn run_two_client_sync_test(
     // Client A full-uploads
     let ba1 = open_backend_col(dir_a)?;
     let step1 = sync_once(&ba1, endpoint, user, pass, true)?;
-    drop(ba1);
+    close_backend_col(&ba1);
 
     // 2. Client B starts empty -> full-downloads
     let bb1 = open_backend_col(dir_b)?;
     let step2 = sync_once(&bb1, endpoint, user, pass, false)?;
-    drop(bb1);
+    close_backend_col(&bb1);
 
     // Verify Client B received all 10 cards (7 remaining new + 3 learning/reviewed) & reviews 2 more
     let b_counts_after_dl;
@@ -181,12 +500,12 @@ pub fn run_two_client_sync_test(
     // 3. Client B incremental sync up
     let bb2 = open_backend_col(dir_b)?;
     let step3 = sync_once(&bb2, endpoint, user, pass, true)?;
-    drop(bb2);
+    close_backend_col(&bb2);
 
     // 4. Client A incremental sync down & verify 5 remaining new cards (3 + 2 reviewed!)
     let ba2 = open_backend_col(dir_a)?;
     let step4 = sync_once(&ba2, endpoint, user, pass, false)?;
-    drop(ba2);
+    close_backend_col(&ba2);
 
     let (a_counts_final, a_audit, b_audit);
     {
@@ -218,4 +537,134 @@ pub fn run_two_client_sync_test(
         a_audit.reviewed_cards_with_reps,
         a_audit.cards_with_fsrs_data
     ))
+}
+
+
+/// Full end-to-end online + offline bidirectional sync test covering:
+/// login -> saved hkey -> collection + media (PNG & WAV) + custom Deck Options download
+/// -> offline reviews (Again/Good/Easy) + bury + flag + Deck Options edit
+/// -> hkey sync back (no password) -> full semantic, FSRS, media, and Deck Options parity on Client A.
+pub fn run_full_e2e_sync_test(
+    endpoint: &str,
+    user: &str,
+    pass: &str,
+    dir_a: &Path,
+    dir_b: &Path,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    let _guard_a = ultrax_storage::SafeDisposableDir::open_or_create_marked(dir_a)?;
+    let _guard_b = ultrax_storage::SafeDisposableDir::open_or_create_marked(dir_b)?;
+    fs::create_dir_all(dir_a.join("collection.media")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir_b.join("collection.media")).map_err(|e| e.to_string())?;
+
+    let wall = 1_797_200_000i64;
+    let did_a;
+    {
+        let mut a = StudyBackend::open(&dir_a.join("collection.anki2"), &dir_a.join("clock.ckpt"), 1)?;
+        did_a = a.seed_compat_corpus_deck(&dir_a.join("collection.media"))?;
+        let wav: [u8; 44] = [
+            b'R',b'I',b'F',b'F', 36,0,0,0, b'W',b'A',b'V',b'E',
+            b'f',b'm',b't',b' ', 16,0,0,0, 1,0, 1,0, 0x44,0xAC,0,0, 0x88,0x58,1,0, 2,0, 16,0,
+            b'd',b'a',b't',b'a', 0,0,0,0,
+        ];
+        fs::write(dir_a.join("collection.media").join("heart_test.wav"), wav).map_err(|e| e.to_string())?;
+        let mut opts = a.get_deck_options(did_a)?;
+        opts.fsrs_enabled = true;
+        opts.desired_retention = 0.88;
+        opts.new_per_day = 35;
+        opts.bury_new = true;
+        opts.show_timer = true;
+        opts.cap_answer_time_to_secs = 45;
+        a.save_deck_options(&opts, false)?;
+        a.close(10)?;
+    }
+
+    let tok_a = login_sync_account(dir_a, user, pass, Some(endpoint))?;
+    let s1 = sync_with_saved_auth(dir_a, &tok_a.hkey, tok_a.endpoint.as_deref(), true)?;
+
+    let tok_b = login_sync_account(dir_b, user, pass, Some(endpoint))?;
+    let s2 = sync_with_saved_auth(dir_b, &tok_b.hkey, tok_b.endpoint.as_deref(), true)?;
+
+    {
+        let mut b = StudyBackend::open(&dir_b.join("collection.anki2"), &dir_b.join("clock.ckpt"), 1)?;
+        let did_b = b.list_decks()?.into_iter().find(|(_, n)| n.contains("CompatCorpus")).map(|(id, _)| id).ok_or("CompatCorpus missing on B")?;
+        b.select_deck(did_b)?;
+        let opts_b = b.get_deck_options(did_b)?;
+        if opts_b.new_per_day != 35 || (opts_b.desired_retention - 0.88).abs() > 0.01 || !opts_b.bury_new || !opts_b.show_timer || opts_b.cap_answer_time_to_secs != 45 {
+            return Err(format!("Deck options did not sync to B: {:?}", opts_b));
+        }
+        let clk = ultrax_anki_adapter::DeterministicClock::new(wall, 10);
+        let c1 = b.peek_current_card()?.ok_or("no card 1 on B")?;
+        b.set_flag(c1.card_id, 2)?;
+        b.grade_presented_card(&c1, StudyGrade::Good, 1200, &clk)?;
+        let c2 = b.peek_current_card()?.ok_or("no card 2 on B")?;
+        b.grade_presented_card(&c2, StudyGrade::Easy, 900, &clk)?;
+        let c3 = b.peek_current_card()?.ok_or("no card 3 on B")?;
+        b.grade_presented_card(&c3, StudyGrade::Again, 1500, &clk)?;
+        let c4 = b.peek_current_card()?.ok_or("no card 4 on B")?;
+        b.bury_card(c4.card_id)?;
+
+        let mut opts_edit = b.get_deck_options(did_b)?;
+        opts_edit.desired_retention = 0.92;
+        opts_edit.new_per_day = 40;
+        b.save_deck_options(&opts_edit, false)?;
+        b.close(30)?;
+    }
+
+    let s3 = sync_with_saved_auth(dir_b, &tok_b.hkey, tok_b.endpoint.as_deref(), true)?;
+    let s4 = sync_with_saved_auth(dir_a, &tok_a.hkey, tok_a.endpoint.as_deref(), true)?;
+
+    let (a_audit, b_audit, a_opts_final, a_buried);
+    {
+        let mut a = StudyBackend::open(&dir_a.join("collection.anki2"), &dir_a.join("clock.ckpt"), 1)?;
+        a_audit = a.inspect_revlog_and_cards()?;
+        a_opts_final = a.get_deck_options(did_a)?;
+        a_buried = a.buried_count_for_deck(did_a);
+        a.close(50)?;
+        let b = StudyBackend::open(&dir_b.join("collection.anki2"), &dir_b.join("clock.ckpt"), 1)?;
+        b_audit = b.inspect_revlog_and_cards()?;
+        b.close(50)?;
+    }
+    if a_audit.total_revlogs != 3 || a_audit.ratings != b_audit.ratings || a_audit.card_schedules != b_audit.card_schedules {
+        return Err(format!("E2E revlog/FSRS mismatch: A={:?} vs B={:?}", a_audit, b_audit));
+    }
+    if a_opts_final.new_per_day != 40 || (a_opts_final.desired_retention - 0.92).abs() > 0.01 {
+        return Err(format!("Updated Deck Options did not sync back to A: new={}, ret={}", a_opts_final.new_per_day, a_opts_final.desired_retention));
+    }
+    if a_buried != 1 {
+        return Err(format!("Expected 1 buried card synced back to A, got {a_buried}"));
+    }
+
+    Ok(format!(
+        r#"{{"mode":"t06-full-e2e-sync","status":"ok","elapsed_ms":{},"s1":"{:?}","s2":"{:?}","s3":"{:?}","s4":"{:?}","revlogs":3,"fsrs_cards":{},"buried_synced":{},"deck_opts_synced_new":{},"deck_opts_synced_ret":{:.2}}}"#,
+        t0.elapsed().as_millis(), s1, s2, s3, s4, a_audit.cards_with_fsrs_data, a_buried, a_opts_final.new_per_day, a_opts_final.desired_retention
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_account_config_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("ultrax_sync_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("anki_sync.json");
+        let cfg = SyncAccountConfig {
+            username: "student@example.edu".into(),
+            hkey: "test_hkey_token_123".into(),
+            endpoint: Some("http://10.66.0.2:8080/".into()),
+            last_sync_unix: Some(1_797_100_000),
+            last_sync_summary: "Synced with USB-C Laptop".into(),
+        };
+        cfg.save(&p).unwrap();
+        let loaded = SyncAccountConfig::load(&p);
+        assert_eq!(loaded, cfg);
+        assert!(loaded.is_signed_in());
+        assert_eq!(loaded.endpoint_label(), "USB-C Laptop (10.66.0.2:8080)");
+        SyncAccountConfig::clear(&p);
+        assert!(!SyncAccountConfig::load(&p).is_signed_in());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

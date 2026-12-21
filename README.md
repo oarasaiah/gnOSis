@@ -58,3 +58,11 @@ Development and cross-compilation run inside reproducible Docker containers (`in
 
 ### Licensing
 Currently licensed under **GNU AGPL-3.0-or-later** (see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
+
+
+### Anki Sync & Desktop-Class Deck Options
+
+- **Online Universal Sync (AnkiWeb)**: Sign in once under **Settings → Anki & Study** (stores only the session `hkey` with `0600` permissions, never your plaintext password), then press `X` on the **Decks** screen anytime to sync reviews, FSRS memory states, Deck Options, and media bidirectionally. Diverged collections always prompt for explicit Download vs Upload.
+- **Offline Direct-to-Laptop Sync (Zero Cloud / Zero NAS)**: Run `./scripts/gnosis_laptop_sync.sh` on any Linux/macOS laptop with Desktop Anki (native or Flatpak) to start Desktop Anki's built-in sync server locally, then select **USB-C Laptop (`10.66.0.2:8080`)** or your LAN IP under **Settings → Anki & Study → Sync server**.
+- **Offline `.apkg` Import & Export**: Import `.apkg` decks from `/data/study/Inbox` or export full `.apkg` backups with scheduling and media to `/data/study/Exports`.
+- **Full Desktop Anki Deck Options (`Y` on any deck)**: Daily Limits (preset, per-deck, today-only), FSRS-6 (enable, desired retention, max interval, historical retention, Easy Days, on-device parameter optimizer), Display Order, Burying & Lapses, Audio (`[sound:...]` pure-Rust playback via `symphonia` → ALSA), Timers & Auto-Advance, and Presets.
