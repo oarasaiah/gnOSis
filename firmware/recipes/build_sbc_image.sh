@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Reproducible board-agnostic Linux SBC Study OS image builder (3-partition MBR, >= 1 GiB RAM).
-# 100% rootless (uses mtools, unsquashfs, qemu-img, debugfs, mkfs.ext4 -d, parted — zero mount/losetup).
+# 100% rootless and metadata-preserving: operates directly on the Debian ext4 partition image via
+# resize2fs + tune2fs + debugfs -w (NEVER runs debugfs rdump or blanket chown -R 0:0).
 # NEVER writes directly to /dev/* block devices; outputs only a verifiable .img + .sha256 manifest.
 set -euo pipefail
 
@@ -8,9 +9,11 @@ BOARD="r36-ultra-x"
 STOCK_BACKUP=""
 DEBIAN_QCOW2=""
 BINARY=""
+DEB_CACHE="/workspace/artifacts/cache/bookworm_debs"
 OUT_IMG=""
 DRY_RUN=0
 CHOWN_UID=""
+DISK_ID_HEX="55583336"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -18,11 +21,12 @@ while [ $# -gt 0 ]; do
     --stock-backup) STOCK_BACKUP="$2"; shift 2 ;;
     --debian-qcow2) DEBIAN_QCOW2="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
+    --deb-cache) DEB_CACHE="$2"; shift 2 ;;
     --out) OUT_IMG="$2"; shift 2 ;;
     --chown-uid) CHOWN_UID="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      echo "Usage: $0 --board <name> [--stock-backup <dir>] [--debian-qcow2 <file>] [--binary <arm64-bin>] [--out <file.img>] [--dry-run]"
+      echo "Usage: $0 --board <name> [--stock-backup <dir>] [--debian-qcow2 <file>] [--binary <arm64-bin>] [--deb-cache <dir>] [--out <file.img>] [--dry-run]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
@@ -44,7 +48,8 @@ fi
 echo "=== UltraX SBC Image Recipe ==="
 echo "Board:       $BOARD ($BOARD_DIR/board.toml)"
 echo "Layout:      16 MiB bootloader gap | P1 256 MiB FAT32 ULTRAX_BOOT | P2 2048 MiB ext4 ULTRAX_ROOT | P3 256 MiB ext4 ULTRAX_DATA (/data)"
-echo "Services:    ultrax-power-init.service, ultrax-zram.service, data.mount, ultrax-study.service"
+echo "Boot Chain:  Option A external INITRD (/ultrax-initrd.gz, rdinit=/ultrax-init, PARTUUID=${DISK_ID_HEX}-02)"
+echo "Services:    ultrax-power-init.service, ultrax-zram.service, ultrax-usb-gadget.service, data.mount, ultrax-study.service"
 echo "AB Slots:    /opt/ultrax/slots/slot_a, slot_b, current -> slots/slot_a"
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -53,13 +58,18 @@ if [ "$DRY_RUN" -eq 1 ]; then
     "$BOARD_DIR/extlinux.conf" \
     "$BOARD_DIR/boot.ini" \
     "$BOARD_DIR/keymap.conf" \
+    "$REPO/firmware/initramfs/ultrax-init" \
+    "$REPO/firmware/initramfs/build_initrd.py" \
+    "$REPO/firmware/recipes/inject_ext4_rootless.py" \
+    "$REPO/firmware/configs/ultrax-usb-gadget.sh" \
     "$REPO/firmware/configs/systemd/ultrax-study.service" \
     "$REPO/firmware/configs/systemd/ultrax-power-init.service" \
     "$REPO/firmware/configs/systemd/ultrax-zram.service" \
+    "$REPO/firmware/configs/systemd/ultrax-usb-gadget.service" \
     "$REPO/firmware/configs/systemd/data.mount"; do
     test -f "$f"
   done
-  echo "build_sbc_image --dry-run: PASS (all board, boot & systemd recipe inputs verified)"
+  echo "build_sbc_image --dry-run: PASS (all board, initrd, USB gadget, and systemd recipe inputs verified)"
   exit 0
 fi
 
@@ -77,14 +87,19 @@ for req in "$STOCK_BACKUP/boot16m.bin" "$STOCK_BACKUP/mmcblk0p1_EMUELEC.img.zst"
   fi
 done
 
+if [ ! -f "$DEB_CACHE/SHA256SUMS.txt" ]; then
+  echo "ERROR: Missing cached Bookworm ARM64 .deb packages in $DEB_CACHE (run scripts/fetch_bookworm_arm64_debs.sh first)" >&2
+  exit 1
+fi
+
 WORK="$(mktemp -d /tmp/ultrax_img_build.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/boot_files" "$WORK/rootfs_stage" "$WORK/data_stage/study" "$WORK/data_stage/ota/state"
+mkdir -p "$WORK/boot_files" "$WORK/overlay" "$WORK/data_stage/study" "$WORK/data_stage/ota/state" "$WORK/bb_pkg"
 
-echo "[1/7] Extracting stock KERNEL, DTB, and rk915 driver/firmware (rootless)..."
+echo "[1/8] Extracting stock KERNEL, DTB, and rk915 driver/firmware (rootless)..."
 zstdcat "$STOCK_BACKUP/mmcblk0p1_EMUELEC.img.zst" > "$WORK/stock_p1.img"
 mcopy -i "$WORK/stock_p1.img" ::/KERNEL "$WORK/boot_files/KERNEL"
-mcopy -i "$WORK/stock_p1.img" ::/rk3326-evb-lp3-v12-linux.dtb "$WORK/boot_files/rk3326-evb-lp3-v12-linux.dtb"
+mcopy -i "$WORK/stock_p1.img" ::/rk3326-evb-lp3-v12-linux.dtb "$WORK/boot_files/rk3326-evb-lp3-v12-stock.dtb"
 mcopy -i "$WORK/stock_p1.img" ::/SYSTEM "$WORK/SYSTEM"
 rm -f "$WORK/stock_p1.img"
 
@@ -94,118 +109,140 @@ unsquashfs -no-xattrs -d "$WORK/sq_extract" "$WORK/SYSTEM" \
   usr/lib/kernel-overlays/base/lib/modules/5.10.160 >/dev/null
 rm -f "$WORK/SYSTEM"
 
-echo "[2/7] Extracting Debian 12 ARM64 base rootfs (rootless via qemu-img + debugfs)..."
+echo "[2/8] Patching StudyOS DTB copy (usb@ff300000 dr_mode = peripheral for wired USB-C telemetry)..."
+dtc -q -I dtb -O dts -o "$WORK/board.dts" "$WORK/boot_files/rk3326-evb-lp3-v12-stock.dtb"
+python3 - "$WORK/board.dts" "$WORK/board_patched.dts" << "PYEOF"
+import re, sys
+src = open(sys.argv[1]).read()
+m = re.search(r'(usb@ff300000\s*\{[^}]*?)dr_mode\s*=\s*"host";', src, flags=re.S)
+assert m, "Could not locate usb@ff300000 dr_mode = host in DTB"
+patched = src[:m.start()] + m.group(1) + 'dr_mode = "peripheral";' + src[m.end():]
+assert patched != src
+open(sys.argv[2], "w").write(patched)
+PYEOF
+dtc -q -I dts -O dtb -o "$WORK/boot_files/rk3326-evb-lp3-v12-linux.dtb" "$WORK/board_patched.dts"
+
+echo "[3/8] Building Option A early userspace (/ultrax-initrd.gz with static ARM64 busybox)..."
+BB_DEB="$(ls "$DEB_CACHE"/busybox-static_*_arm64.deb | head -n1)"
+dpkg-deb -x "$BB_DEB" "$WORK/bb_pkg"
+BB_BIN="$WORK/bb_pkg/bin/busybox"
+test -x "$BB_BIN"
+file "$BB_BIN" | grep -q "ARM aarch64.*statically linked" || { echo "ERROR: $BB_BIN is not static ARM64" >&2; exit 1; }
+python3 "$REPO/firmware/initramfs/build_initrd.py" "$BB_BIN" "$REPO/firmware/initramfs/ultrax-init" "$WORK/boot_files/ultrax-initrd.gz"
+
+echo "[4/8] Extracting Debian 12 ARM64 base ext4 partition DIRECTLY (100% metadata-preserving)..."
 qemu-img convert -f qcow2 -O raw "$DEBIAN_QCOW2" "$WORK/debian_raw.img"
 ROOT_PART_INFO="$(parted -m "$WORK/debian_raw.img" unit B print | awk -F: '$5=="ext4" {print $2, $4; exit}')"
-if [ -z "$ROOT_PART_INFO" ]; then
-  echo "ERROR: Could not locate ext4 root partition in $DEBIAN_QCOW2" >&2
-  exit 1
-fi
+test -n "$ROOT_PART_INFO"
 ROOT_OFF="$(echo "$ROOT_PART_INFO" | awk '{gsub("B","",$1); print $1}')"
 ROOT_SZ="$(echo "$ROOT_PART_INFO" | awk '{gsub("B","",$2); print $2}')"
-dd if="$WORK/debian_raw.img" of="$WORK/debian_p1.ext4" bs=1M iflag=skip_bytes,count_bytes skip="$ROOT_OFF" count="$ROOT_SZ" status=none
+dd if="$WORK/debian_raw.img" of="$WORK/p2.img" bs=4M iflag=skip_bytes,count_bytes skip="$ROOT_OFF" count="$ROOT_SZ" status=none
 rm -f "$WORK/debian_raw.img"
+e2fsck -fy "$WORK/p2.img" >/dev/null 2>&1 || true
+resize2fs -M "$WORK/p2.img" >/dev/null 2>&1
+truncate -s 2048M "$WORK/p2.img"
+resize2fs "$WORK/p2.img" >/dev/null 2>&1
+tune2fs -L ULTRAX_ROOT "$WORK/p2.img" >/dev/null 2>&1
 
-debugfs -R "rdump / $WORK/rootfs_stage" "$WORK/debian_p1.ext4" >/dev/null 2>&1 || true
-rm -f "$WORK/debian_p1.ext4"
+echo "[5/8] Staging Bookworm ARM64 runtime .debs + StudyOS overlay..."
+for deb in "$DEB_CACHE"/*.deb; do
+  base="$(basename "$deb")"
+  [[ "$base" == busybox-static_* ]] && continue
+  dpkg-deb -x "$deb" "$WORK/overlay"
+done
 
-echo "[3/7] Staging StudyOS A/B slots, kernel modules, firmware, fonts, and systemd units..."
 mkdir -p \
-  "$WORK/rootfs_stage/boot" \
-  "$WORK/rootfs_stage/data" \
-  "$WORK/rootfs_stage/etc/ultrax" \
-  "$WORK/rootfs_stage/etc/modules-load.d" \
-  "$WORK/rootfs_stage/etc/systemd/system/multi-user.target.wants" \
-  "$WORK/rootfs_stage/etc/systemd/system/local-fs.target.wants" \
-  "$WORK/rootfs_stage/lib/modules" \
-  "$WORK/rootfs_stage/lib/firmware" \
-  "$WORK/rootfs_stage/usr/share/fonts/truetype/dejavu" \
-  "$WORK/rootfs_stage/opt/ultrax/slots/slot_a" \
-  "$WORK/rootfs_stage/opt/ultrax/slots/slot_b"
+  "$WORK/overlay/opt/ultrax/slots/slot_a" \
+  "$WORK/overlay/opt/ultrax/slots/slot_b" \
+  "$WORK/overlay/etc/ultrax" \
+  "$WORK/overlay/etc/systemd/system/multi-user.target.wants" \
+  "$WORK/overlay/etc/systemd/system/local-fs.target.wants" \
+  "$WORK/overlay/etc/modules-load.d" \
+  "$WORK/overlay/usr/local/sbin" \
+  "$WORK/overlay/usr/lib/firmware" \
+  "$WORK/overlay/usr/lib/modules/5.10.160" \
+  "$WORK/overlay/boot" \
+  "$WORK/overlay/data"
 
-cp -a "$WORK/sq_extract/usr/lib/kernel-overlays/base/lib/modules/5.10.160" "$WORK/rootfs_stage/lib/modules/"
-cp -a "$WORK/sq_extract/usr/lib/firmware/rk915_fw.bin" "$WORK/rootfs_stage/lib/firmware/"
-cp -a "$WORK/sq_extract/usr/lib/firmware/rk915_patch.bin" "$WORK/rootfs_stage/lib/firmware/"
-rm -rf "$WORK/sq_extract"
+cp "$BINARY" "$WORK/overlay/opt/ultrax/slots/slot_a/ultrax-launcher"
+chmod 0755 "$WORK/overlay/opt/ultrax/slots/slot_a/ultrax-launcher"
+ln -sfn slots/slot_a "$WORK/overlay/opt/ultrax/current"
 
-if [ -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
-  cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$WORK/rootfs_stage/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-fi
+cp "$BOARD_DIR/keymap.conf" "$WORK/overlay/etc/ultrax/keymap.conf"
+cp "$REPO/firmware/configs/ultrax-usb-gadget.sh" "$WORK/overlay/usr/local/sbin/ultrax-usb-gadget.sh"
+chmod 0755 "$WORK/overlay/usr/local/sbin/ultrax-usb-gadget.sh"
 
-cp "$BINARY" "$WORK/rootfs_stage/opt/ultrax/slots/slot_a/ultrax-launcher"
-chmod 0755 "$WORK/rootfs_stage/opt/ultrax/slots/slot_a/ultrax-launcher"
-ln -sfn slots/slot_a "$WORK/rootfs_stage/opt/ultrax/current"
+cp "$WORK/sq_extract/usr/lib/firmware/rk915_fw.bin" "$WORK/overlay/usr/lib/firmware/"
+cp "$WORK/sq_extract/usr/lib/firmware/rk915_patch.bin" "$WORK/overlay/usr/lib/firmware/"
+cp -a "$WORK/sq_extract/usr/lib/kernel-overlays/base/lib/modules/5.10.160/." "$WORK/overlay/usr/lib/modules/5.10.160/"
+echo "rk915" > "$WORK/overlay/etc/modules-load.d/rk915.conf"
 
-cp "$BOARD_DIR/board.toml" "$WORK/rootfs_stage/etc/ultrax/board.toml"
-cp "$BOARD_DIR/keymap.conf" "$WORK/rootfs_stage/etc/ultrax/keymap.conf"
-echo "ultrax-study" > "$WORK/rootfs_stage/etc/hostname"
-echo "rk915" > "$WORK/rootfs_stage/etc/modules-load.d/rk915.conf"
+for svc in ultrax-study.service ultrax-power-init.service ultrax-zram.service ultrax-usb-gadget.service; do
+  cp "$REPO/firmware/configs/systemd/$svc" "$WORK/overlay/etc/systemd/system/$svc"
+  ln -sfn "/etc/systemd/system/$svc" "$WORK/overlay/etc/systemd/system/multi-user.target.wants/$svc"
+done
+cp "$REPO/firmware/configs/systemd/data.mount" "$WORK/overlay/etc/systemd/system/data.mount"
+ln -sfn /etc/systemd/system/data.mount "$WORK/overlay/etc/systemd/system/local-fs.target.wants/data.mount"
 
-cat > "$WORK/rootfs_stage/etc/fstab" << 'FSTAB_EOF'
+cat > "$WORK/overlay/etc/fstab" << "FSTAB"
 LABEL=ULTRAX_ROOT  /      ext4  defaults,noatime,errors=remount-ro  0 1
-LABEL=ULTRAX_BOOT  /boot  vfat  defaults,noatime                    0 2
+LABEL=ULTRAX_BOOT  /boot  vfat  defaults,noatime,nofail             0 2
 LABEL=ULTRAX_DATA  /data  ext4  defaults,noatime,errors=remount-ro  0 2
 tmpfs              /tmp   tmpfs defaults,nosuid,nodev,size=128M     0 0
-FSTAB_EOF
+FSTAB
 
-for unit in ultrax-power-init.service ultrax-zram.service ultrax-study.service data.mount; do
-  cp "$REPO/firmware/configs/systemd/$unit" "$WORK/rootfs_stage/etc/systemd/system/$unit"
-done
-ln -sfn /etc/systemd/system/ultrax-power-init.service "$WORK/rootfs_stage/etc/systemd/system/multi-user.target.wants/ultrax-power-init.service"
-ln -sfn /etc/systemd/system/ultrax-zram.service "$WORK/rootfs_stage/etc/systemd/system/multi-user.target.wants/ultrax-zram.service"
-ln -sfn /etc/systemd/system/ultrax-study.service "$WORK/rootfs_stage/etc/systemd/system/multi-user.target.wants/ultrax-study.service"
-ln -sfn /etc/systemd/system/data.mount "$WORK/rootfs_stage/etc/systemd/system/local-fs.target.wants/data.mount"
+echo "[6/8] Injecting overlay into P2 ext4 rootless (preserving all 26,000+ Debian inodes)..."
+python3 "$REPO/firmware/recipes/inject_ext4_rootless.py" "$WORK/p2.img" "$WORK/overlay"
+e2fsck -fn "$WORK/p2.img" >/dev/null
 
-if [ "$(id -u)" -eq 0 ]; then
-  chown -R 0:0 "$WORK/rootfs_stage" "$WORK/data_stage"
-fi
+echo "[7/8] Building P1 FAT32 (ULTRAX_BOOT) & P3 ext4 (ULTRAX_DATA)..."
+truncate -s 256M "$WORK/p1.img"
+mkfs.vfat -F 32 -n ULTRAX_BOOT "$WORK/p1.img" >/dev/null
+mmd -i "$WORK/p1.img" ::/extlinux
+mcopy -i "$WORK/p1.img" "$WORK/boot_files/KERNEL" ::/KERNEL
+mcopy -i "$WORK/p1.img" "$WORK/boot_files/ultrax-initrd.gz" ::/ultrax-initrd.gz
+mcopy -i "$WORK/p1.img" "$WORK/boot_files/rk3326-evb-lp3-v12-linux.dtb" ::/rk3326-evb-lp3-v12-linux.dtb
+mcopy -i "$WORK/p1.img" "$WORK/boot_files/rk3326-evb-lp3-v12-stock.dtb" ::/rk3326-evb-lp3-v12-stock.dtb
+mcopy -i "$WORK/p1.img" "$BOARD_DIR/boot.ini" ::/boot.ini
 
-echo "[4/7] Building P1 FAT32 boot partition (256 MiB, ULTRAX_BOOT)..."
-truncate -s 256M "$WORK/p1_boot.img"
-mkfs.vfat -F 32 -n ULTRAX_BOOT "$WORK/p1_boot.img" >/dev/null
-mmd -i "$WORK/p1_boot.img" ::/extlinux
-mcopy -i "$WORK/p1_boot.img" "$WORK/boot_files/KERNEL" ::/KERNEL
-mcopy -i "$WORK/p1_boot.img" "$WORK/boot_files/rk3326-evb-lp3-v12-linux.dtb" ::/rk3326-evb-lp3-v12-linux.dtb
-mcopy -i "$WORK/p1_boot.img" "$BOARD_DIR/boot.ini" ::/boot.ini
-mcopy -i "$WORK/p1_boot.img" "$BOARD_DIR/extlinux.conf" ::/extlinux/extlinux.conf
-mcopy -i "$WORK/p1_boot.img" "$BOARD_DIR/extlinux.conf" ::/extlinux/rk3326-evb-lp3-v12-linux.dtb.conf
-fsck.vfat -n "$WORK/p1_boot.img" >/dev/null
+sed -e "s/__ROOT_PARTUUID__/${DISK_ID_HEX}-02/g" \
+    -e "s/__BOOT_PARTUUID__/${DISK_ID_HEX}-01/g" \
+    "$BOARD_DIR/extlinux.conf" > "$WORK/extlinux.conf"
+mcopy -i "$WORK/p1.img" "$WORK/extlinux.conf" ::/extlinux/extlinux.conf
+mcopy -i "$WORK/p1.img" "$WORK/extlinux.conf" ::/extlinux/rk3326-evb-lp3-v12-linux.dtb.conf
+fsck.vfat -n "$WORK/p1.img" >/dev/null
 
-echo "[5/7] Building P2 ext4 root partition (2048 MiB, ULTRAX_ROOT)..."
-mkfs.ext4 -q -F -L ULTRAX_ROOT -E root_owner=0:0 -d "$WORK/rootfs_stage" "$WORK/p2_root.img" 2048M
-e2fsck -fn "$WORK/p2_root.img" >/dev/null
+truncate -s 256M "$WORK/p3.img"
+mke2fs -t ext4 -L ULTRAX_DATA -d "$WORK/data_stage" -q "$WORK/p3.img"
+e2fsck -fn "$WORK/p3.img" >/dev/null
 
-echo "[6/7] Building P3 ext4 isolated data partition (256 MiB, ULTRAX_DATA)..."
-mkfs.ext4 -q -F -L ULTRAX_DATA -E root_owner=0:0 -d "$WORK/data_stage" "$WORK/p3_data.img" 256M
-e2fsck -fn "$WORK/p3_data.img" >/dev/null
-
-echo "[7/7] Assembling final 2576 MiB MBR microSD image & verifying bootloader preservation..."
+echo "[8/8] Assembling 3-partition MBR image with deterministic disk ID 0x${DISK_ID_HEX}..."
 mkdir -p "$(dirname "$OUT_IMG")"
-rm -f "$OUT_IMG" "$OUT_IMG.sha256"
 truncate -s 2577M "$OUT_IMG"
-dd if="$STOCK_BACKUP/boot16m.bin" of="$OUT_IMG" bs=1M conv=notrunc status=none
-parted -s "$OUT_IMG" \
-  mklabel msdos \
-  mkpart primary fat32 16MiB 272MiB \
-  set 1 boot on \
-  mkpart primary ext4 272MiB 2320MiB \
-  mkpart primary ext4 2320MiB 2576MiB
+parted -s "$OUT_IMG" mklabel msdos
+parted -s "$OUT_IMG" mkpart primary fat32 16MiB 272MiB
+parted -s "$OUT_IMG" set 1 boot on
+parted -s "$OUT_IMG" mkpart primary ext4 272MiB 2320MiB
+parted -s "$OUT_IMG" mkpart primary ext4 2320MiB 2576MiB
 
-# Verify Rockchip SPL/TPL/U-Boot (sectors 64..32767) untouched by MBR table write
-BOOT_SRC_HASH="$(dd if="$STOCK_BACKUP/boot16m.bin" bs=512 skip=64 count=32704 status=none | sha256sum | awk '{print $1}')"
-BOOT_IMG_HASH="$(dd if="$OUT_IMG" bs=512 skip=64 count=32704 status=none | sha256sum | awk '{print $1}')"
-if [ "$BOOT_SRC_HASH" != "$BOOT_IMG_HASH" ]; then
-  echo "ERROR: Bootloader sectors 64..32767 corrupted during MBR write!" >&2
-  exit 1
+python3 - "$OUT_IMG" "$DISK_ID_HEX" << "PYEOF"
+import struct, sys
+p, hx = sys.argv[1], sys.argv[2]
+val = int(hx, 16)
+with open(p, "r+b") as f:
+    f.seek(0x1B8)
+    f.write(struct.pack("<I", val))
+PYEOF
+
+dd if="$STOCK_BACKUP/boot16m.bin" of="$OUT_IMG" bs=512 skip=64 seek=64 count=32704 conv=notrunc status=none
+dd if="$WORK/p1.img" of="$OUT_IMG" bs=1M seek=16 conv=notrunc status=none
+dd if="$WORK/p2.img" of="$OUT_IMG" bs=1M seek=272 conv=notrunc status=none
+dd if="$WORK/p3.img" of="$OUT_IMG" bs=1M seek=2320 conv=notrunc status=none
+
+if [ -n "$CHOWN_UID" ]; then
+  chown "$CHOWN_UID" "$OUT_IMG"
 fi
 
-dd if="$WORK/p1_boot.img" of="$OUT_IMG" bs=1M seek=16 conv=notrunc status=none
-dd if="$WORK/p2_root.img" of="$OUT_IMG" bs=1M seek=272 conv=notrunc status=none
-dd if="$WORK/p3_data.img" of="$OUT_IMG" bs=1M seek=2320 conv=notrunc status=none
-
-(cd "$(dirname "$OUT_IMG")" && sha256sum "$(basename "$OUT_IMG")" > "$(basename "$OUT_IMG").sha256")
-if [ -n "$CHOWN_UID" ] && [ "$(id -u)" -eq 0 ]; then
-  chown "$CHOWN_UID" "$OUT_IMG" "$OUT_IMG.sha256"
-fi
-echo "BUILD_SBC_IMAGE_OK: $OUT_IMG ($(du -h "$OUT_IMG" | awk '{print $1}'))"
-cat "$OUT_IMG.sha256"
+SHA="$(sha256sum "$OUT_IMG" | awk '{print $1}')"
+echo "$SHA  $(basename "$OUT_IMG")" > "${OUT_IMG}.sha256"
+echo "BUILD_SBC_IMAGE: PASS ($OUT_IMG, SHA-256=$SHA, PARTUUID=${DISK_ID_HEX}-02)"

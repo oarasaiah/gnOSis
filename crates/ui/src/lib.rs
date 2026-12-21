@@ -814,7 +814,24 @@ impl Framebuffer {
                 ultrax_render::LayoutBlock::Svg { raw_xml } => {
                     let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
                     let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
-                    if let Ok((iw, ih, rgba)) = ultrax_render::rasterize_svg_bounded(raw_xml, target_w, target_h) {
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for &b in raw_xml.as_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    let svg_key = format!("svg:{h:016x}:{}:{target_w}x{target_h}", palette.mode == theme::ThemeMode::Dark);
+                    let decoded_svg = if let Some(cached) = media_cache.get(&svg_key) {
+                        Ok(cached.clone())
+                    } else {
+                        match ultrax_render::rasterize_svg_bounded(raw_xml, target_w, target_h) {
+                            Ok(img) => {
+                                media_cache.insert(svg_key, img.2.len(), img.clone());
+                                Ok(img)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    if let Ok((iw, ih, rgba)) = decoded_svg {
                         let cx = if (iw as i32) < (max_w as i32) {
                             pad_x + ((max_w as i32 - iw as i32) / 2)
                         } else {

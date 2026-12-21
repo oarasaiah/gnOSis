@@ -1,0 +1,28 @@
+id: EXP-000047
+date: 2026-12-21
+title: Independent audit remediation — review integrity, Option A initrd, USB-C gadget & metadata-preserving ARM64 image
+requirement_ids:
+  - R01
+  - R06
+  - R08
+  - R11
+  - R14
+  - R23
+  - R24
+status: verified
+summary: >
+  Resolved all BLOCKER, FAIL, HIGH, MEDIUM, and WARN findings from the independent zero-context
+  audit of commit b089488: blocked off-screen grading, decoupled committed reviews from clock
+  checkpoint warnings, added offline clock recovery UI, added pure-Rust JPEG fallback, fixed
+  E2E corpus media caching (10/10 PASS on x86-64 and ARM64 1024M/768M VMs), implemented Option A
+  external INITRD (rdinit=/ultrax-init) with static ARM64 busybox and wired USB-C Gadget telemetry
+  (DTB dr_mode=peripheral + configfs ACM/RNDIS), and rewrote build_sbc_image.sh to preserve 100%
+  of Debian P2 UID/GID/setuid/sticky metadata while injecting 21 verified Bookworm ARM64 .deb packages.
+metrics:
+  workspace_unit_tests: "41/41 PASS (0 warnings)"
+  native_e2e_corpus: "10/10 PASS (pss_kib=23944, items=5, hits=1)"
+  arm64_vm_1024m_e2e: "10/10 PASS (CORPUS_RC=0)"
+  arm64_vm_768m_e2e: "10/10 PASS (pss_kib=22206, CORPUS_RC=0)"
+  soak_10k_interval60: "p50=2.631ms, p95=5.009ms, pss=18.5MiB"
+  arm64_abi: "GLIBC_2.35, AArch64, zero desktop GUI deps"
+  sbc_image_verify: "VERIFY_SBC_IMAGE: ALL PASS (PARTUUID=55583336-02)"

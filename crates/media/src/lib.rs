@@ -946,10 +946,18 @@ pub fn decode_file_bounded_rgba(
     };
     hdr.truncate(n);
     match sniff_magic(&hdr) {
-        MediaFormat::Jpeg => {
-            let (img, _metrics) = decode_jpeg_file_djpeg(path, max_w, max_h, 10_000)?;
-            Ok(img)
-        }
+        MediaFormat::Jpeg => match decode_jpeg_file_djpeg(path, max_w, max_h, 10_000) {
+            Ok((img, _metrics)) => Ok(img),
+            Err(djpeg_err) => {
+                let meta = std::fs::metadata(path).map_err(|e| format!("jpeg metadata: {e} (after {djpeg_err})"))?;
+                if meta.len() > 32 * 1024 * 1024 {
+                    return Err(format!("jpeg too large for pure-Rust fallback ({} bytes): {djpeg_err}", meta.len()));
+                }
+                let bytes = std::fs::read(path).map_err(|e| format!("read jpeg fallback: {e}"))?;
+                decode_bounded_rgba(&bytes, max_w, max_h)
+                    .map_err(|e| format!("jpeg fallback failed: {e} (djpeg: {djpeg_err})"))
+            }
+        },
         MediaFormat::Png => {
             let bytes = std::fs::read(path).map_err(|e| format!("read png: {e}"))?;
             match decode_png_streaming_bounded(&bytes, max_w, max_h) {

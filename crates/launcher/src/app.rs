@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ultrax_anki_adapter::{
-    DeckId, DeckRow, DueCounts, PresentedCard, StudentStats, StudyBackend, StudyClock, StudyGrade,
+    CardId, DeckId, DeckRow, DueCounts, PresentedCard, StudentStats, StudyBackend, StudyClock,
+    StudyGrade,
 };
 use ultrax_platform::{LinuxPlatform, Platform};
 use ultrax_shared_study::BoundedByteCache;
@@ -49,6 +50,7 @@ pub enum Overlay {
     FlagPicker,
     QuickSwitcher,
     QuickControls,
+    ClockRecovery,
 }
 
 #[allow(dead_code)]
@@ -84,6 +86,7 @@ pub enum AppAction {
     AdjustBrightness(i32),
     AdjustVolume(i32),
     ToggleWifi,
+    RecoverClock(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +133,8 @@ pub struct StudyApp {
     pub volume_pct: u8,
     pub wifi_enabled: bool,
     pub current_card: Option<PresentedCard>,
+    pub presented_card_id: Option<CardId>,
+    pub clock_recovery_unix: i64,
     pub cached_due: DueCounts,
     pub cached_stats: StudentStats,
     pub cached_doc: Option<ultrax_render::LayoutDocument>,
@@ -202,8 +207,10 @@ impl StudyApp {
             overlay_idx: 0,
             brightness_pct: 65,
             volume_pct: 45,
-            wifi_enabled: true,
+            wifi_enabled: false,
             current_card,
+            presented_card_id: None,
+            clock_recovery_unix: 1_770_000_000,
             cached_due,
             cached_stats,
             cached_doc: None,
@@ -245,6 +252,7 @@ impl StudyApp {
         self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
         self.cached_stats = self.backend.student_stats(self.clock.wall_unix_secs());
         self.revealed = false;
+        self.presented_card_id = None;
         self.scroll_y = 0;
         self.pan_x = 0;
         self.zoom = 1.0;
@@ -301,6 +309,8 @@ impl StudyApp {
             }
             AppAction::AdjustBrightness(d) => {
                 self.brightness_pct = (self.brightness_pct as i32 + d).clamp(5, 100) as u8;
+                let _ = ultrax_platform::power::SysfsPowerControl::system_default()
+                    .set_backlight_pct(self.brightness_pct);
                 Ok(format!("Brightness {}%", self.brightness_pct))
             }
             AppAction::AdjustVolume(d) => {
@@ -309,8 +319,19 @@ impl StudyApp {
             }
             AppAction::ToggleWifi => {
                 self.wifi_enabled = !self.wifi_enabled;
+                let _ = ultrax_platform::power::SysfsPowerControl::system_default()
+                    .set_wifi_soft_block(!self.wifi_enabled);
                 Ok(if self.wifi_enabled { "Wi-Fi on".into() } else { "Offline".into() })
             }
+            AppAction::RecoverClock(ts) => match self.backend.recover_clock_manual(ts, self.clock.mono_secs()) {
+                Ok(()) => {
+                    self.clock_recovery_unix = ts;
+                    self.overlay = Overlay::None;
+                    self.toast = Some("Offline clock recovered".into());
+                    Ok(format!("Clock recovered to unix={ts}"))
+                }
+                Err(e) => Err(e),
+            },
             AppAction::Back => {
                 if self.overlay != Overlay::None {
                     self.overlay = if self.overlay == Overlay::FlagPicker {
@@ -320,6 +341,11 @@ impl StudyApp {
                     };
                     Ok("Closed overlay".into())
                 } else {
+                    if self.activity == Activity::AnkiReview {
+                        self.revealed = false;
+                        self.presented_card_id = None;
+                        self.rebuild_cached_doc();
+                    }
                     self.activity = match self.activity {
                         Activity::PowerHud => Activity::Settings,
                         Activity::AnkiReview => Activity::DeckSelect,
@@ -331,6 +357,11 @@ impl StudyApp {
             }
             AppAction::SwitchActivity(act) => {
                 self.overlay = Overlay::None;
+                if self.activity == Activity::AnkiReview && act != Activity::AnkiReview {
+                    self.revealed = false;
+                    self.presented_card_id = None;
+                    self.rebuild_cached_doc();
+                }
                 self.activity = act;
                 match act {
                     Activity::PowerHud => self.last_telemetry = sample_system_telemetry(),
@@ -378,6 +409,7 @@ impl StudyApp {
             Overlay::FlagPicker => 8,
             Overlay::QuickSwitcher => 5,
             Overlay::QuickControls => 4,
+            Overlay::ClockRecovery => 2,
             Overlay::None => 0,
         };
         match action {
@@ -391,9 +423,19 @@ impl StudyApp {
                 }
                 Ok("Nav down".into())
             }
+            AppAction::NavLeft if self.overlay == Overlay::ClockRecovery => {
+                self.clock_recovery_unix = (self.clock_recovery_unix - 3600).max(1_735_689_600);
+                Ok(format!("Clock target unix={}", self.clock_recovery_unix))
+            }
+            AppAction::NavRight if self.overlay == Overlay::ClockRecovery => {
+                self.clock_recovery_unix += 3600;
+                Ok(format!("Clock target unix={}", self.clock_recovery_unix))
+            }
             AppAction::NavLeft if self.overlay == Overlay::QuickControls => match self.overlay_idx {
                 0 => {
                     self.brightness_pct = self.brightness_pct.saturating_sub(5).max(5);
+                    let _ = ultrax_platform::power::SysfsPowerControl::system_default()
+                        .set_backlight_pct(self.brightness_pct);
                     Ok(format!("Brightness {}%", self.brightness_pct))
                 }
                 1 => {
@@ -413,6 +455,8 @@ impl StudyApp {
             AppAction::NavRight if self.overlay == Overlay::QuickControls => match self.overlay_idx {
                 0 => {
                     self.brightness_pct = (self.brightness_pct + 5).min(100);
+                    let _ = ultrax_platform::power::SysfsPowerControl::system_default()
+                        .set_backlight_pct(self.brightness_pct);
                     Ok(format!("Brightness {}%", self.brightness_pct))
                 }
                 1 => {
@@ -492,6 +536,13 @@ impl StudyApp {
                         Ok("Closed quick controls".into())
                     }
                 },
+                Overlay::ClockRecovery => {
+                    let ts = self.clock_recovery_unix;
+                    self.backend.recover_clock_manual(ts, self.clock.mono_secs())?;
+                    self.overlay = Overlay::None;
+                    self.toast = Some("Offline clock recovered".into());
+                    Ok(format!("Clock recovered to unix={ts}"))
+                }
                 Overlay::None => Ok("".into()),
             },
             _ => {
@@ -671,17 +722,42 @@ impl StudyApp {
             },
             AppAction::Reveal => self.handle_reveal_inner(),
             AppAction::Grade(g) => {
+                if self.activity != Activity::AnkiReview || self.overlay != Overlay::None {
+                    return Err("Grading is only allowed while actively reviewing a card".into());
+                }
                 if !self.revealed {
-                    Err("Reveal answer before grading".into())
-                } else if let Some(card) = self.current_card.clone() {
-                    let ms = self.review_start.elapsed().as_millis().clamp(100, 600_000) as u32;
-                    let cid = self
-                        .backend
-                        .grade_presented_card(&card, g, ms, self.clock.as_ref())?;
-                    self.refresh_current_card()?;
-                    Ok(format!("Graded card #{} ({g:?})", cid.0))
-                } else {
-                    Err("No active card to grade".into())
+                    return Err("Reveal answer before grading".into());
+                }
+                let Some(card) = self.current_card.clone() else {
+                    return Err("No active card to grade".into());
+                };
+                if self.presented_card_id != Some(card.card_id) {
+                    return Err("Presented card identity mismatch; reveal again".into());
+                }
+                let ms = self.review_start.elapsed().as_millis().clamp(100, 600_000) as u32;
+                match self
+                    .backend
+                    .grade_presented_card(&card, g, ms, self.clock.as_ref())
+                {
+                    Ok(outcome) => {
+                        self.refresh_current_card()?;
+                        if let Some(w) = outcome.checkpoint_warning {
+                            self.toast = Some(format!("Review saved (warning: {w})"));
+                            Ok(format!(
+                                "Graded card #{} ({g:?}) — warning: {w}",
+                                outcome.card_id.0
+                            ))
+                        } else {
+                            Ok(format!("Graded card #{} ({g:?})", outcome.card_id.0))
+                        }
+                    }
+                    Err(e) => {
+                        if e.contains("untrusted offline clock") {
+                            self.overlay = Overlay::ClockRecovery;
+                            self.overlay_idx = 0;
+                        }
+                        Err(e)
+                    }
                 }
             }
             AppAction::Undo => match self.backend.undo() {
@@ -789,10 +865,14 @@ impl StudyApp {
     }
 
     fn handle_reveal_inner(&mut self) -> Result<String, String> {
-        if self.current_card.is_none() {
-            return Err("No active card to reveal".into());
+        if self.activity != Activity::AnkiReview || self.overlay != Overlay::None {
+            return Err("Cannot reveal outside active card review".into());
         }
+        let Some(card) = &self.current_card else {
+            return Err("No active card to reveal".into());
+        };
         self.revealed = true;
+        self.presented_card_id = Some(card.card_id);
         self.scroll_y = 0;
         self.rebuild_cached_doc();
         Ok("Answer revealed".into())
@@ -809,8 +889,10 @@ impl StudyApp {
             &mut self.fb, 48, 16, 160.0, meta.px, meta.line_h, 400, false, TextAlign::Left,
             &time_s, pal.text_secondary, 0, 56,
         );
-        let batt = self.last_telemetry.battery_capacity_pct.unwrap_or(78);
-        let batt_s = format!("{batt}%");
+        let batt_s = match self.last_telemetry.battery_capacity_pct {
+            Some(batt) => format!("{batt}%"),
+            None => "--".to_string(),
+        };
         let right_x = w.saturating_sub(48) as i32;
         self.fb.draw_icon(&mut self.icon_cache, "battery", right_x - 24, 16, 24, Some(pal.text_secondary));
         let _ = self.tt.draw_text_styled(
@@ -1036,14 +1118,14 @@ impl StudyApp {
             let cols = [
                 (st.reviews_today.to_string(), "Reviews"),
                 (format!("{} min", st.study_mins_today), "Study time"),
-                (format!("{}%", st.retention_pct), "Retention"),
+                (st.retention_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into()), "Retention"),
             ];
             for (i, (val, cap)) in cols.iter().enumerate() {
                 let cx = 112 + (i as i32) * 268;
                 let _ = self.tt.draw_text_styled(&mut self.fb, cx, 360, 240.0, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Center, val, pal.text_primary, 0, h as i32);
                 let _ = self.tt.draw_text_styled(&mut self.fb, cx, 420, 240.0, mt.px, mt.line_h, 400, false, TextAlign::Center, cap, pal.text_secondary, 0, h as i32);
             }
-            let btn = DirtyRect { x: (w - 280) / 2, y: 520, w: 280, h: 64 };
+            let btn = DirtyRect { x: w.saturating_sub(280) / 2, y: 520, w: 280.min(w), h: 64 };
             self.draw_focus_box(btn, RADIUS_MD, true, pal.focus_fill, pal);
             let _ = self.tt.draw_text_styled(
                 &mut self.fb, btn.x as i32, btn.y as i32 + 16, btn.w as f32, lb.px, lb.line_h, 600, false,
@@ -1061,7 +1143,7 @@ impl StudyApp {
                 short_deck, pal.text_secondary, 0, 44,
             );
             // Right-aligned New · Learn · Review counts
-            let rx = (w - 36) as i32;
+            let rx = w.saturating_sub(36) as i32;
             let r_s = self.cached_due.review_count.to_string();
             let l_s = self.cached_due.learning_count.to_string();
             let n_s = self.cached_due.new_count.to_string();
@@ -1161,13 +1243,17 @@ impl StudyApp {
         let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
 
         let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Study stats", pal.text_primary, 0, h as i32);
-        let _ = self.tt.draw_text_styled(&mut self.fb, (w - 320) as i32, 72, 272.0, mt.px, mt.line_h, 400, false, TextAlign::Right, "All decks · Today", pal.text_secondary, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, w.saturating_sub(320) as i32, 72, 272.0, mt.px, mt.line_h, 400, false, TextAlign::Right, "All decks · Today", pal.text_secondary, 0, h as i32);
 
         let st = &self.cached_stats;
+        let ret_s = match st.retention_pct {
+            Some(p) => format!("{p}%"),
+            None => "--".to_string(),
+        };
         let metrics = [
             (st.reviews_today.to_string(), "Reviews"),
             (format!("{} min", st.study_mins_today), "Study time"),
-            (format!("{}%", st.retention_pct), "Retention"),
+            (ret_s, "Retention"),
         ];
         for (i, (val, cap)) in metrics.iter().enumerate() {
             let x = 48 + (i as i32) * 312;
@@ -1235,7 +1321,7 @@ impl StudyApp {
             ("wifi", "Network", if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() }),
             ("sync", "Anki sync", "Local ready".into()),
             ("pulse", "Power & diagnostics", "View >".into()),
-            ("download", "Software updates", "A/B slot healthy".into()),
+            ("download", "Software updates", "Slot A active (OTA unverified)".into()),
         ];
         let mut y = 148u32;
         for (i, (ic, name, val)) in rows.iter().enumerate() {
@@ -1407,6 +1493,15 @@ impl StudyApp {
                     let _ = self.tt.draw_text_styled(&mut self.fb, (px + 36) as i32, ly, 310.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, left_ref[i], pal.text_secondary, 0, h as i32);
                     let _ = self.tt.draw_text_styled(&mut self.fb, (px + 390) as i32, ly, 330.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, right_ref[i], pal.text_secondary, 0, h as i32);
                 }
+            }
+            Overlay::ClockRecovery => {
+                let bx = w.saturating_sub(520) / 2;
+                let by = h.saturating_sub(240) / 2;
+                let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+                self.fb.fill_rounded_rect(DirtyRect { x: bx, y: by, w: 520.min(w), h: 240.min(h) }, RADIUS_LG, pal.bg_elevated);
+                let _ = self.tt.draw_text_styled(&mut self.fb, bx as i32 + 28, by as i32 + 24, 464.0, lb.px, lb.line_h, 600, false, TextAlign::Left, "Offline clock recovery required", pal.text_primary, 0, h as i32);
+                let msg = format!("Target UNIX time: {} (Left/Right: +-1h, Confirm: Apply)", self.clock_recovery_unix);
+                let _ = self.tt.draw_text_styled(&mut self.fb, bx as i32 + 28, by as i32 + 96, 464.0, mt.px, mt.line_h, 400, false, TextAlign::Left, &msg, pal.text_secondary, 0, h as i32);
             }
             Overlay::None => {}
         }

@@ -1,5 +1,6 @@
 //! Shared bounded-memory cache and study-module interfaces (R06, R14, R25).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 /// Strict byte-budget FIFO/LRU cache preventing unbounded RAM growth across study modules.
@@ -7,6 +8,7 @@ pub struct BoundedByteCache<V> {
     max_bytes: usize,
     used_bytes: usize,
     entries: VecDeque<(String, usize, V)>,
+    hits: Cell<u64>,
 }
 
 impl<V> BoundedByteCache<V> {
@@ -15,6 +17,7 @@ impl<V> BoundedByteCache<V> {
             max_bytes,
             used_bytes: 0,
             entries: VecDeque::new(),
+            hits: Cell::new(0),
         }
     }
 
@@ -35,11 +38,19 @@ impl<V> BoundedByteCache<V> {
     }
 
     pub fn get(&self, key: &str) -> Option<&V> {
-        self.entries
+        let res = self.entries
             .iter()
             .rev()
             .find(|(k, _, _)| k == key)
-            .map(|(_, _, v)| v)
+            .map(|(_, _, v)| v);
+        if res.is_some() {
+            self.hits.set(self.hits.get().saturating_add(1));
+        }
+        res
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.get()
     }
 
     pub fn clear(&mut self) {

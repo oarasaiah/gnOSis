@@ -1,24 +1,31 @@
-# Third-Party Notices & License Attribution
+# Third-Party Notices & Dependency License Inventory
 
-This project (`r36-ultra-x-study-os`) is licensed under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)**; see [`LICENSE`](LICENSE).
+## Project License
+- **Primary Workspace License**: `AGPL-3.0-or-later` (required by direct linking with official Anki `26.11` `rslib`).
+- **Upstream Anki Backend**: Pinned at tag `26.11` (`3bd448040c3dd432134fa2e0284dd9a703b0b726`, AGPL-3.0-or-later, NOT vendored in this repository).
 
-## Ownership & Component Boundaries
-1. **Original Project Source (`crates/`, `scripts/`, `infra/`, `docs/`, `ledger/`, `handoff/`)**: Authored for `r36-ultra-x-study-os` and released under AGPL-3.0-or-later.
-2. **Upstream Anki `26.11` Rust Backend (`rslib`, NOT vendored in this repository)**: Pinned at commit `3bd44804` (`anki` tag `26.11`) with i18n submodules `ftl/core-repo` (`63a316b9`) and `ftl/qt-repo` (`5f3558da`). Licensed under **AGPL-3.0-or-later** (with BSD-3-Clause portions per Anki `LICENSE` / `CONTRIBUTORS`).
-3. **Rust Crate Dependency Audit (`aarch64-unknown-linux-gnu`, `Cargo.lock`)**:
-   - Audited via `cargo metadata --locked --filter-platform aarch64-unknown-linux-gnu`: **0 unspecified or AGPL-3.0-incompatible crates**.
-   - Distribution: `MIT OR Apache-2.0` (229), `MIT` (78), `Unicode-3.0` (18), `Apache-2.0` (7), `Unlicense/MIT` (7), `Zlib` (4), `BSD-3-Clause` (4), `Apache-2.0 OR ISC OR MIT` (4), `MPL-2.0` (3), plus compatible BSD-2-Clause, ISC, 0BSD, CC0-1.0, LGPL-3.0-or-later, CDLA-Permissive-2.0, and dual-licensed crates.
-   - Notable crates: `cosmic-text` (MIT OR Apache-2.0), `ring` (ISC / MIT / OpenSSL-style), `image` / `png` / `zune-jpeg` (MIT OR Apache-2.0).
-4. **DejaVu Fonts (`DejaVuSans.ttf`)**:
-   - Not vendored in this repository; loaded from system/firmware font paths.
-   - Licensed under the **Bitstream Vera Fonts License**, **Arev Fonts License**, and **Public Domain** (freely redistributable with copyright/license notice when packaged into future firmware images).
-5. **`libjpeg-turbo` (`djpeg`, `jpegtran`, `libturbojpeg.so.0`)**:
-   - Runtime system/container dependency (not vendored).
-   - Licensed under **IJG License**, **Modified (3-clause) BSD License**, and **zlib License**.
-6. **Hardware Device Tree References (`arkos4clone` commit `e00ef420`)**:
-   - Referenced externally for static DTB inspection (`rk3326-r36ultrax-linux.dtb`, Linux kernel **GPL-2.0**).
-   - **Zero proprietary firmware blobs, stock SD images, or personal study decks are committed to this repository.**
-7. **Atkinson Hyperlegible Next (`assets/fonts/atkinson-hyperlegible-next/*.ttf`, v2.001)**:
-   - Copyright (c) 2020, 2024 Braille Institute of America, Inc., a 501(c)(3) Charitable Organization.
-   - Provided by Braille Institute of America, Inc. for use, **without derivatives or alteration**, to the public free of charge for all non-commercial and commercial work (`https://www.BrailleInstitute.org/`).
-   - Bundled as unmodified static TTF files (`Regular`, `RegularItalic`, `SemiBold`, `Bold`) distinct from the AGPL-3.0-or-later project source code.
+## Locked ARM64 Crate Dependency Summary (440 packages)
+Generated directly from `cargo metadata --locked --format-version 1 --filter-platform aarch64-unknown-linux-gnu` (0 packages missing license metadata):
+
+| Raw SPDX License Expression | Package Count |
+|---|---|
+| `MIT OR Apache-2.0` | 188 |
+| `MIT` | 91 |
+| `Apache-2.0 OR MIT` | 26 |
+| `MIT/Apache-2.0` | 26 |
+| `AGPL-3.0-or-later` | 18 |
+| `Unicode-3.0` | 18 |
+| `Apache-2.0` | 7 |
+| `MPL-2.0` | 6 |
+| `BSD-3-Clause` | 6 |
+| `MIT OR Apache-2.0 OR Zlib` | 5 |
+| `Unlicense/MIT` | 4 |
+| `Zlib` | 4 |
+
+## Bundled Typography & Icons
+- **Atkinson Hyperlegible Next v2.001** (`assets/fonts/atkinson-hyperlegible-next/*.ttf`): Copyright Braille Institute of America, Inc. Redistributed **unmodified** in accordance with the Braille Institute Font License (free commercial and non-commercial use without alteration or derivative font creation).
+- **System Fallback Font**: `DejaVuSans.ttf` (Bitstream Vera / Arev permissive license), loaded from the target Linux system for extended Greek/math/Unicode coverage.
+- **StudyOS Icons** (`assets/icons/*.svg`): 42 original project-owned 24x24 stroke SVG icons.
+
+## Runtime Linux Packages (Not Committed to Git)
+Bootable SBC images inject official Debian 12 (Bookworm) `arm64` packages at image-build time (`busybox-static`, `libjpeg-turbo-progs`, `alsa-utils`, `wpasupplicant`, `iw`, `dosfstools`, `dropbear-bin`, and their shared libraries) under their respective upstream Debian licenses.

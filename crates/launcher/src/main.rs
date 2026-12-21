@@ -359,10 +359,14 @@ fn run_handheld(
                 StudyAction::ToggleZoom => Some(app::AppAction::ToggleZoom),
                 StudyAction::NavUp => Some(app::AppAction::NavUp),
                 StudyAction::NavDown => Some(app::AppAction::NavDown),
-                StudyAction::NavLeft => Some(app::AppAction::PanLeft),
-                StudyAction::NavRight => Some(app::AppAction::PanRight),
+                StudyAction::NavLeft => Some(app::AppAction::NavLeft),
+                StudyAction::NavRight => Some(app::AppAction::NavRight),
                 StudyAction::Menu => Some(app::AppAction::SwitchActivity(app::Activity::DeckSelect)),
-                StudyAction::Back => Some(app::AppAction::SwitchActivity(app::Activity::AnkiReview)),
+                StudyAction::Back => Some(app::AppAction::Back),
+                StudyAction::ToggleActions => Some(app::AppAction::ToggleActions),
+                StudyAction::ToggleSwitcher => Some(app::AppAction::ToggleSwitcher),
+                StudyAction::ToggleQuickControls => Some(app::AppAction::ToggleQuickControls),
+                StudyAction::ToggleTheme => Some(app::AppAction::ToggleTheme),
                 StudyAction::SwitchView(0) => Some(app::AppAction::SwitchActivity(app::Activity::AnkiReview)),
                 StudyAction::SwitchView(1) => Some(app::AppAction::SwitchActivity(app::Activity::DeckSelect)),
                 StudyAction::SwitchView(2) => Some(app::AppAction::SwitchActivity(app::Activity::Stats)),
@@ -692,13 +696,28 @@ fn run_e2e_corpus(out_dir: PathBuf) -> Result<(), String> {
     let card4_has_unsup = app.current_card.as_ref().map(|c| ultrax_render::parse_html_document(&c.question_html, &c.css, false).has_unsupported).unwrap_or(false);
     record("07_card4_unsupported_non_silent", card4_has_unsup, "verified non-silent unsupported notice on real card");
 
-    // 7b. Verify Multi-Activity Shell (DeckSelect, Stats, PowerHud, Settings) & media cache hit
+    // 7b. Verify Multi-Activity Shell (DeckSelect, Stats, PowerHud, Settings) & off-screen grade guard
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::DeckSelect));
+    let offscreen_rev = app.handle_action(app::AppAction::Reveal);
+    let offscreen_grade = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Stats));
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::PowerHud));
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Settings));
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::AnkiReview));
-    record("07b_multi_activity_shell_and_cache", app.activity == app::Activity::AnkiReview && app.media_cache.len() >= 1, &format!("media_cache_items={}", app.media_cache.len()));
+    record(
+        "07b_multi_activity_shell_and_guard",
+        app.activity == app::Activity::AnkiReview && !offscreen_rev.ok && !offscreen_grade.ok,
+        &format!("offscreen_rev_ok={} offscreen_grade_ok={}", offscreen_rev.ok, offscreen_grade.ok),
+    );
+
+    // 7c. Verify real media cache population (local PNG + inline SVG) and cache-hit reuse
+    let cache_items = app.media_cache.len();
+    let cache_hits = app.media_cache.hits();
+    record(
+        "07c_media_cache_hit_reuse",
+        cache_items >= 1 && cache_hits >= 1,
+        &format!("items={cache_items} hits={cache_hits}"),
+    );
 
     // 8. Close and RESTART StudyApp on same collection -> verify durable revlog persistence
     app.close()?;
@@ -763,4 +782,108 @@ fn run_gui_preview(col_dir: PathBuf) -> Result<(), String> {
 #[cfg(not(feature = "desktop-preview"))]
 fn run_gui_preview(_col_dir: PathBuf) -> Result<(), String> {
     Err("GUI preview requires building with `--features desktop-preview` (excluded from handheld release binaries)".into())
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_grade_is_blocked() {
+        let disp = ultrax_storage::SafeDisposableDir::create_unique("audit_offscreen").unwrap();
+        let col_dir = disp.path().join("col");
+        std::fs::create_dir_all(&col_dir).unwrap();
+        let media_dir = col_dir.join("collection.media");
+        {
+            let mut b = ultrax_anki_adapter::StudyBackend::open(
+                &col_dir.join("collection.anki2"),
+                &col_dir.join("clock.ckpt"),
+                100,
+            )
+            .unwrap();
+            b.seed_compat_corpus_deck(&media_dir).unwrap();
+            b.close(101).unwrap();
+        }
+        let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_000, 100));
+        let mut app = app::StudyApp::open(&col_dir, clock).unwrap();
+        let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::DeckSelect));
+        let rev = app.handle_action(app::AppAction::Reveal);
+        assert!(!rev.ok, "Reveal outside AnkiReview must be rejected");
+        let grd = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+        assert!(!grd.ok, "Grade outside AnkiReview must be rejected");
+        let audit = app.backend.inspect_revlog_and_cards().unwrap();
+        assert_eq!(audit.total_revlogs, 0);
+        app.close().unwrap();
+        disp.cleanup().unwrap();
+    }
+
+    #[test]
+    fn checkpoint_failure_does_not_conceal_committed_review() {
+        let disp = ultrax_storage::SafeDisposableDir::create_unique("audit_ckpt_fault").unwrap();
+        let col_dir = disp.path().join("col");
+        std::fs::create_dir_all(&col_dir).unwrap();
+        let media_dir = col_dir.join("collection.media");
+        {
+            let mut b = ultrax_anki_adapter::StudyBackend::open(
+                &col_dir.join("collection.anki2"),
+                &col_dir.join("clock.ckpt"),
+                100,
+            )
+            .unwrap();
+            b.seed_compat_corpus_deck(&media_dir).unwrap();
+            b.close(101).unwrap();
+        }
+        let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_000, 100));
+        let mut app = app::StudyApp::open(&col_dir, clock).unwrap();
+        let ckpt = col_dir.join("clock.ckpt");
+        let _ = std::fs::remove_file(&ckpt);
+        std::fs::create_dir_all(&ckpt).unwrap();
+
+        let rev = app.handle_action(app::AppAction::Reveal);
+        assert!(rev.ok);
+        let grd = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+        assert!(grd.ok, "Committed review must report ok=true with warning: {}", grd.message);
+        assert!(grd.message.contains("warning"), "Expected checkpoint warning in message: {}", grd.message);
+        assert!(!app.revealed, "Queue must advance and clear revealed state");
+        let audit = app.backend.inspect_revlog_and_cards().unwrap();
+        assert_eq!(audit.total_revlogs, 1);
+        let _ = std::fs::remove_dir_all(&ckpt);
+        app.close().unwrap();
+        disp.cleanup().unwrap();
+    }
+
+    #[test]
+    fn epoch_zero_blocks_then_manual_recovery_unblocks() {
+        let disp = ultrax_storage::SafeDisposableDir::create_unique("audit_clock_rec").unwrap();
+        let col_dir = disp.path().join("col");
+        std::fs::create_dir_all(&col_dir).unwrap();
+        let media_dir = col_dir.join("collection.media");
+        {
+            let mut b = ultrax_anki_adapter::StudyBackend::open(
+                &col_dir.join("collection.anki2"),
+                &col_dir.join("clock.ckpt"),
+                100,
+            )
+            .unwrap();
+            b.seed_compat_corpus_deck(&media_dir).unwrap();
+            b.close(101).unwrap();
+        }
+        let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(0, 100));
+        let mut app = app::StudyApp::open(&col_dir, clock).unwrap();
+        let rev = app.handle_action(app::AppAction::Reveal);
+        assert!(rev.ok);
+        let grd = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+        assert!(!grd.ok);
+        assert_eq!(app.overlay, app::Overlay::ClockRecovery);
+        assert_eq!(app.backend.inspect_revlog_and_cards().unwrap().total_revlogs, 0);
+
+        let rec = app.handle_action(app::AppAction::RecoverClock(1_770_000_000));
+        assert!(rec.ok, "Manual recovery must succeed: {}", rec.message);
+        app.clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_770_000_000, 105));
+        let grd2 = app.handle_action(app::AppAction::Grade(ultrax_anki_adapter::StudyGrade::Good));
+        assert!(grd2.ok, "Grading after recovery must succeed: {}", grd2.message);
+        assert_eq!(app.backend.inspect_revlog_and_cards().unwrap().total_revlogs, 1);
+        app.close().unwrap();
+        disp.cleanup().unwrap();
+    }
 }

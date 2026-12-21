@@ -59,7 +59,7 @@ python3 scripts/validate_ledger.py   # Must print ALL OK (R01-R27 + ADRs)
 ./infra/dev/run_dev.sh cargo test --workspace --offline
 ./infra/dev/run_dev.sh cargo check --features desktop-preview --offline
 ./infra/dev/run_dev.sh cargo build --release --offline -p ultrax-launcher
-./infra/dev/run_dev.sh /workspace/artifacts/cache/ws_target/release/ultrax-launcher --run-e2e-corpus /tmp/audit_e2e
+./infra/dev/run_dev.sh target/release/ultrax-launcher --run-e2e-corpus /tmp/audit_e2e
 ```
 **Key source files to audit for stubs, panics, unsafe blocks, or mismatched claims:**
 - `crates/anki_adapter/src/lib.rs` (FSRS `describe_next_states`, `deck_tree_rows`, `student_stats`, `grade_presented_card`)

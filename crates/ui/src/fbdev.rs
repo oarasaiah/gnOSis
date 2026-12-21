@@ -157,6 +157,8 @@ pub struct FbdevPresenter {
     file: File,
     width: u32,
     height: u32,
+    xoffset: u32,
+    yoffset: u32,
     line_length: u32,
     format: FbPixelFormat,
     row_scratch: Vec<u8>,
@@ -194,6 +196,8 @@ impl FbdevPresenter {
             file,
             width: var.xres.max(1),
             height: var.yres.max(1),
+            xoffset: var.xoffset,
+            yoffset: var.yoffset,
             line_length,
             format,
             row_scratch: Vec::with_capacity(line_length as usize),
@@ -206,6 +210,8 @@ impl FbdevPresenter {
             file,
             width,
             height,
+            xoffset: 0,
+            yoffset: 0,
             line_length,
             format,
             row_scratch: Vec::with_capacity(line_length as usize),
@@ -247,7 +253,8 @@ impl DisplayPresenter for FbdevPresenter {
             let copy_w = (rect.w as usize).min(src_w.saturating_sub(rect.x as usize));
             let src_slice = &pixels[src_start..src_start + copy_w * 4];
             convert_rgba_row(src_slice, self.format, &mut self.row_scratch);
-            let dst_offset = (row_y as u64) * (self.line_length as u64) + (rect.x as u64) * (bpp as u64);
+            let dst_offset = ((row_y as u64) + (self.yoffset as u64)) * (self.line_length as u64)
+                + ((rect.x as u64) + (self.xoffset as u64)) * (bpp as u64);
             self.file
                 .write_all_at(&self.row_scratch, dst_offset)
                 .map_err(|e| format!("fbdev write_all_at row {row_y}: {e}"))?;

@@ -1,0 +1,101 @@
+#!/bin/sh
+# UltraX Study OS Option A early userspace (rdinit=/ultrax-init).
+# Runs from external INITRD using bundled static ARM64 busybox, completely bypassing
+# any embedded stock EmuELEC /init, logs early diagnostics to P1 FAT32, mounts P2 ext4
+# by exact PARTUUID/LABEL, and switch_roots cleanly into Debian /sbin/init.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+BB=/bin/busybox
+
+$BB mkdir -p /proc /sys /dev /newroot /mnt/boot
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sysfs /sys
+$BB mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+ROOT_SPEC=""
+BOOT_SPEC=""
+for arg in $($BB cat /proc/cmdline); do
+  case "$arg" in
+    root=*) ROOT_SPEC="${arg#root=}" ;;
+    ultrax_boot=*) BOOT_SPEC="${arg#ultrax_boot=}" ;;
+  esac
+done
+
+resolve_dev() {
+  spec="$1"
+  case "$spec" in
+    /dev/*) [ -b "$spec" ] && echo "$spec" && return 0 ;;
+    PARTUUID=*)
+      want="${spec#PARTUUID=}"
+      dev="$($BB blkid | $BB grep -i "PARTUUID=\"$want\"" | $BB cut -d: -f1 | $BB head -n1)"
+      [ -n "$dev" ] && echo "$dev" && return 0
+      ;;
+    LABEL=*)
+      want="${spec#LABEL=}"
+      dev="$($BB blkid | $BB grep "LABEL=\"$want\"" | $BB cut -d: -f1 | $BB head -n1)"
+      [ -n "$dev" ] && echo "$dev" && return 0
+      ;;
+    UUID=*)
+      want="${spec#UUID=}"
+      dev="$($BB blkid | $BB grep -i "UUID=\"$want\"" | $BB cut -d: -f1 | $BB head -n1)"
+      [ -n "$dev" ] && echo "$dev" && return 0
+      ;;
+  esac
+  return 1
+}
+
+ROOT_DEV=""
+BOOT_DEV=""
+i=0
+while [ "$i" -lt 40 ]; do
+  [ -z "$ROOT_DEV" ] && [ -n "$ROOT_SPEC" ] && ROOT_DEV="$(resolve_dev "$ROOT_SPEC" || true)"
+  [ -z "$ROOT_DEV" ] && ROOT_DEV="$(resolve_dev "LABEL=ULTRAX_ROOT" || true)"
+  [ -z "$BOOT_DEV" ] && [ -n "$BOOT_SPEC" ] && BOOT_DEV="$(resolve_dev "$BOOT_SPEC" || true)"
+  [ -z "$BOOT_DEV" ] && BOOT_DEV="$(resolve_dev "LABEL=ULTRAX_BOOT" || true)"
+  [ -n "$ROOT_DEV" ] && break
+  $BB sleep 0.25 2>/dev/null || $BB sleep 1
+  i=$((i + 1))
+done
+
+write_boot_log() {
+  msg="$1"
+  if [ -n "$BOOT_DEV" ] && $BB mount -t vfat -o rw "$BOOT_DEV" /mnt/boot 2>/dev/null; then
+    {
+      echo "=== ULTRAX EARLYBOOT LOG ==="
+      $BB uname -a
+      echo "cmdline=$($BB cat /proc/cmdline)"
+      echo "root_spec=$ROOT_SPEC root_dev=$ROOT_DEV"
+      echo "boot_spec=$BOOT_SPEC boot_dev=$BOOT_DEV"
+      echo "status=$msg"
+      echo "--- blkid ---"
+      $BB blkid
+      echo "--- partitions ---"
+      $BB cat /proc/partitions
+    } > /mnt/boot/ultrax_earlyboot.log 2>&1
+    $BB sync
+    $BB umount /mnt/boot 2>/dev/null || true
+  fi
+}
+
+if [ -z "$ROOT_DEV" ]; then
+  write_boot_log "FATAL: could not resolve root device ($ROOT_SPEC)"
+  echo "ULTRAX_INIT FATAL: root device not found ($ROOT_SPEC)" >&2
+  exec $BB sh
+fi
+
+if ! $BB mount -t ext4 -o rw "$ROOT_DEV" /newroot; then
+  write_boot_log "FATAL: failed to mount $ROOT_DEV as ext4"
+  echo "ULTRAX_INIT FATAL: mount $ROOT_DEV failed" >&2
+  exec $BB sh
+fi
+
+if [ ! -e /newroot/sbin/init ] && [ ! -e /newroot/usr/lib/systemd/systemd ]; then
+  write_boot_log "FATAL: /sbin/init missing on $ROOT_DEV"
+  echo "ULTRAX_INIT FATAL: /sbin/init missing on $ROOT_DEV" >&2
+  exec $BB sh
+fi
+
+write_boot_log "OK: switching root to $ROOT_DEV (/sbin/init)"
+
+$BB umount /proc 2>/dev/null || true
+$BB umount /sys 2>/dev/null || true
+exec $BB switch_root /newroot /sbin/init

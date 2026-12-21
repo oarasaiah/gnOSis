@@ -26,6 +26,10 @@ pub enum StudyAction {
     SwitchView(u8),
     Menu,
     Back,
+    ToggleActions,
+    ToggleSwitcher,
+    ToggleQuickControls,
+    ToggleTheme,
     EmergencyExit,
 }
 
@@ -137,6 +141,10 @@ impl InputMapper {
                 "NavRight" => Some(StudyAction::NavRight),
                 "Menu" => Some(StudyAction::Menu),
                 "Back" => Some(StudyAction::Back),
+                "ToggleActions" => Some(StudyAction::ToggleActions),
+                "ToggleSwitcher" => Some(StudyAction::ToggleSwitcher),
+                "ToggleQuickControls" => Some(StudyAction::ToggleQuickControls),
+                "ToggleTheme" => Some(StudyAction::ToggleTheme),
                 "EmergencyExit" => Some(StudyAction::EmergencyExit),
                 _ => None,
             };

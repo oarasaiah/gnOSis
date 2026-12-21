@@ -34,9 +34,8 @@ pub fn write_atomic_durable(target: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&tmp_path, target)?;
 
     // Fsync parent directory to make rename durable across abrupt power loss.
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let dir = File::open(parent)?;
+    dir.sync_all()?;
     Ok(())
 }
 

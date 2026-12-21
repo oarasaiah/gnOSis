@@ -47,7 +47,7 @@ Development and cross-compilation run inside reproducible Docker containers (`in
 ./infra/dev/run_dev.sh bash scripts/check_arm64_abi.sh
 
 # Launch localhost interactive browser preview (IRL 4.5" physical-size scaler + live telemetry HUD)
-./infra/dev/run_dev.sh bash -c "/workspace/artifacts/cache/ws_target/release/ultrax-launcher --web-preview 8765 /tmp/ultrax_web_demo --seed-demo"
+./infra/dev/run_dev.sh bash -c "target/release/ultrax-launcher --web-preview 8765 /tmp/ultrax_web_demo --seed-demo"
 # Open http://127.0.0.1:8765/
 
 # Dry-run board-agnostic microSD image recipe (full build uses local stock backup + Debian ARM64 base)

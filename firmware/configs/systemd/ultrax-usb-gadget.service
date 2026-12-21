@@ -1,0 +1,11 @@
+[Unit]
+Description=UltraX Study OS Wired USB-C Gadget Telemetry (ACM + RNDIS)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ultrax-usb-gadget.sh
+
+[Install]
+WantedBy=multi-user.target

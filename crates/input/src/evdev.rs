@@ -125,9 +125,17 @@ impl EvdevMultiplexer {
         if rc == 0 {
             return Ok(Vec::new());
         }
+        const POLLERR: i16 = 0x0008;
+        const POLLHUP: i16 = 0x0010;
+        const POLLNVAL: i16 = 0x0020;
         let mut out = Vec::new();
+        let mut dead = Vec::new();
         let mut buf = [0u8; 24];
         for (i, pfd) in pfds.iter().enumerate() {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                dead.push(i);
+                continue;
+            }
             if (pfd.revents & POLLIN) != 0 {
                 loop {
                     match self.files[i].read_exact(&mut buf) {
@@ -136,9 +144,18 @@ impl EvdevMultiplexer {
                                 out.push(ev);
                             }
                         }
-                        Err(_) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            dead.push(i);
+                            break;
+                        }
                     }
                 }
+            }
+        }
+        for idx in dead.into_iter().rev() {
+            if idx < self.files.len() {
+                self.files.remove(idx);
             }
         }
         Ok(out)

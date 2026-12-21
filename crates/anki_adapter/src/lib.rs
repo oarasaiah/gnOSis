@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anki::card::CardId;
+pub use anki::card::CardId;
 use anki::collection::{Collection, CollectionBuilder};
 use anki::deckconfig::{DeckConfigId, UpdateDeckConfigsRequest};
 pub use anki::decks::DeckId;
@@ -322,10 +322,17 @@ impl StudyBackend {
     }
 
     pub fn close(mut self, mono_secs: u64) -> Result<(), String> {
-        let _ = self.clock_guard.flush_checkpoint(mono_secs);
-        self.col
+        let ckpt_res = self.clock_guard.flush_checkpoint(mono_secs);
+        let col_res = self
+            .col
             .close(None)
-            .map_err(|e| format!("collection close failed: {e:?}"))
+            .map_err(|e| format!("collection close failed: {e:?}"));
+        match (ckpt_res, col_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(ce), Ok(())) => Err(format!("clock checkpoint flush failed on close: {ce}")),
+            (Ok(()), Err(e)) => Err(e),
+            (Err(ce), Err(e)) => Err(format!("{e}; clock checkpoint flush failed: {ce}")),
+        }
     }
 }
 
@@ -432,10 +439,16 @@ pub struct DeckRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct GradeCommitOutcome {
+    pub card_id: CardId,
+    pub checkpoint_warning: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct StudentStats {
     pub reviews_today: u32,
     pub study_mins_today: u32,
-    pub retention_pct: u32,
+    pub retention_pct: Option<u32>,
     pub daily_goal: u32,
     pub upcoming_7d: [u32; 7],
     pub heatmap_112d: [u32; 112],
@@ -518,13 +531,15 @@ impl StudyBackend {
     }
 
     /// Grades the EXACT card currently displayed to the user, gated by ClockGuard + StudyClock.
+    /// Once `rslib` commits the answer to SQLite, a subsequent clock-checkpoint failure is surfaced
+    /// as `checkpoint_warning` rather than masking the already-committed review.
     pub fn grade_presented_card(
         &mut self,
         presented: &PresentedCard,
         grade: StudyGrade,
         ms_taken: u32,
         clock: &dyn StudyClock,
-    ) -> Result<CardId, String> {
+    ) -> Result<GradeCommitOutcome, String> {
         let wall_unix_secs = clock.wall_unix_secs();
         let mono_secs = clock.mono_secs();
         match self.clock_guard.evaluate(wall_unix_secs) {
@@ -554,10 +569,27 @@ impl StudyBackend {
         self.col
             .answer_card(&mut ans)
             .map_err(|e| format!("answer_card failed: {e:?}"))?;
-        self.clock_guard
+        let checkpoint_warning = match self
+            .clock_guard
             .record_trusted_checkpoint(wall_unix_secs, mono_secs)
-            .map_err(|e| format!("clock checkpoint failed: {e}"))?;
-        Ok(presented.card_id)
+        {
+            Ok(()) => None,
+            Err(e) => Some(format!("clock checkpoint failed: {e}")),
+        };
+        Ok(GradeCommitOutcome {
+            card_id: presented.card_id,
+            checkpoint_warning,
+        })
+    }
+
+    pub fn recover_clock_manual(
+        &mut self,
+        verified_wall_secs: i64,
+        mono_secs: u64,
+    ) -> Result<(), String> {
+        self.clock_guard
+            .apply_manual_or_ntp_recovery(verified_wall_secs, mono_secs)
+            .map_err(|e| format!("clock recovery failed: {e}"))
     }
 
     pub fn set_flag(&mut self, card_id: CardId, flag: u32) -> Result<(), String> {
@@ -649,7 +681,7 @@ impl StudyBackend {
             .unwrap_or((0, 0, 0));
 
         let retention_pct = if reviews_today > 0 {
-            ((pass_today as f64 / reviews_today as f64) * 100.0).round() as u32
+            Some(((pass_today as f64 / reviews_today as f64) * 100.0).round() as u32)
         } else {
             let (tot, pass): (i64, i64) = db
                 .query_row(
@@ -659,9 +691,9 @@ impl StudyBackend {
                 )
                 .unwrap_or((0, 0));
             if tot > 0 {
-                ((pass as f64 / tot as f64) * 100.0).round() as u32
+                Some(((pass as f64 / tot as f64) * 100.0).round() as u32)
             } else {
-                100
+                None
             }
         };
 
@@ -717,7 +749,16 @@ impl StudyBackend {
     /// and an adversarial remote-script card. Never called automatically by `open()`.
     pub fn seed_compat_corpus_deck(&mut self, media_dir: &Path) -> Result<DeckId, String> {
         fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
-        // Write a tiny valid 4x4 PNG into collection.media/
+        // Write a valid local PNG into collection.media/ so local image decoding & caching are exercised end-to-end.
+        const CORPUS_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x16, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x30, 0x67, 0x60, 0x60, 0xF8, 0xCF, 0xC0, 0xC0, 0xC0, 0xC4, 0xC0, 0xC0,
+            0x00, 0x00, 0x00, 0xA2, 0xC0, 0x04, 0x89, 0x86, 0x73, 0xE2, 0xCE, 0x00, 0x00, 0x00,
+            0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(media_dir.join("corpus_diagram.png"), CORPUS_PNG).map_err(|e| e.to_string())?;
         let deck = self
             .col
             .get_or_create_normal_deck("UltraX::CompatCorpus")
@@ -731,7 +772,7 @@ impl StudyBackend {
 
         let cards: &[(&str, &str)] = &[
             (
-                "<h2>Card 1: Nested HTML &amp; CSS + Table</h2><div style=\"color:#7cc4ff;font-size:20px;\">Which beta-blocker is <b>Beta-1 selective</b>?</div><table><tr><th>Drug</th><th>Receptor</th><th>Caution</th></tr><tr><td>Metoprolol</td><td>Beta-1</td><td>AV block</td></tr><tr><td>Propranolol</td><td>Beta-1/2</td><td>Asthma</td></tr></table>",
+                "<h2>Card 1: Nested HTML &amp; CSS + Table</h2><div style=\"color:#7cc4ff;font-size:20px;\">Which beta-blocker is <b>Beta-1 selective</b>?</div><img src=\"corpus_diagram.png\" /><table><tr><th>Drug</th><th>Receptor</th><th>Caution</th></tr><tr><td>Metoprolol</td><td>Beta-1</td><td>AV block</td></tr><tr><td>Propranolol</td><td>Beta-1/2</td><td>Asthma</td></tr></table>",
                 "<div style=\"color:#78eb9a;font-size:22px;\"><b>Metoprolol</b> (Beta-1 selective)</div><ul><li>Decreases SA/AV nodal conduction</li><li>Spares Beta-2 bronchodilation at low doses</li></ul>",
             ),
             (
