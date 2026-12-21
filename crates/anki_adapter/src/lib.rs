@@ -630,9 +630,18 @@ impl StudyBackend {
     }
 
     pub fn deck_tree_rows(&mut self) -> Result<Vec<DeckRow>, String> {
+        self.deck_tree_rows_at(anki::timestamp::TimestampSecs::now().0)
+    }
+
+    pub fn deck_tree_rows_at(&mut self, now_unix_secs: i64) -> Result<Vec<DeckRow>, String> {
+        let ts = if now_unix_secs > 0 {
+            anki::timestamp::TimestampSecs(now_unix_secs)
+        } else {
+            anki::timestamp::TimestampSecs::now()
+        };
         let tree = self
             .col
-            .deck_tree(None)
+            .deck_tree(Some(ts))
             .map_err(|e| format!("deck_tree failed: {e:?}"))?;
         let mut out = Vec::new();
         fn walk(
@@ -675,6 +684,85 @@ impl StudyBackend {
             )
             .map_err(|e| format!("set_deck_collapsed failed: {e:?}"))?;
         Ok(())
+    }
+
+    /// Resets (forgets) all cards in `deck_id` and its subdecks back to New,
+    /// matching Desktop Anki's Forget action (clears FSRS memory, intervals, reps, lapses)
+    /// and clears today's studied counters on affected and ancestor decks so limits start fresh.
+    pub fn reset_deck_progress(&mut self, deck_id: DeckId) -> Result<usize, String> {
+        let target_and_children = self
+            .col
+            .get_deck_and_child_names(deck_id)
+            .map_err(|e| format!("get_deck_and_child_names failed: {e:?}"))?;
+        let mut target_ids: Vec<DeckId> = target_and_children.iter().map(|(id, _)| *id).collect();
+        if target_ids.is_empty() {
+            target_ids.push(deck_id);
+        }
+
+        // Collect all cards belonging to target deck and any child subdecks.
+        let id_csv = target_ids
+            .iter()
+            .map(|d| d.0.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id FROM cards WHERE did IN ({id_csv}) OR odid IN ({id_csv})"
+        );
+        let cids: Vec<CardId> = {
+            let db = self.col.storage.db();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| format!("reset_deck_progress prepare: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok(CardId(r.get::<_, i64>(0)?)))
+                .map_err(|e| format!("reset_deck_progress query: {e}"))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        if !cids.is_empty() {
+            self.col
+                .reschedule_cards_as_new(
+                    &cids,
+                    true,
+                    true,
+                    true,
+                    Some(anki_proto::scheduler::schedule_cards_as_new_request::Context::Browser),
+                )
+                .map_err(|e| format!("reschedule_cards_as_new failed: {e:?}"))?;
+        }
+
+        // Also clear today's studied counters on target, child, and ancestor decks
+        // so resetting a deck immediately makes its daily new/review allowance available.
+        let mut reset_deck_ids = target_ids.clone();
+        if let Some((_, root_name)) = target_and_children.first() {
+            let parts: Vec<&str> = root_name.split("::").collect();
+            for i in 1..parts.len() {
+                let ancestor = parts[..i].join("::");
+                if let Ok(Some(aid)) = self.col.get_deck_id(&ancestor) {
+                    if !reset_deck_ids.contains(&aid) {
+                        reset_deck_ids.push(aid);
+                    }
+                }
+            }
+        }
+        for did in reset_deck_ids {
+            if let Ok(Some(deck_arc)) = self.col.get_deck(did) {
+                let mut deck = (*deck_arc).clone();
+                if deck.common.new_studied != 0
+                    || deck.common.learning_studied != 0
+                    || deck.common.review_studied != 0
+                {
+                    deck.common.new_studied = 0;
+                    deck.common.learning_studied = 0;
+                    deck.common.review_studied = 0;
+                    let _ = self.col.update_deck(&mut deck);
+                }
+            }
+        }
+
+        Ok(cids.len())
     }
 
     pub fn student_stats(&self, now_unix_secs: i64) -> StudentStats {
@@ -822,5 +910,62 @@ impl StudyBackend {
         self.configure_deck_limits(deck_id, 9999, 9999, true)?;
         self.select_deck(deck_id)?;
         Ok(deck_id)
+    }
+}
+
+#[cfg(test)]
+mod deck_tree_and_reset_tests {
+    use super::*;
+
+    #[test]
+    fn deck_tree_populates_counts_and_reset_progress_restores_new() {
+        let dir = std::env::temp_dir().join(format!("gnosis_adapter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let col_path = dir.join("collection.anki2");
+        let ckpt_path = dir.join("clock.ckpt");
+        let now = anki::timestamp::TimestampSecs::now().0;
+        let mut backend = StudyBackend::open_with_wall_hint(&col_path, &ckpt_path, 1, Some(now)).unwrap();
+        let did = backend.seed_synthetic_deck("Parent::ChildDeck", 5).unwrap();
+        backend.configure_deck_limits(did, 20, 200, true).unwrap();
+
+        let mut rows = backend.deck_tree_rows_at(now).unwrap();
+        if let Some(p) = rows.iter().find(|r| r.name == "Parent" && r.collapsed).cloned() {
+            backend.toggle_deck_collapsed(p.deck_id, true).unwrap();
+            rows = backend.deck_tree_rows_at(now).unwrap();
+        }
+        let child = rows.iter().find(|r| r.deck_id == did).expect("child row");
+        assert_eq!(child.new_count, 5, "deck_tree_rows_at must populate real new_count");
+
+        let parent = rows.iter().find(|r| r.name == "Parent").expect("parent row");
+        assert!(parent.has_children);
+        assert!(!parent.collapsed);
+        backend.toggle_deck_collapsed(parent.deck_id, false).unwrap();
+        let collapsed_rows = backend.deck_tree_rows_at(now).unwrap();
+        assert!(collapsed_rows.iter().all(|r| r.deck_id != did), "collapsing parent hides child");
+        backend.toggle_deck_collapsed(parent.deck_id, true).unwrap();
+
+        // Review 2 cards so progress exists
+        backend.select_deck(did).unwrap();
+        for i in 0..2 {
+            let card = backend.peek_current_card().unwrap().expect("card");
+            let clk = DeterministicClock::new(now + i as i64, 10 + i as u64);
+            backend.grade_presented_card(&card, StudyGrade::Good, 1500, &clk).unwrap();
+        }
+        let after_rev = backend.deck_tree_rows_at(now).unwrap();
+        let child_after = after_rev.iter().find(|r| r.deck_id == did).unwrap();
+        assert!(child_after.new_count < 5);
+
+        // Reset deck progress
+        let reset_n = backend.reset_deck_progress(did).unwrap();
+        assert_eq!(reset_n, 5);
+        let after_reset = backend.deck_tree_rows_at(now).unwrap();
+        let child_reset = after_reset.iter().find(|r| r.deck_id == did).unwrap();
+        assert_eq!(child_reset.new_count, 5);
+        assert_eq!(child_reset.learn_count, 0);
+        assert_eq!(child_reset.review_count, 0);
+
+        let _ = backend.close(20);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

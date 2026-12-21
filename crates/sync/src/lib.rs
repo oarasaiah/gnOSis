@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anki::backend::{init_backend, Backend};
@@ -161,14 +162,36 @@ fn close_backend_col(b: &Backend) {
     });
 }
 
-fn run_media_sync_blocking(b: &Backend, auth: SyncAuth, timeout_secs: u64) -> Result<bool, String> {
+fn run_media_sync_blocking(
+    b: &Backend,
+    auth: SyncAuth,
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(&str),
+) -> Result<bool, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    on_progress("Syncing media...");
     b.sync_media(auth)
         .map_err(|e| format!("sync_media start failed: {e:?}"))?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            on_progress("Cancelling media sync...");
+            let _ = b.abort_media_sync();
+            return Ok(false);
+        }
         let st = b
             .media_sync_status()
             .map_err(|e| format!("media_sync_status failed: {e:?}"))?;
+        if let Some(prog) = st.progress.as_ref() {
+            let msg = format!(
+                "Syncing media · {} · {} · {}",
+                prog.added, prog.removed, prog.checked
+            );
+            on_progress(&msg);
+        }
         if !st.active {
             return Ok(true);
         }
@@ -176,7 +199,7 @@ fn run_media_sync_blocking(b: &Backend, auth: SyncAuth, timeout_secs: u64) -> Re
             let _ = b.abort_media_sync();
             return Err("Media sync timed out".into());
         }
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -221,6 +244,18 @@ pub fn sync_with_saved_auth(
     endpoint: Option<&str>,
     sync_media: bool,
 ) -> Result<SyncOutcome, String> {
+    let cancel = AtomicBool::new(false);
+    sync_with_saved_auth_progress(col_dir, hkey, endpoint, sync_media, &cancel, |_| {})
+}
+
+pub fn sync_with_saved_auth_progress(
+    col_dir: &Path,
+    hkey: &str,
+    endpoint: Option<&str>,
+    sync_media: bool,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(&str),
+) -> Result<SyncOutcome, String> {
     if hkey.trim().is_empty() {
         return Err("Not signed in (missing sync key)".into());
     }
@@ -233,7 +268,9 @@ pub fn sync_with_saved_auth(
         endpoint: ep.clone(),
         io_timeout_secs: Some(60),
     };
+    on_progress("Connecting to server...");
     let b = open_backend_col(col_dir)?;
+    on_progress("Syncing collection...");
     let resp = match b.sync_collection(SyncCollectionRequest {
         auth: Some(auth.clone()),
         sync_media,
@@ -253,7 +290,7 @@ pub fn sync_with_saved_auth(
     let out = match req {
         ChangesRequired::NoChanges => {
             let media_ok = if sync_media {
-                run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+                run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
             } else {
                 false
             };
@@ -264,7 +301,7 @@ pub fn sync_with_saved_auth(
         }
         ChangesRequired::NormalSync => {
             let media_ok = if sync_media {
-                run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+                run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
             } else {
                 false
             };
@@ -275,6 +312,7 @@ pub fn sync_with_saved_auth(
             })
         }
         ChangesRequired::FullDownload => {
+            on_progress("Downloading full collection...");
             let r = b
                 .full_upload_or_download(FullUploadOrDownloadRequest {
                     auth: Some(effective_auth.clone()),
@@ -285,7 +323,7 @@ pub fn sync_with_saved_auth(
             match r {
                 Ok(()) => {
                     let media_ok = if sync_media {
-                        run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+                        run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
                     } else {
                         false
                     };
@@ -299,6 +337,7 @@ pub fn sync_with_saved_auth(
             }
         }
         ChangesRequired::FullUpload => {
+            on_progress("Uploading full collection...");
             let r = b
                 .full_upload_or_download(FullUploadOrDownloadRequest {
                     auth: Some(effective_auth.clone()),
@@ -309,7 +348,7 @@ pub fn sync_with_saved_auth(
             match r {
                 Ok(()) => {
                     let media_ok = if sync_media {
-                        run_media_sync_blocking(&b, effective_auth, 120).unwrap_or(false)
+                        run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
                     } else {
                         false
                     };
@@ -341,6 +380,20 @@ pub fn resolve_full_sync(
     server_media_usn: Option<i32>,
     sync_media: bool,
 ) -> Result<SyncOutcome, String> {
+    let cancel = AtomicBool::new(false);
+    resolve_full_sync_progress(col_dir, hkey, endpoint, direction, server_media_usn, sync_media, &cancel, |_| {})
+}
+
+pub fn resolve_full_sync_progress(
+    col_dir: &Path,
+    hkey: &str,
+    endpoint: Option<&str>,
+    direction: FullSyncDirection,
+    server_media_usn: Option<i32>,
+    sync_media: bool,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(&str),
+) -> Result<SyncOutcome, String> {
     let ep = endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -350,6 +403,10 @@ pub fn resolve_full_sync(
         endpoint: ep,
         io_timeout_secs: Some(60),
     };
+    on_progress(match direction {
+        FullSyncDirection::Download => "Downloading full collection...",
+        FullSyncDirection::Upload => "Uploading full collection...",
+    });
     let b = open_backend_col(col_dir)?;
     let res = b
         .full_upload_or_download(FullUploadOrDownloadRequest {
@@ -361,7 +418,7 @@ pub fn resolve_full_sync(
     let out = match res {
         Ok(()) => {
             let media_ok = if sync_media {
-                run_media_sync_blocking(&b, auth, 120).unwrap_or(false)
+                run_media_sync_blocking(&b, auth, 600, cancel, &on_progress).unwrap_or(false)
             } else {
                 false
             };

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -97,6 +97,7 @@ pub fn select_replay_files(
 pub struct AnkiAudioPlayer {
     stop_flag: Arc<AtomicBool>,
     playing: Arc<AtomicBool>,
+    output: Arc<AtomicU8>,
     child: Arc<Mutex<Option<Child>>>,
 }
 
@@ -111,8 +112,17 @@ impl AnkiAudioPlayer {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
             playing: Arc::new(AtomicBool::new(false)),
+            output: Arc::new(AtomicU8::new(0)),
             child: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_output(&self, out: crate::sys_tools::AudioOutput) {
+        let v = match out {
+            crate::sys_tools::AudioOutput::Speaker => 0,
+            crate::sys_tools::AudioOutput::Aux => 1,
+        };
+        self.output.store(v, Ordering::Relaxed);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -120,6 +130,7 @@ impl AnkiAudioPlayer {
     }
 
     pub fn stop(&mut self) {
+        let was_playing = self.playing.swap(false, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut c) = guard.take() {
@@ -127,7 +138,9 @@ impl AnkiAudioPlayer {
                 let _ = c.wait();
             }
         }
-        self.playing.store(false, Ordering::SeqCst);
+        if was_playing {
+            crate::sys_tools::set_audio_idle();
+        }
     }
 
     pub fn play_files(&mut self, media_dir: &Path, files: Vec<String>) {
@@ -148,10 +161,17 @@ impl AnkiAudioPlayer {
         self.playing.store(true, Ordering::SeqCst);
         let playing = self.playing.clone();
         let child_slot = self.child.clone();
+        let out_mode = if self.output.load(Ordering::Relaxed) == 1 {
+            crate::sys_tools::AudioOutput::Aux
+        } else {
+            crate::sys_tools::AudioOutput::Speaker
+        };
 
         let _ = thread::Builder::new()
             .name("anki-audio".into())
             .spawn(move || {
+                crate::sys_tools::set_audio_output(out_mode);
+                std::thread::sleep(std::time::Duration::from_millis(25));
                 for p in paths {
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
@@ -159,6 +179,7 @@ impl AnkiAudioPlayer {
                     play_single_file(&p, &stop_flag, &child_slot);
                 }
                 playing.store(false, Ordering::SeqCst);
+                crate::sys_tools::set_audio_idle();
             });
     }
 }

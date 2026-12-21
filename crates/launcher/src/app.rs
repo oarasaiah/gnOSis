@@ -4,6 +4,8 @@
 //! hierarchical deck tree, student stats, and handheld-ergonomic overlays.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ultrax_anki_adapter::{
@@ -254,6 +256,18 @@ pub enum Overlay {
     DeleteConfirm,
     CardInfo,
     SyncConflict,
+    SyncProgress,
+    ResetDeckConfirm,
+}
+
+pub struct ActiveSyncJob {
+    pub status: Arc<Mutex<String>>,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: mpsc::Receiver<Result<ultrax_sync::SyncOutcome, String>>,
+    pub dummy_ckpt: PathBuf,
+    pub started: Instant,
+    pub last_tick: Instant,
+    pub spinner_idx: u8,
 }
 
 #[allow(dead_code)]
@@ -365,7 +379,9 @@ pub struct StudyApp {
     pub col_dir: PathBuf,
     pub sync_cfg: ultrax_sync::SyncAccountConfig,
     pub sync_cfg_path: PathBuf,
-    pub pending_sync_conflict: Option<(String, Option<String>, i32)>,
+    pub pending_sync_conflict: Option<(String, Option<String>, Option<i32>)>,
+    pub active_sync: Option<ActiveSyncJob>,
+    pub pending_reset_deck: Option<(DeckId, String)>,
     pub deck_options_ui: Option<crate::deck_options::DeckOptionsUiState>,
     pub deck_options_return: Activity,
     pub active_deck_options: Option<ultrax_anki_adapter::DeckOptionsSnapshot>,
@@ -425,7 +441,7 @@ impl StudyApp {
             Some(clock.wall_unix_secs()),
         )?;
         let decks = backend.list_decks().unwrap_or_default();
-        let deck_rows = backend.deck_tree_rows().unwrap_or_default();
+        let deck_rows = backend.deck_tree_rows_at(clock.wall_unix_secs()).unwrap_or_default();
         let current_card = backend.peek_current_card()?;
         let cached_due = backend.due_counts().unwrap_or(DueCounts {
             new_count: 0,
@@ -483,6 +499,8 @@ impl StudyApp {
             sync_cfg: ultrax_sync::SyncAccountConfig::load(&col_dir.parent().unwrap_or(col_dir).join("anki_sync.json")),
             sync_cfg_path: col_dir.parent().unwrap_or(col_dir).join("anki_sync.json"),
             pending_sync_conflict: None,
+            active_sync: None,
+            pending_reset_deck: None,
             deck_options_ui: None,
             deck_options_return: Activity::DeckSelect,
             active_deck_options: None,
@@ -512,7 +530,8 @@ impl StudyApp {
             fb: Framebuffer::with_size(width, height),
             tt: TrueTypeRenderer::load_default(),
         };
-        crate::sys_tools::set_audio_output(app.audio_output);
+        app.audio_player.set_output(app.audio_output);
+        crate::sys_tools::set_audio_idle();
         if app.current_card.is_none() {
             if let Some(first_due) = app
                 .deck_rows
@@ -641,7 +660,7 @@ impl StudyApp {
         match next {
             Activity::PowerHud => self.last_telemetry = sample_system_telemetry(),
             Activity::Stats => self.cached_stats = self.backend.student_stats(self.effective_wall_secs()),
-            Activity::DeckSelect => self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default(),
+            Activity::DeckSelect => self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default(),
             _ => {}
         }
     }
@@ -660,7 +679,7 @@ impl StudyApp {
     pub fn refresh_current_card(&mut self) -> Result<(), String> {
         self.current_card = self.backend.peek_current_card()?;
         self.cached_due = self.backend.due_counts().unwrap_or(self.cached_due.clone());
-        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+        self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
         self.cached_stats = self.backend.student_stats(self.effective_wall_secs());
         self.revealed = false;
         self.presented_card_id = None;
@@ -713,7 +732,19 @@ impl StudyApp {
         }
     }
 
+    pub fn apply_audio_output_setting(&self) {
+        self.audio_player.set_output(self.audio_output);
+        if self.audio_player.is_playing() {
+            crate::sys_tools::set_audio_output(self.audio_output);
+        } else {
+            crate::sys_tools::set_audio_idle();
+        }
+    }
+
     pub fn has_active_hud_timer(&self) -> bool {
+        if self.active_sync.is_some() {
+            return true;
+        }
         let anki_timer_active = self.activity == Activity::AnkiReview
             && self.overlay == Overlay::None
             && self.current_card.is_some()
@@ -732,6 +763,9 @@ impl StudyApp {
 
     pub fn tick_periodic(&mut self) -> bool {
         let mut dirty = false;
+        if self.poll_background_sync() {
+            dirty = true;
+        }
         if let Some(until) = self.volume_hud_until {
             if Instant::now() >= until {
                 self.volume_hud_until = None;
@@ -782,7 +816,7 @@ impl StudyApp {
                 self.toast = Some("Saved deck options".into());
             }
         }
-        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+        self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
         self.refresh_active_deck_options();
         let _ = self.refresh_current_card();
         let ret = self.deck_options_return;
@@ -841,7 +875,7 @@ impl StudyApp {
                 self.backend.save_deck_options(&ui.snap, apply_to_children)?;
                 ui.dirty = false;
                 self.refresh_active_deck_options();
-                self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                 let msg = if apply_to_children {
                     "Saved & applied to all subdecks".to_string()
                 } else {
@@ -857,9 +891,17 @@ impl StudyApp {
                 let did = ui.snap.deck_id;
                 self.backend.unbury_deck(did)?;
                 ui.buried_count = self.backend.buried_count_for_deck(did);
-                self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                 self.toast = Some("Unburied cards in deck".into());
                 Ok("Unburied deck".into())
+            }
+            DeckOptionsEffect::RequestResetDeck => {
+                if let Some(ui) = self.deck_options_ui.as_ref() {
+                    self.pending_reset_deck = Some((ui.snap.deck_id, ui.snap.deck_name.clone()));
+                    self.overlay = Overlay::ResetDeckConfirm;
+                    self.overlay_idx = 0;
+                }
+                Ok("Confirm reset deck progress".into())
             }
         }
     }
@@ -887,11 +929,148 @@ impl StudyApp {
         self.backend = reopened;
         let _ = std::fs::remove_file(&dummy_ckpt);
         self.decks = self.backend.list_decks().unwrap_or_default();
-        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+        self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
         self.cached_stats = self.backend.student_stats(self.effective_wall_secs());
         self.refresh_active_deck_options();
         let _ = self.refresh_current_card();
         res
+    }
+
+    fn start_background_sync(
+        &mut self,
+        initial_msg: &str,
+        full_dir: Option<(ultrax_sync::FullSyncDirection, Option<i32>)>,
+        override_endpoint: Option<String>,
+    ) -> Result<String, String> {
+        if self.active_sync.is_some() {
+            return Ok("Sync already in progress".into());
+        }
+        // Silence speaker amp BEFORE Wi-Fi TX bursts to prevent RF EMI noise
+        self.audio_player.stop();
+        crate::sys_tools::set_audio_idle();
+
+        let mono = self.clock.mono_secs();
+        let dummy_ckpt = std::env::temp_dir().join(format!("gnosis_sync_dummy_{}.ckpt", std::process::id()));
+        let placeholder = StudyBackend::open(Path::new(":memory:"), &dummy_ckpt, mono)?;
+        let old = std::mem::replace(&mut self.backend, placeholder);
+        let _ = old.close(mono);
+
+        let col_dir = self.col_dir.clone();
+        let hkey = self.sync_cfg.hkey.clone();
+        let ep = override_endpoint.or_else(|| self.sync_cfg.endpoint.clone());
+        let status = Arc::new(Mutex::new(initial_msg.to_string()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let status_bg = status.clone();
+        let cancel_bg = cancel.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("anki-sync".into())
+            .spawn(move || {
+                let on_prog = |msg: &str| {
+                    if let Ok(mut s) = status_bg.lock() {
+                        *s = msg.to_string();
+                    }
+                };
+                let res = match full_dir {
+                    None => ultrax_sync::sync_with_saved_auth_progress(
+                        &col_dir,
+                        &hkey,
+                        ep.as_deref(),
+                        true,
+                        &cancel_bg,
+                        on_prog,
+                    ),
+                    Some((dir_choice, server_usn)) => ultrax_sync::resolve_full_sync_progress(
+                        &col_dir,
+                        &hkey,
+                        ep.as_deref(),
+                        dir_choice,
+                        server_usn,
+                        true,
+                        &cancel_bg,
+                        on_prog,
+                    ),
+                };
+                let _ = tx.send(res);
+            });
+
+        self.active_sync = Some(ActiveSyncJob {
+            status,
+            cancel,
+            rx,
+            dummy_ckpt,
+            started: Instant::now(),
+            last_tick: Instant::now(),
+            spinner_idx: 0,
+        });
+        self.overlay = Overlay::SyncProgress;
+        Ok(initial_msg.to_string())
+    }
+
+    fn poll_background_sync(&mut self) -> bool {
+        let Some(job) = self.active_sync.as_mut() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(res) => {
+                let job = self.active_sync.take().unwrap();
+                let col_path = self.col_dir.join("collection.anki2");
+                let ckpt_path = self.col_dir.join("clock.ckpt");
+                let wall = self.effective_wall_secs();
+                if let Ok(reopened) = StudyBackend::open_with_wall_hint(
+                    &col_path,
+                    &ckpt_path,
+                    self.clock.mono_secs(),
+                    if wall > 0 { Some(wall) } else { None },
+                ) {
+                    self.backend = reopened;
+                }
+                let _ = std::fs::remove_file(&job.dummy_ckpt);
+                self.decks = self.backend.list_decks().unwrap_or_default();
+                self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
+                if !self.deck_rows.is_empty() {
+                    self.selected_deck_idx = self.selected_deck_idx.min(self.deck_rows.len() - 1);
+                } else {
+                    self.selected_deck_idx = 0;
+                }
+                self.cached_stats = self.backend.student_stats(self.effective_wall_secs());
+                self.refresh_active_deck_options();
+                let _ = self.refresh_current_card();
+                if self.overlay == Overlay::SyncProgress {
+                    self.overlay = Overlay::None;
+                }
+                match res {
+                    Ok(outcome) => {
+                        let _ = self.apply_sync_outcome(outcome);
+                    }
+                    Err(e) => {
+                        self.sync_cfg.last_sync_summary = "Sync failed".into();
+                        let _ = self.sync_cfg.save(&self.sync_cfg_path);
+                        self.toast = Some(format!("Sync failed: {e}"));
+                    }
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if job.last_tick.elapsed() >= Duration::from_millis(200) {
+                    job.last_tick = Instant::now();
+                    job.spinner_idx = job.spinner_idx.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let job = self.active_sync.take().unwrap();
+                let _ = std::fs::remove_file(&job.dummy_ckpt);
+                if self.overlay == Overlay::SyncProgress {
+                    self.overlay = Overlay::None;
+                }
+                self.toast = Some("Sync worker stopped unexpectedly".into());
+                true
+            }
+        }
     }
 
     pub fn trigger_anki_sync(&mut self) -> Result<String, String> {
@@ -905,24 +1084,18 @@ impl StudyApp {
             self.overlay = Overlay::Osk;
             return Ok("Enter sync username".into());
         }
-        let hkey = self.sync_cfg.hkey.clone();
-        let ep = self.sync_cfg.endpoint.clone();
-        let outcome = self.with_closed_backend(|dir| {
-            ultrax_sync::sync_with_saved_auth(dir, &hkey, ep.as_deref(), true)
-        })?;
-        self.apply_sync_outcome(outcome)
+        self.start_background_sync("Connecting to server...", None, None)
     }
 
     fn resolve_anki_sync_conflict(&mut self, dir_choice: ultrax_sync::FullSyncDirection) -> Result<String, String> {
         let Some((_, new_ep, server_usn)) = self.pending_sync_conflict.take() else {
             return Ok("No pending conflict".into());
         };
-        let hkey = self.sync_cfg.hkey.clone();
-        let ep = new_ep.or_else(|| self.sync_cfg.endpoint.clone());
-        let outcome = self.with_closed_backend(|dir| {
-            ultrax_sync::resolve_full_sync(dir, &hkey, ep.as_deref(), dir_choice, Some(server_usn), true)
-        })?;
-        self.apply_sync_outcome(outcome)
+        let msg = match dir_choice {
+            ultrax_sync::FullSyncDirection::Download => "Downloading full collection...",
+            ultrax_sync::FullSyncDirection::Upload => "Uploading full collection...",
+        };
+        self.start_background_sync(msg, Some((dir_choice, server_usn)), new_ep)
     }
 
     fn apply_sync_outcome(&mut self, outcome: ultrax_sync::SyncOutcome) -> Result<String, String> {
@@ -958,7 +1131,7 @@ impl StudyApp {
                 Ok(msg.into())
             }
             SyncOutcome::ConflictNeedsChoice { server_message, new_endpoint, server_media_usn } => {
-                self.pending_sync_conflict = Some((server_message, new_endpoint, server_media_usn));
+                self.pending_sync_conflict = Some((server_message, new_endpoint, Some(server_media_usn)));
                 self.overlay = Overlay::SyncConflict;
                 self.overlay_idx = 0;
                 Ok("Sync conflict: choose Download or Upload".into())
@@ -1194,7 +1367,7 @@ impl StudyApp {
             }
             AppAction::ToggleAudioOutput => {
                 self.audio_output = self.audio_output.toggle();
-                crate::sys_tools::set_audio_output(self.audio_output);
+                self.apply_audio_output_setting();
                 self.save_settings();
                 self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
                 Ok(format!("Audio output: {}", self.audio_output.label()))
@@ -1237,6 +1410,15 @@ impl StudyApp {
             }
             AppAction::Back => {
                 if self.overlay != Overlay::None {
+                    if self.overlay == Overlay::SyncProgress {
+                        if let Some(job) = self.active_sync.as_ref() {
+                            job.cancel.store(true, Ordering::SeqCst);
+                            if let Ok(mut s) = job.status.lock() {
+                                *s = "Cancelling sync...".into();
+                            }
+                        }
+                        return Ok("Cancelling sync...".into());
+                    }
                     if self.overlay == Overlay::Osk {
                         if let Some(mut osk) = self.osk.take() {
                             if osk.secret {
@@ -1304,7 +1486,8 @@ impl StudyApp {
             Overlay::DeleteConfirm => 2,
             Overlay::CardInfo => 1,
             Overlay::SyncConflict => 3,
-            Overlay::None => 0,
+            Overlay::ResetDeckConfirm => 2,
+            Overlay::SyncProgress | Overlay::None => 0,
         };
         if self.overlay == Overlay::Osk {
             let Some(osk) = self.osk.as_mut() else {
@@ -1452,7 +1635,7 @@ impl StudyApp {
                 }
                 2 => {
                     self.audio_output = self.audio_output.toggle();
-                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.apply_audio_output_setting();
                     self.save_settings();
                     Ok(format!("Audio: {}", self.audio_output.label()))
                 }
@@ -1480,7 +1663,7 @@ impl StudyApp {
                 }
                 2 => {
                     self.audio_output = self.audio_output.toggle();
-                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.apply_audio_output_setting();
                     self.save_settings();
                     Ok(format!("Audio: {}", self.audio_output.label()))
                 }
@@ -1572,6 +1755,27 @@ impl StudyApp {
                         }
                     }
                 }
+                Overlay::ResetDeckConfirm => {
+                    let choice = self.overlay_idx;
+                    self.overlay = Overlay::None;
+                    if choice == 1 {
+                        if let Some((did, name)) = self.pending_reset_deck.take() {
+                            let n = self.backend.reset_deck_progress(did)?;
+                            self.decks = self.backend.list_decks().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
+                            self.cached_stats = self.backend.student_stats(self.effective_wall_secs());
+                            let _ = self.refresh_current_card();
+                            self.toast = Some(format!("Reset {n} cards in '{name}' to New"));
+                            Ok(format!("Reset {n} cards to New"))
+                        } else {
+                            Ok("No deck selected".into())
+                        }
+                    } else {
+                        self.pending_reset_deck = None;
+                        Ok("Reset cancelled".into())
+                    }
+                }
+                Overlay::SyncProgress => Ok("Syncing...".into()),
                 Overlay::FlagPicker => {
                     let flag_val = if self.overlay_idx < 7 {
                         (self.overlay_idx + 1) as u32
@@ -1608,7 +1812,7 @@ impl StudyApp {
                 Overlay::QuickControls => match self.overlay_idx {
                     2 => {
                         self.audio_output = self.audio_output.toggle();
-                        crate::sys_tools::set_audio_output(self.audio_output);
+                        self.apply_audio_output_setting();
                         self.save_settings();
                         Ok(format!("Audio: {}", self.audio_output.label()))
                     }
@@ -1861,7 +2065,14 @@ impl StudyApp {
                     if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
                         if row.has_children && !row.collapsed {
                             let _ = self.backend.toggle_deck_collapsed(row.deck_id, false);
-                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
+                        } else if row.level > 0 {
+                            for j in (0..self.selected_deck_idx).rev() {
+                                if self.deck_rows[j].level < row.level {
+                                    self.selected_deck_idx = j;
+                                    break;
+                                }
+                            }
                         }
                     }
                     Ok("Collapse deck".into())
@@ -1870,7 +2081,7 @@ impl StudyApp {
                     let eff = self.deck_options_ui.as_mut().map(|u| u.adjust(-1)).unwrap_or(crate::deck_options::DeckOptionsEffect::None);
                     self.handle_deck_options_effect(eff)
                 }
-                Activity::Settings if self.settings_page == SettingsPage::Study && self.settings_sub_idx == 2 => {
+                Activity::Settings if self.settings_page == SettingsPage::Study && self.settings_sub_idx == 3 => {
                     self.cycle_sync_server(-1)
                 }
                 Activity::Slides => {
@@ -1905,7 +2116,7 @@ impl StudyApp {
                 }
                 Activity::Settings if self.settings_page == SettingsPage::Audio && self.settings_sub_idx == 1 => {
                     self.audio_output = self.audio_output.toggle();
-                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.apply_audio_output_setting();
                     self.save_settings();
                     Ok(format!("Audio: {}", self.audio_output.label()))
                 }
@@ -1935,7 +2146,7 @@ impl StudyApp {
                     if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
                         if row.has_children && row.collapsed {
                             let _ = self.backend.toggle_deck_collapsed(row.deck_id, true);
-                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                         }
                     }
                     Ok("Expand deck".into())
@@ -1944,7 +2155,7 @@ impl StudyApp {
                     let eff = self.deck_options_ui.as_mut().map(|u| u.adjust(1)).unwrap_or(crate::deck_options::DeckOptionsEffect::None);
                     self.handle_deck_options_effect(eff)
                 }
-                Activity::Settings if self.settings_page == SettingsPage::Study && self.settings_sub_idx == 2 => {
+                Activity::Settings if self.settings_page == SettingsPage::Study && self.settings_sub_idx == 3 => {
                     self.cycle_sync_server(1)
                 }
                 Activity::Slides => {
@@ -1979,7 +2190,7 @@ impl StudyApp {
                 }
                 Activity::Settings if self.settings_page == SettingsPage::Audio && self.settings_sub_idx == 1 => {
                     self.audio_output = self.audio_output.toggle();
-                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.apply_audio_output_setting();
                     self.save_settings();
                     Ok(format!("Audio: {}", self.audio_output.label()))
                 }
@@ -2005,13 +2216,13 @@ impl StudyApp {
                             self.transition_activity(Activity::AnkiReview);
                             Ok("Continued in Anki".into())
                         } else {
-                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                             self.transition_activity(Activity::DeckSelect);
                             Ok("Opened Decks".into())
                         }
                     }
                     1 => {
-                        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                        self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                         self.transition_activity(Activity::DeckSelect);
                         Ok("Opened Anki Decks".into())
                     }
@@ -2044,11 +2255,24 @@ impl StudyApp {
                 },
                 Activity::DeckSelect => {
                     if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
-                        self.backend.select_deck(row.deck_id)?;
-                        self.activity = Activity::AnkiReview;
-                        self.refresh_active_deck_options();
-                        self.refresh_current_card()?;
-                        Ok(format!("Selected deck '{}'", row.name))
+                        if row.has_children {
+                            let _ = self.backend.toggle_deck_collapsed(row.deck_id, row.collapsed);
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
+                            if !self.deck_rows.is_empty() {
+                                self.selected_deck_idx = self.selected_deck_idx.min(self.deck_rows.len() - 1);
+                            }
+                            Ok(if row.collapsed {
+                                format!("Expanded '{}'", row.name)
+                            } else {
+                                format!("Collapsed '{}'", row.name)
+                            })
+                        } else {
+                            self.backend.select_deck(row.deck_id)?;
+                            self.activity = Activity::AnkiReview;
+                            self.refresh_active_deck_options();
+                            self.refresh_current_card()?;
+                            Ok(format!("Selected deck '{}'", row.name))
+                        }
                     } else if let Some((did, name)) = self.decks.get(self.selected_deck_idx).cloned() {
                         self.backend.select_deck(did)?;
                         self.activity = Activity::AnkiReview;
@@ -2093,7 +2317,7 @@ impl StudyApp {
                         } else if ent.name.to_ascii_lowercase().ends_with(".apkg") {
                             let (decks, notes) = self.backend.import_apkg(&ent.path)?;
                             self.decks = self.backend.list_decks().unwrap_or_default();
-                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                             self.toast = Some(format!("Imported {notes} notes ({decks} decks)"));
                             Ok(format!("Imported {notes} notes"))
                         } else {
@@ -2230,7 +2454,7 @@ impl StudyApp {
                         }
                         _ => {
                             self.audio_output = self.audio_output.toggle();
-                            crate::sys_tools::set_audio_output(self.audio_output);
+                            self.apply_audio_output_setting();
                             self.save_settings();
                             Ok(format!("Audio output: {}", self.audio_output.label()))
                         }
@@ -2238,6 +2462,20 @@ impl StudyApp {
                     SettingsPage::Study => match self.settings_sub_idx {
                         0 => self.trigger_anki_sync(),
                         1 => {
+                            if !self.sync_cfg.is_signed_in() {
+                                self.trigger_anki_sync()
+                            } else {
+                                self.pending_sync_conflict = Some((
+                                    "Choose direction to overwrite handheld or server:".into(),
+                                    None,
+                                    None,
+                                ));
+                                self.overlay = Overlay::SyncConflict;
+                                self.overlay_idx = 0;
+                                Ok("Choose one-way sync direction".into())
+                            }
+                        }
+                        2 => {
                             self.osk = Some(crate::osk::OskState::new(
                                 "AnkiWeb / Sync Username",
                                 crate::osk::OskPurpose::AnkiSyncUser,
@@ -2247,7 +2485,7 @@ impl StudyApp {
                             self.overlay = Overlay::Osk;
                             Ok("Sign in to Anki sync".into())
                         }
-                        2 => {
+                        3 => {
                             let cur = self.sync_cfg.endpoint.clone().unwrap_or_default();
                             self.osk = Some(crate::osk::OskState::new(
                                 "Custom Sync Server URL (blank = AnkiWeb)",
@@ -2258,13 +2496,13 @@ impl StudyApp {
                             self.overlay = Overlay::Osk;
                             Ok("Edit sync server URL".into())
                         }
-                        3 => {
+                        4 => {
                             let did = self.deck_rows.get(self.selected_deck_idx).map(|r| r.deck_id)
                                 .or_else(|| self.decks.first().map(|(id, _)| *id))
                                 .unwrap_or(DeckId(1));
                             self.open_deck_options_for(did, Activity::Settings)
                         }
-                        4 => {
+                        5 => {
                             let inbox = self.files.root_dir.join("Inbox");
                             let mut imported = 0usize;
                             if let Ok(rd) = std::fs::read_dir(&inbox) {
@@ -2278,7 +2516,7 @@ impl StudyApp {
                                 }
                             }
                             self.decks = self.backend.list_decks().unwrap_or_default();
-                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                             if imported > 0 {
                                 self.toast = Some(format!("Imported {imported} notes from Inbox"));
                                 Ok(format!("Imported {imported} notes"))
@@ -2286,7 +2524,7 @@ impl StudyApp {
                                 Ok("No .apkg files found in /data/study/Inbox".into())
                             }
                         }
-                        5 => {
+                        6 => {
                             let exports = self.files.root_dir.join("Exports");
                             let out = exports.join(format!("gnosis_backup_{}.apkg", self.effective_wall_secs()));
                             let n = self.backend.export_apkg_with_scheduling(&out, None)?;
@@ -2359,7 +2597,7 @@ impl StudyApp {
                 },
                 Activity::AnkiReview => {
                     if self.current_card.is_none() {
-                        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                        self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                         self.activity = Activity::DeckSelect;
                         Ok("Back to decks".into())
                     } else {
@@ -2862,9 +3100,9 @@ impl StudyApp {
                 "card"
             };
             self.fb.draw_icon(&mut self.icon_cache, ic, 68 + indent, (y + 21) as i32, 22, Some(pal.text_secondary));
-            let _ = self.tt.draw_text_styled(
+            let _ = self.tt.draw_text_single_line(
                 &mut self.fb, 102 + indent, (y + 14) as i32, (col_new - 116 - indent).max(160) as f32,
-                rw.px, rw.line_h, 400, false, TextAlign::Left, &row.name, pal.text_primary, 0, h as i32,
+                rw.px, rw.line_h, if row.has_children { 600 } else { 400 }, TextAlign::Left, &row.name, pal.text_primary, y as i32, (y + 66) as i32,
             );
             let _ = self.tt.draw_text_styled(&mut self.fb, col_new, (y + 14) as i32, 96.0, rw.px, rw.line_h, 400, false, TextAlign::Right, &row.new_count.to_string(), pal.anki_new, 0, h as i32);
             let _ = self.tt.draw_text_styled(&mut self.fb, col_lrn, (y + 14) as i32, 96.0, rw.px, rw.line_h, 400, false, TextAlign::Right, &row.learn_count.to_string(), pal.anki_learn, 0, h as i32);
@@ -3471,6 +3709,7 @@ impl StudyApp {
                     "Not signed in".into()
                 };
                 rows.push(("sync", "Sync now (collection & media)".into(), sync_val));
+                rows.push(("sync", "Force one-way sync (Download / Upload)".into(), if self.sync_cfg.is_signed_in() { "Choose >".into() } else { "Sign in first".into() }));
                 rows.push(("decks", "Sync account".into(), acct_val));
                 rows.push(("wifi", "Sync server (Left/Right)".into(), self.sync_cfg.endpoint_label()));
                 rows.push(("settings", "Deck options (FSRS, limits, timers)".into(), "Open >".into()));
@@ -3951,6 +4190,59 @@ impl StudyApp {
                     ry += 66;
                 }
             }
+            Overlay::SyncProgress => {
+                let ph = 240u32;
+                let py = (h.saturating_sub(ph)) / 2;
+                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let dots = match self.active_sync.as_ref().map(|j| j.spinner_idx % 4).unwrap_or(0) {
+                    0 => "",
+                    1 => ".",
+                    2 => "..",
+                    _ => "...",
+                };
+                let title = format!("Syncing{dots}");
+                let status = self
+                    .active_sync
+                    .as_ref()
+                    .and_then(|j| j.status.lock().ok().map(|s| s.clone()))
+                    .unwrap_or_else(|| "Working...".into());
+                let elapsed = self
+                    .active_sync
+                    .as_ref()
+                    .map(|j| j.started.elapsed().as_secs())
+                    .unwrap_or(0);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 32) as i32, (py + 28) as i32, (pw - 64) as f32, hd.px * 0.9, hd.line_h, 600, TextAlign::Left, &title, pal.text_primary, py as i32, (py + 82) as i32);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 32) as i32, (py + 96) as i32, (pw - 64) as f32, rw.px * 0.9, rw.line_h, 400, TextAlign::Left, &status, pal.text_secondary, (py + 90) as i32, (py + 140) as i32);
+                let footer = format!("Elapsed: {elapsed}s · Press B to cancel media sync");
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 32) as i32, (py + ph - 52) as i32, (pw - 64) as f32, mt.px, mt.line_h, 400, TextAlign::Left, &footer, pal.text_secondary, (py + ph - 58) as i32, (py + ph) as i32);
+            }
+            Overlay::ResetDeckConfirm => {
+                let ph = 310u32;
+                let py = (h.saturating_sub(ph)) / 2;
+                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let dname = self
+                    .pending_reset_deck
+                    .as_ref()
+                    .map(|(_, n)| n.as_str())
+                    .unwrap_or("Deck");
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 32) as i32, (py + 24) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, TextAlign::Left, "Reset deck progress?", pal.text_primary, py as i32, (py + 76) as i32);
+                let msg = format!("Reset '{dname}' & subdecks to New? Clears FSRS memory & reps.");
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 32) as i32, (py + 78) as i32, (pw - 64) as f32, mt.px, mt.line_h, 400, TextAlign::Left, &msg, pal.text_secondary, (py + 72) as i32, (py + 114) as i32);
+                let opts = ["Cancel (keep progress)", "Reset progress to New"];
+                let mut ry = py + 130;
+                for (i, lbl) in opts.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 58 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    let col = if i == 1 { pal.anki_learn } else { pal.text_primary };
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 42) as i32, (ry + 14) as i32, (pw - 84) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, lbl, col, ry as i32, (ry + 58) as i32);
+                    ry += 66;
+                }
+            }
             Overlay::None => {}
         }
     }
@@ -3966,6 +4258,7 @@ impl StudyApp {
 
     pub fn close(mut self) -> Result<(), String> {
         self.audio_player.stop();
+        crate::sys_tools::set_audio_idle();
         let mono = self.clock.mono_secs();
         self.backend.close(mono)
     }
@@ -4043,4 +4336,103 @@ pub fn show_animated_boot_splash(
 pub fn render_standalone_boot_splash(col_dir: &Path, fb_path: &Path) -> Result<(), String> {
     let mut presenter = ultrax_ui::fbdev::FbdevPresenter::open(fb_path)?;
     show_animated_boot_splash(col_dir, &mut presenter, 0.20, "Booting gnOSis...")
+}
+
+#[cfg(test)]
+mod deck_tree_and_reset_ui_tests {
+    use super::*;
+    use ultrax_anki_adapter::{DeterministicClock, SystemStudyClock};
+
+    #[test]
+    fn parent_header_toggles_collapse_and_only_leaf_opens_review() {
+        let dir = std::env::temp_dir().join(format!("gnosis_ui_deck_tree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemStudyClock::new().wall_unix_secs();
+        let clock = Box::new(DeterministicClock::new(now, 1));
+        let mut app = StudyApp::open_with_size(&dir, clock, 1024, 768).unwrap();
+        let child_did = app.backend.seed_synthetic_deck("Quarter2::Genetics::Lecture1", 4).unwrap();
+        app.backend.configure_deck_limits(child_did, 20, 200, true).unwrap();
+        app.deck_rows = app.backend.deck_tree_rows_at(app.effective_wall_secs()).unwrap();
+        app.activity = Activity::DeckSelect;
+
+        let parent_idx = app.deck_rows.iter().position(|r| r.name == "Quarter2").expect("parent row");
+        assert!(app.deck_rows[parent_idx].has_children);
+        assert_eq!(app.deck_rows[parent_idx].new_count, 4);
+        app.selected_deck_idx = parent_idx;
+
+        // Ensure parent starts expanded, then collapse & re-expand with Confirm
+        if app.deck_rows[parent_idx].collapsed {
+            assert!(app.handle_action(AppAction::Confirm).ok);
+            assert_eq!(app.activity, Activity::DeckSelect);
+        }
+        // Pressing Confirm on expanded parent collapses it without opening AnkiReview
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.activity, Activity::DeckSelect);
+        assert!(app.deck_rows.iter().all(|r| r.deck_id != child_did));
+
+        // Pressing Confirm again expands Quarter2
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.activity, Activity::DeckSelect);
+        // Expand Genetics if collapsed
+        if let Some(gen_idx) = app.deck_rows.iter().position(|r| r.name == "Genetics" && r.collapsed) {
+            app.selected_deck_idx = gen_idx;
+            assert!(app.handle_action(AppAction::Confirm).ok);
+            assert_eq!(app.activity, Activity::DeckSelect);
+        }
+        let leaf_idx = app.deck_rows.iter().position(|r| r.deck_id == child_did).expect("leaf row");
+        assert!(!app.deck_rows[leaf_idx].has_children);
+
+        // Pressing Confirm on leaf deck opens AnkiReview
+        app.selected_deck_idx = leaf_idx;
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.activity, Activity::AnkiReview);
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_deck_confirm_cancels_on_0_and_resets_on_1() {
+        let dir = std::env::temp_dir().join(format!("gnosis_ui_reset_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemStudyClock::new().wall_unix_secs();
+        let clock = Box::new(DeterministicClock::new(now, 1));
+        let mut app = StudyApp::open_with_size(&dir, clock, 1024, 768).unwrap();
+        let did = app.backend.seed_synthetic_deck("ResetTestDeck", 3).unwrap();
+        app.backend.configure_deck_limits(did, 20, 200, true).unwrap();
+        app.backend.select_deck(did).unwrap();
+        let card = app.backend.peek_current_card().unwrap().unwrap();
+        let clk = DeterministicClock::new(now + 1, 5);
+        app.backend.grade_presented_card(&card, StudyGrade::Good, 1000, &clk).unwrap();
+
+        // Open DeckOptions -> Presets -> row 4 -> Confirm -> Overlay::ResetDeckConfirm
+        app.open_deck_options_for(did, Activity::DeckSelect).unwrap();
+        if let Some(ui) = app.deck_options_ui.as_mut() {
+            ui.switch_tab(crate::deck_options::DeckOptionsTab::Presets);
+            ui.row_idx = 4;
+        }
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.overlay, Overlay::ResetDeckConfirm);
+        assert_eq!(app.overlay_idx, 0);
+
+        // Confirm option 0 cancels
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.overlay, Overlay::None);
+        let rows_before = app.backend.deck_tree_rows_at(now).unwrap();
+        assert!(rows_before.iter().find(|r| r.deck_id == did).unwrap().new_count < 3);
+
+        // Re-open and confirm option 1 resets all 3 cards to New
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert!(app.handle_action(AppAction::NavDown).ok);
+        assert_eq!(app.overlay_idx, 1);
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.overlay, Overlay::None);
+        let rows_after = app.backend.deck_tree_rows_at(now).unwrap();
+        assert_eq!(rows_after.iter().find(|r| r.deck_id == did).unwrap().new_count, 3);
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

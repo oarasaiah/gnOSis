@@ -63,6 +63,7 @@ pub enum DeckOptionsEffect {
     SwitchPreset(i64),
     SavePreset { apply_to_children: bool },
     UnburyDeck,
+    RequestResetDeck,
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +94,7 @@ impl DeckOptionsUiState {
             DeckOptionsTab::Bury => 8,
             DeckOptionsTab::Audio => 2,
             DeckOptionsTab::Timers => 8,
-            DeckOptionsTab::Presets => 4,
+            DeckOptionsTab::Presets => 5,
         }
     }
 
@@ -350,6 +351,7 @@ impl DeckOptionsUiState {
             (DeckOptionsTab::Presets, 1) => DeckOptionsEffect::SavePreset { apply_to_children: false },
             (DeckOptionsTab::Presets, 2) => DeckOptionsEffect::SavePreset { apply_to_children: true },
             (DeckOptionsTab::Presets, 3) => DeckOptionsEffect::UnburyDeck,
+            (DeckOptionsTab::Presets, 4) => DeckOptionsEffect::RequestResetDeck,
             _ => self.adjust(1),
         }
     }

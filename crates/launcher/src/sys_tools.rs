@@ -743,6 +743,26 @@ pub fn set_audio_output(out: AudioOutput) {
         ["-q", "-c", "0", "cset", "name=Playback Path", path_val],
         ["-q", "-c", "0", "cset", "name=Speaker Switch", spk_sw],
         ["-q", "-c", "0", "cset", "name=Headphone Switch", hp_sw],
+        ["-q", "-c", "0", "cset", "name=Main Mic Switch", "off"],
+    ] {
+        let _ = Command::new("amixer")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Powers down the RK817 external speaker amplifier (`gpio-103 spk-ctl` -> LOW)
+/// and internal DAC/Class-D stages when no audio is playing, preventing 2.4 GHz
+/// Wi-Fi RF interference through the rear speaker and reducing idle power draw.
+pub fn set_audio_idle() {
+    for args in [
+        ["-q", "-c", "0", "cset", "name=Playback Path", "HP"],
+        ["-q", "-c", "0", "cset", "name=Playback Path", "OFF"],
+        ["-q", "-c", "0", "cset", "name=Speaker Switch", "off"],
+        ["-q", "-c", "0", "cset", "name=Headphone Switch", "off"],
+        ["-q", "-c", "0", "cset", "name=Main Mic Switch", "off"],
     ] {
         let _ = Command::new("amixer")
             .args(args)

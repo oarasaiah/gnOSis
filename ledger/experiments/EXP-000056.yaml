@@ -1,0 +1,28 @@
+id: EXP-000056
+kind: experiment
+agent: antigravity
+started_utc: "2026-12-21T16:00:00Z"
+requirements: [R03, R04, R26]
+title: "Speaker amp idle power-gating (spk-ctl), real deck_tree due counts, non-blocking sync UI, parent expand/collapse, and reset deck progress"
+date: "2026-12-21"
+gate: "G3"
+status: "passed"
+summary: >
+  Resolved five live hardware & UX issues on the physical R36 Ultra X:
+  (1) Verified RK817 external speaker amp gpio-103 (spk-ctl) transitions from out hi to out lo via
+      Playback Path HP -> OFF + Speaker/Headphone/Main Mic switches off, eliminating 2.4 GHz Wi-Fi
+      RF screeching through the rear speaker during sync and powering the amp only during playback.
+  (2) Fixed 0/0/0 deck counts by passing Some(TimestampSecs) to Anki rslib col.deck_tree() via
+      deck_tree_rows_at(), which also aligns Scope::Reviewer collapsed state and auto-unburies.
+  (3) Moved AnkiWeb/Laptop sync to a non-blocking background worker with live Overlay::SyncProgress
+      (stage updates, elapsed timer, B-to-cancel media sync, 600s media timeout) and added
+      Force one-way sync (Download / Upload) in Settings -> Study.
+  (4) Updated DeckSelect Confirm (A) so parent/header sections toggle expand/collapse and only
+      leaf decks open AnkiReview, with Left collapsing or jumping to parent.
+  (5) Added Reset deck progress (Forget all cards via reschedule_cards_as_new + today studied
+      counter reset) under Deck Options -> Presets with Overlay::ResetDeckConfirm safety modal.
+verification:
+  - "cargo test --workspace (x86_64 Docker): 62/62 PASS, 0 warnings"
+  - "cargo check -p ultrax-launcher --features desktop-preview: PASS, 0 warnings"
+  - "ARM64 Bookworm release build: PASS, max GLIBC_2.35, SHA256 c051400a137c97ab3e0e43ec9718a846d4ef58e86cc654c1903d487100a61302"
+  - "Live R36 Ultra X deploy to /opt/ultrax/current/ultrax-launcher: ultrax-study active, gpio-103 (spk-ctl) out lo, Playback Path=OFF, Speaker/Main Mic off"
