@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Phase 2 YouTube module UI (`Home`, `Subscriptions`, `Search`, `Downloads`, `Account`)
 //! with offline `/data/study/Videos` library scanner and `rustypipe` + `yt-dlp` + `mpv` integration readiness.
 

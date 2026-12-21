@@ -38,6 +38,7 @@ struct InputAbsInfo {
     resolution: i32,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct LinuxInputEvent {

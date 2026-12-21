@@ -180,6 +180,7 @@ impl FilesState {
         if !self.is_within_root(&ent.path) {
             return Err("Path outside study root rejected".into());
         }
+        self.dir_cursor_stack.push((self.selected_idx, self.scroll_offset));
         self.current_dir = ent.path;
         self.selected_idx = 0;
         self.scroll_offset = 0;
@@ -192,8 +193,9 @@ impl FilesState {
             if let Some(parent) = self.current_dir.parent() {
                 if parent.starts_with(&self.root_dir) {
                     self.current_dir = parent.to_path_buf();
-                    self.selected_idx = 0;
-                    self.scroll_offset = 0;
+                    let (si, so) = self.dir_cursor_stack.pop().unwrap_or((0, 0));
+                    self.selected_idx = si;
+                    self.scroll_offset = so;
                     self.refresh();
                     return true;
                 }

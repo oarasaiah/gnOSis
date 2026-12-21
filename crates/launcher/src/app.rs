@@ -930,10 +930,10 @@ impl StudyApp {
 
     fn handle_overlay_action(&mut self, action: AppAction) -> Result<String, String> {
         let count = match self.overlay {
-            Overlay::CardActions => 7,
+            Overlay::CardActions => 8,
             Overlay::FlagPicker => 8,
             Overlay::QuickSwitcher => 7,
-            Overlay::QuickControls => 5,
+            Overlay::QuickControls => 7,
             Overlay::ClockRecovery => 2,
             Overlay::PowerConfirm => 3,
             Overlay::Osk => 5,
@@ -1009,11 +1009,17 @@ impl StudyApp {
                     Ok(format!("Volume {}%", self.volume_pct))
                 }
                 2 => {
+                    self.audio_output = self.audio_output.toggle();
+                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.save_settings();
+                    Ok(format!("Audio: {}", self.audio_output.label()))
+                }
+                3 => {
                     self.theme_mode = self.theme_mode.toggle();
                     self.save_settings();
                     Ok(format!("Theme: {}", self.theme_mode.label()))
                 }
-                3 => self.toggle_wifi_checked(),
+                4 => self.toggle_wifi_checked(),
                 _ => Ok("".into()),
             },
             AppAction::NavRight if self.overlay == Overlay::QuickControls => match self.overlay_idx {
@@ -1031,11 +1037,17 @@ impl StudyApp {
                     Ok(format!("Volume {}%", self.volume_pct))
                 }
                 2 => {
+                    self.audio_output = self.audio_output.toggle();
+                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.save_settings();
+                    Ok(format!("Audio: {}", self.audio_output.label()))
+                }
+                3 => {
                     self.theme_mode = self.theme_mode.toggle();
                     self.save_settings();
                     Ok(format!("Theme: {}", self.theme_mode.label()))
                 }
-                3 => self.toggle_wifi_checked(),
+                4 => self.toggle_wifi_checked(),
                 _ => Ok("".into()),
             },
             AppAction::Confirm | AppAction::Reveal => match self.overlay {
@@ -1353,7 +1365,23 @@ impl StudyApp {
                     self.volume_pct = self.volume_pct.saturating_sub(5);
                     crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                     self.save_settings();
+                    self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
                     Ok(format!("Volume {}%", self.volume_pct))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Audio && self.settings_sub_idx == 1 => {
+                    self.audio_output = self.audio_output.toggle();
+                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.save_settings();
+                    Ok(format!("Audio: {}", self.audio_output.label()))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Clock && self.settings_sub_idx == 1 => {
+                    self.timezone_idx = (self.timezone_idx + TIMEZONES.len() - 1) % TIMEZONES.len();
+                    self.save_settings();
+                    Ok(format!("Timezone: {}", TIMEZONES[self.timezone_idx].0))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Clock && self.settings_sub_idx == 3 => {
+                    self.clock_recovery_unix = (self.clock_recovery_unix - 3600).max(1_735_689_600);
+                    Ok("Adjusted manual time -1h".into())
                 }
                 Activity::AnkiReview => {
                     self.pan_x = (self.pan_x - 64).max(0);
@@ -1399,7 +1427,23 @@ impl StudyApp {
                     self.volume_pct = (self.volume_pct + 5).min(100);
                     crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                     self.save_settings();
+                    self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
                     Ok(format!("Volume {}%", self.volume_pct))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Audio && self.settings_sub_idx == 1 => {
+                    self.audio_output = self.audio_output.toggle();
+                    crate::sys_tools::set_audio_output(self.audio_output);
+                    self.save_settings();
+                    Ok(format!("Audio: {}", self.audio_output.label()))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Clock && self.settings_sub_idx == 1 => {
+                    self.timezone_idx = (self.timezone_idx + 1) % TIMEZONES.len();
+                    self.save_settings();
+                    Ok(format!("Timezone: {}", TIMEZONES[self.timezone_idx].0))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Clock && self.settings_sub_idx == 3 => {
+                    self.clock_recovery_unix += 3600;
+                    Ok("Adjusted manual time +1h".into())
                 }
                 Activity::AnkiReview => {
                     self.pan_x = (self.pan_x + 64).min(512);
@@ -1467,9 +1511,9 @@ impl StudyApp {
                     }
                 }
                 Activity::Slides => {
-                    if let Some(doc) = self.slides.open_doc.as_mut() {
-                        doc.show_hud = !doc.show_hud;
-                        Ok(if doc.show_hud { "HUD shown".into() } else { "HUD hidden".into() })
+                    if self.slides.open_doc.is_some() {
+                        self.slides.toggle_hud();
+                        Ok("Toggled slide HUD".into())
                     } else {
                         self.slides.open_selected()
                     }
@@ -2799,7 +2843,8 @@ impl StudyApp {
                 }
                 let rbtn = DirtyRect { x: 48, y: 636, w: w.saturating_sub(96), h: 64 };
                 self.draw_focus_box(rbtn, RADIUS_MD, true, pal.bg_canvas, pal);
-                let _ = self.tt.draw_text_styled(&mut self.fb, 72, 654, 400.0, rw.px * 0.9, rw.line_h, 500, false, TextAlign::Left, "Refresh battery sample", pal.text_primary, 636, 700);
+                let cyc_s = format!("Lifetime: {:.2} cycles · {:.1}h logged · {} boots (auto-recorded)", self.battery_history.lifetime.charge_cycles(), self.battery_history.lifetime.total_uptime_secs as f64 / 3600.0, self.battery_history.lifetime.boot_count);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 64, (by + 18) as i32, (w - 128) as f32, mt.px * 0.92, mt.line_h, 500, TextAlign::Left, &cyc_s, pal.text_secondary, by as i32, (by + 64) as i32);
                 return;
             }
             SettingsPage::Clock => {
@@ -2901,6 +2946,7 @@ impl StudyApp {
                     ("bury", "Bury card"),
                     ("hint", if self.hints_expanded { "Hide hint" } else { "Show hint" }),
                     ("audio", "Replay audio"),
+                    ("zoom_in", "Expand / Zoom image"),
                 ];
                 let mut ry = py + 96;
                 for (i, (ic, lbl)) in items.iter().enumerate() {
