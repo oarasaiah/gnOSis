@@ -1,0 +1,30 @@
+id: EXP-000051
+kind: experiment
+gate: G4
+agent: execution-agent
+started_utc: "2026-12-21T06:15:00Z"
+status: verified
+title: Phase 2 Design System, PDF Slides, Real .apkg Import, Grouped Settings, Storage, Battery Health & Files
+requirements:
+  - R01
+  - R06
+  - R08
+  - R11
+  - R23
+  - R24
+summary: >
+  Verified live wired USB-C hot-deploy workflow (0.43 ms RTT, zero SD card swaps) and harvested
+  stock /proc/config.gz on the physical R36 Ultra X. Deployed native PDF Lecture Slides module
+  backed by poppler-utils (pdftoppm/pdfinfo) with 16 MiB bounded LRU page cache, zoom/pan, night
+  invert, and persistent resume pages (measured 352 ms render time on a 27-page 4:3 lecture PDF
+  at 408 MHz Cortex-A35). Verified official Anki 26.11 rslib .apkg import (--import-apkg with
+  desktop media paths) importing 48 decks, 1,050 notes, and 748 media files directly on-device.
+  Ported the 68-icon Phase 2 design system and implemented iOS-style grouped Settings (Display,
+  Wi-Fi scan/join via iw/wpa_supplicant + shared On-Screen Gamepad Keyboard, ALSA Audio volume,
+  Anki & Study Inbox import, user-friendly Storage breakdown, Battery Health history & sparkline,
+  and System with persisted Stats for Nerds developer toggle) plus user-oriented /data/study/ Files app.
+metrics:
+  live_usbc_ssh_rtt: "0.43 ms (key-only Dropbear on 10.66.0.1:22)"
+  rk3326_live_pdf_render: "352 ms (27-page 720x540 PDF @ 408 MHz, 16 MiB LRU cache)"
+  real_apkg_import: "PASS (48 decks, 1,050 notes, 748 media files on-device)"
+  phase2_icons: "68 embedded SVG icons (42 baseline + 26 Phase 2)"

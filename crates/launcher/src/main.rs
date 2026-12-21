@@ -1,5 +1,8 @@
 mod app;
 mod slides;
+mod osk;
+mod files;
+mod sys_tools;
 mod web_preview;
 use std::env;
 use std::fs;

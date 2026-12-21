@@ -26,6 +26,7 @@ pub enum Activity {
     AnkiReview,
     DeckSelect,
     Slides,
+    Files,
     Stats,
     PowerHud,
     Settings,
@@ -38,9 +39,39 @@ impl Activity {
             Activity::AnkiReview => "Anki",
             Activity::DeckSelect => "Decks",
             Activity::Slides => "Slides",
+            Activity::Files => "Files",
             Activity::Stats => "Study stats",
             Activity::PowerHud => "Power & diagnostics",
             Activity::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    Root,
+    Display,
+    Network,
+    WifiScan,
+    Audio,
+    Study,
+    Storage,
+    Battery,
+    System,
+}
+
+impl SettingsPage {
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsPage::Root => "Settings",
+            SettingsPage::Display => "Appearance & Display",
+            SettingsPage::Network => "Wi-Fi & Network",
+            SettingsPage::WifiScan => "Available Networks",
+            SettingsPage::Audio => "Audio",
+            SettingsPage::Study => "Anki & Study",
+            SettingsPage::Storage => "Storage",
+            SettingsPage::Battery => "Battery & Power",
+            SettingsPage::System => "System & Updates",
         }
     }
 }
@@ -59,6 +90,7 @@ struct PersistedSettings {
     brightness_pct: u8,
     volume_pct: u8,
     wifi_enabled: bool,
+    nerds_mode: bool,
 }
 
 impl Default for PersistedSettings {
@@ -70,6 +102,7 @@ impl Default for PersistedSettings {
             brightness_pct: 65,
             volume_pct: 45,
             wifi_enabled: false,
+            nerds_mode: false,
         }
     }
 }
@@ -100,6 +133,7 @@ impl PersistedSettings {
                     }
                 }
                 "wifi_enabled" => out.wifi_enabled = val == "true",
+                "nerds_mode" => out.nerds_mode = val == "true",
                 _ => {}
             }
         }
@@ -108,13 +142,14 @@ impl PersistedSettings {
 
     fn save_atomic(&self, path: &Path) {
         let json = format!(
-            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {}\n}}\n",
+            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {},\n  \"nerds_mode\": {}\n}}\n",
             self.theme_mode,
             self.text_scale,
             self.motion_policy,
             self.brightness_pct,
             self.volume_pct,
-            self.wifi_enabled
+            self.wifi_enabled,
+            self.nerds_mode
         );
         let tmp = path.with_extension("json.tmp");
         if let Ok(mut f) = std::fs::File::create(&tmp) {
@@ -158,6 +193,9 @@ pub enum Overlay {
     QuickControls,
     ClockRecovery,
     PowerConfirm,
+    Osk,
+    FileActions,
+    DeleteConfirm,
 }
 
 #[allow(dead_code)]
@@ -252,6 +290,14 @@ pub struct StudyApp {
     pub media_cache: BoundedByteCache<(u32, u32, Vec<u8>)>,
     pub icon_cache: IconCache,
     pub slides: crate::slides::SlidesState,
+    pub files: crate::files::FilesState,
+    pub osk: Option<crate::osk::OskState>,
+    pub settings_page: SettingsPage,
+    pub settings_sub_idx: usize,
+    pub nerds_mode: bool,
+    pub wifi_networks: Vec<crate::sys_tools::WifiNetwork>,
+    pub storage_cache: Option<crate::sys_tools::StorageBreakdown>,
+    pub battery_history: crate::sys_tools::BatteryHistory,
     pub revealed: bool,
     pub scroll_y: i32,
     pub pan_x: i32,
@@ -287,6 +333,7 @@ impl StudyApp {
         let init_volume = saved.volume_pct.min(100);
         let _ = ultrax_platform::power::SysfsPowerControl::system_default()
             .set_backlight_pct(init_brightness);
+        crate::sys_tools::set_alsa_volume_pct(init_volume);
         let platform = LinuxPlatform::detect();
         let mut backend = StudyBackend::open_with_wall_hint(
             &col_path,
@@ -338,6 +385,14 @@ impl StudyApp {
             media_cache: BoundedByteCache::new(16 * 1024 * 1024),
             icon_cache: IconCache::new(),
             slides: crate::slides::SlidesState::new(col_dir.join("Slides"), col_dir.join("slides_state.json")),
+            files: crate::files::FilesState::new(col_dir.to_path_buf()),
+            osk: None,
+            settings_page: SettingsPage::Root,
+            settings_sub_idx: 0,
+            nerds_mode: saved.nerds_mode,
+            wifi_networks: Vec::new(),
+            storage_cache: None,
+            battery_history: crate::sys_tools::BatteryHistory::load(col_dir.join("battery_history.jsonl")),
             revealed: false,
             scroll_y: 0,
             pan_x: 0,
@@ -367,6 +422,33 @@ impl StudyApp {
     }
 
 
+
+    fn record_battery_snapshot(&mut self) {
+        self.last_telemetry = sample_system_telemetry();
+        if let Some(pct) = self.last_telemetry.battery_capacity_pct {
+            let temp_mc = self
+                .last_telemetry
+                .thermal_zones_mc
+                .iter()
+                .find(|(n, _)| n.contains("soc") || n.contains("bat"))
+                .map(|(_, t)| *t as i32)
+                .unwrap_or(0);
+            self.battery_history.record_if_due(crate::sys_tools::BatterySample {
+                ts_s: self.effective_wall_secs(),
+                pct: pct.clamp(0, 100) as u8,
+                uv: self.last_telemetry.battery_voltage_uv.unwrap_or(0),
+                mw: self.last_telemetry.battery_power_mw.unwrap_or(0),
+                temp_mc,
+                charging: self
+                    .last_telemetry
+                    .battery_status
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case("charging"))
+                    .unwrap_or(false),
+            });
+        }
+    }
+
     pub fn save_settings(&self) {
         let ps = PersistedSettings {
             theme_mode: match self.theme_mode {
@@ -386,6 +468,7 @@ impl StudyApp {
             brightness_pct: self.brightness_pct,
             volume_pct: self.volume_pct,
             wifi_enabled: self.wifi_enabled,
+            nerds_mode: self.nerds_mode,
         };
         ps.save_atomic(&self.settings_path);
     }
@@ -474,6 +557,11 @@ impl StudyApp {
             AppAction::ToggleActions if self.activity == Activity::Slides && self.slides.open_doc.is_some() => {
                 self.slides.cycle_zoom()
             }
+            AppAction::ToggleActions if self.activity == Activity::Files => {
+                self.overlay = Overlay::FileActions;
+                self.overlay_idx = 0;
+                Ok("Opened file actions".into())
+            }
             AppAction::ToggleActions => {
                 if self.activity != Activity::AnkiReview {
                     Err("Card actions are only available while reviewing a card".into())
@@ -514,6 +602,7 @@ impl StudyApp {
             }
             AppAction::AdjustVolume(d) => {
                 self.volume_pct = (self.volume_pct as i32 + d).clamp(0, 100) as u8;
+                crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                 self.save_settings();
                 Ok(format!("Volume {}%", self.volume_pct))
             }
@@ -543,6 +632,13 @@ impl StudyApp {
             }
             AppAction::Back => {
                 if self.overlay != Overlay::None {
+                    if self.overlay == Overlay::Osk {
+                        if let Some(mut osk) = self.osk.take() {
+                            if osk.secret {
+                                osk.clear_secret();
+                            }
+                        }
+                    }
                     self.overlay = if self.overlay == Overlay::FlagPicker {
                         Overlay::CardActions
                     } else {
@@ -552,11 +648,24 @@ impl StudyApp {
                 } else {
                     if self.activity == Activity::Slides && self.slides.go_back_browser() {
                         Ok("Slides back".into())
+                    } else if self.activity == Activity::Files && self.files.go_up() {
+                        Ok("Files up".into())
+                    } else if self.activity == Activity::Settings && self.settings_page != SettingsPage::Root {
+                        self.settings_page = if self.settings_page == SettingsPage::WifiScan {
+                            SettingsPage::Network
+                        } else {
+                            SettingsPage::Root
+                        };
+                        self.settings_sub_idx = 0;
+                        Ok(format!("Settings: {}", self.settings_page.title()))
                     } else {
                         let next = match self.activity {
-                            Activity::PowerHud => Activity::Settings,
+                            Activity::PowerHud => {
+                                self.settings_page = SettingsPage::System;
+                                Activity::Settings
+                            }
                             Activity::AnkiReview => Activity::DeckSelect,
-                            Activity::DeckSelect | Activity::Slides | Activity::Stats | Activity::Settings => Activity::Home,
+                            Activity::DeckSelect | Activity::Slides | Activity::Files | Activity::Stats | Activity::Settings => Activity::Home,
                             Activity::Home => Activity::Home,
                         };
                         self.transition_activity(next);
@@ -605,12 +714,49 @@ impl StudyApp {
         let count = match self.overlay {
             Overlay::CardActions => 7,
             Overlay::FlagPicker => 8,
-            Overlay::QuickSwitcher => 6,
+            Overlay::QuickSwitcher => 7,
             Overlay::QuickControls => 5,
             Overlay::ClockRecovery => 2,
             Overlay::PowerConfirm => 3,
+            Overlay::Osk => 5,
+            Overlay::FileActions => 6,
+            Overlay::DeleteConfirm => 2,
             Overlay::None => 0,
         };
+        if self.overlay == Overlay::Osk {
+            let Some(osk) = self.osk.as_mut() else {
+                self.overlay = Overlay::None;
+                return Ok("Closed keyboard".into());
+            };
+            match action {
+                AppAction::NavUp => { osk.nav_up(); return Ok("OSK up".into()); }
+                AppAction::NavDown => { osk.nav_down(); return Ok("OSK down".into()); }
+                AppAction::NavLeft => { osk.nav_left(); return Ok("OSK left".into()); }
+                AppAction::NavRight => { osk.nav_right(); return Ok("OSK right".into()); }
+                AppAction::Undo => { osk.backspace(); return Ok("Backspace".into()); }
+                AppAction::ToggleActions => { osk.toggle_shift(); return Ok("Toggle shift".into()); }
+                AppAction::Confirm | AppAction::Reveal => {
+                    if let Some(crate::osk::OskResult::Submitted { purpose, value }) = osk.press_confirm() {
+                        self.osk = None;
+                        self.overlay = Overlay::None;
+                        return match purpose {
+                            crate::osk::OskPurpose::WifiPassphrase { ssid } => {
+                                let res = crate::sys_tools::connect_wifi_network(&ssid, Some(&value));
+                                if res.is_ok() {
+                                    self.wifi_enabled = true;
+                                    self.save_settings();
+                                }
+                                res
+                            }
+                            crate::osk::OskPurpose::RenameFile { path } => self.files.rename_path(&path, &value),
+                            crate::osk::OskPurpose::NewFolder { parent } => self.files.create_folder(&parent, &value),
+                        };
+                    }
+                    return Ok("OSK key".into());
+                }
+                _ => return Err("Close keyboard before other actions".into()),
+            }
+        }
         match action {
             AppAction::NavUp => {
                 self.overlay_idx = self.overlay_idx.saturating_sub(1);
@@ -640,6 +786,7 @@ impl StudyApp {
                 }
                 1 => {
                     self.volume_pct = self.volume_pct.saturating_sub(5);
+                    crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                     self.save_settings();
                     Ok(format!("Volume {}%", self.volume_pct))
                 }
@@ -661,6 +808,7 @@ impl StudyApp {
                 }
                 1 => {
                     self.volume_pct = (self.volume_pct + 5).min(100);
+                    crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                     self.save_settings();
                     Ok(format!("Volume {}%", self.volume_pct))
                 }
@@ -714,8 +862,15 @@ impl StudyApp {
                             self.slides.refresh_entries();
                             Activity::Slides
                         }
-                        4 => Activity::Stats,
-                        _ => Activity::Settings,
+                        4 => {
+                            self.files.refresh();
+                            Activity::Files
+                        }
+                        5 => Activity::Stats,
+                        _ => {
+                            self.settings_page = SettingsPage::Root;
+                            Activity::Settings
+                        }
                     };
                     self.transition_activity(next);
                     Ok(format!("Switched to {}", self.activity.label()))
@@ -737,6 +892,54 @@ impl StudyApp {
                         Ok("Closed quick controls".into())
                     }
                 },
+                Overlay::FileActions => {
+                    let idx = self.overlay_idx;
+                    self.overlay = Overlay::None;
+                    match idx {
+                        0 => self.files.set_clipboard(crate::files::ClipboardOp::Copy),
+                        1 => self.files.set_clipboard(crate::files::ClipboardOp::Cut),
+                        2 => self.files.paste_here(),
+                        3 => {
+                            if let Some(ent) = self.files.selected().cloned() {
+                                self.osk = Some(crate::osk::OskState::new(
+                                    "Rename item",
+                                    crate::osk::OskPurpose::RenameFile { path: ent.path },
+                                    &ent.name,
+                                    false,
+                                ));
+                                self.overlay = Overlay::Osk;
+                                Ok("Rename keyboard".into())
+                            } else {
+                                Err("Nothing selected".into())
+                            }
+                        }
+                        4 => {
+                            let parent = self.files.current_dir.clone();
+                            self.osk = Some(crate::osk::OskState::new(
+                                "New folder",
+                                crate::osk::OskPurpose::NewFolder { parent },
+                                "",
+                                false,
+                            ));
+                            self.overlay = Overlay::Osk;
+                            Ok("New folder keyboard".into())
+                        }
+                        _ => {
+                            self.overlay = Overlay::DeleteConfirm;
+                            self.overlay_idx = 0; // Cancel by default!
+                            Ok("Confirm delete".into())
+                        }
+                    }
+                }
+                Overlay::DeleteConfirm => {
+                    let idx = self.overlay_idx;
+                    self.overlay = Overlay::None;
+                    if idx == 1 {
+                        self.files.delete_selected()
+                    } else {
+                        Ok("Cancelled delete".into())
+                    }
+                }
                 Overlay::PowerConfirm => match self.overlay_idx {
                     1 => {
                         self.overlay = Overlay::None;
@@ -764,7 +967,7 @@ impl StudyApp {
                     self.toast = Some("Offline clock recovered".into());
                     Ok(format!("Clock recovered to unix={ts}"))
                 }
-                Overlay::None => Ok("".into()),
+                Overlay::Osk | Overlay::None => Ok("".into()),
             },
             AppAction::Grade(_)
             | AppAction::Undo
@@ -796,8 +999,17 @@ impl StudyApp {
                     self.selected_deck_idx = self.selected_deck_idx.saturating_sub(1);
                     Ok("Deck focus up".into())
                 }
+                Activity::Files => {
+                    self.files.selected_idx = self.files.selected_idx.saturating_sub(1);
+                    self.files.clamp_scroll(7);
+                    Ok("Files up".into())
+                }
                 Activity::Settings => {
-                    self.settings_idx = self.settings_idx.saturating_sub(1);
+                    if self.settings_page == SettingsPage::Root {
+                        self.settings_idx = self.settings_idx.saturating_sub(1);
+                    } else {
+                        self.settings_sub_idx = self.settings_sub_idx.saturating_sub(1);
+                    }
                     Ok("Settings up".into())
                 }
                 Activity::Slides => {
@@ -836,8 +1048,30 @@ impl StudyApp {
                     }
                     Ok("Deck focus down".into())
                 }
+                Activity::Files => {
+                    if !self.files.entries.is_empty() {
+                        self.files.selected_idx = (self.files.selected_idx + 1).min(self.files.entries.len() - 1);
+                        self.files.clamp_scroll(7);
+                    }
+                    Ok("Files down".into())
+                }
                 Activity::Settings => {
-                    self.settings_idx = (self.settings_idx + 1).min(7);
+                    if self.settings_page == SettingsPage::Root {
+                        self.settings_idx = (self.settings_idx + 1).min(6);
+                    } else {
+                        let max_idx = match self.settings_page {
+                            SettingsPage::Display => 3,
+                            SettingsPage::Network => 3,
+                            SettingsPage::WifiScan => self.wifi_networks.len().saturating_sub(1),
+                            SettingsPage::Audio => 1,
+                            SettingsPage::Study => 2,
+                            SettingsPage::Storage => 1,
+                            SettingsPage::Battery => 1,
+                            SettingsPage::System => if self.nerds_mode { 4 } else { 3 },
+                            SettingsPage::Root => 6,
+                        };
+                        self.settings_sub_idx = (self.settings_sub_idx + 1).min(max_idx);
+                    }
                     Ok("Settings down".into())
                 }
                 Activity::Slides => {
@@ -890,6 +1124,18 @@ impl StudyApp {
                         Ok("Slides left".into())
                     }
                 }
+                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 2 => {
+                    self.brightness_pct = self.brightness_pct.saturating_sub(5).max(5);
+                    let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
+                    self.save_settings();
+                    Ok(format!("Brightness {}%", self.brightness_pct))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Audio && self.settings_sub_idx == 0 => {
+                    self.volume_pct = self.volume_pct.saturating_sub(5);
+                    crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
+                    self.save_settings();
+                    Ok(format!("Volume {}%", self.volume_pct))
+                }
                 Activity::AnkiReview => {
                     self.pan_x = (self.pan_x - 64).max(0);
                     Ok("Pan left".into())
@@ -924,6 +1170,18 @@ impl StudyApp {
                         Ok("Slides right".into())
                     }
                 }
+                Activity::Settings if self.settings_page == SettingsPage::Display && self.settings_sub_idx == 2 => {
+                    self.brightness_pct = (self.brightness_pct + 5).min(100);
+                    let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
+                    self.save_settings();
+                    Ok(format!("Brightness {}%", self.brightness_pct))
+                }
+                Activity::Settings if self.settings_page == SettingsPage::Audio && self.settings_sub_idx == 0 => {
+                    self.volume_pct = (self.volume_pct + 5).min(100);
+                    crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
+                    self.save_settings();
+                    Ok(format!("Volume {}%", self.volume_pct))
+                }
                 Activity::AnkiReview => {
                     self.pan_x = (self.pan_x + 64).min(512);
                     Ok("Pan right".into())
@@ -941,8 +1199,14 @@ impl StudyApp {
                         self.transition_activity(Activity::Slides);
                         Ok("Opened Slides".into())
                     }
+                    7 => {
+                        self.files.refresh();
+                        self.transition_activity(Activity::Files);
+                        Ok("Opened Files".into())
+                    }
                     8 => {
-                        self.activity = Activity::Settings;
+                        self.settings_page = SettingsPage::Root;
+                        self.transition_activity(Activity::Settings);
                         Ok("Opened Settings".into())
                     }
                     idx => {
@@ -974,41 +1238,197 @@ impl StudyApp {
                         self.slides.open_selected()
                     }
                 }
-                Activity::Settings => match self.settings_idx {
-                    0 => {
-                        self.theme_mode = self.theme_mode.toggle();
-                        self.save_settings();
-                        Ok(format!("Theme: {}", self.theme_mode.label()))
+                Activity::Files => {
+                    if let Some(ent) = self.files.selected().cloned() {
+                        if ent.is_dir {
+                            self.files.enter_selected_dir()
+                        } else if ent.name.to_ascii_lowercase().ends_with(".pdf") {
+                            if let Some(parent) = ent.path.parent() {
+                                self.slides.current_dir = parent.to_path_buf();
+                                self.slides.refresh_entries();
+                                if let Some(pos) = self.slides.entries.iter().position(|e| e.path == ent.path) {
+                                    self.slides.selected_idx = pos;
+                                    let res = self.slides.open_selected();
+                                    self.transition_activity(Activity::Slides);
+                                    res
+                                } else {
+                                    Err("Could not locate PDF in Slides".into())
+                                }
+                            } else {
+                                Err("Invalid PDF path".into())
+                            }
+                        } else if ent.name.to_ascii_lowercase().ends_with(".apkg") {
+                            let (decks, notes) = self.backend.import_apkg(&ent.path)?;
+                            self.decks = self.backend.list_decks().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.toast = Some(format!("Imported {notes} notes ({decks} decks)"));
+                            Ok(format!("Imported {notes} notes"))
+                        } else {
+                            self.overlay = Overlay::FileActions;
+                            self.overlay_idx = 0;
+                            Ok("Opened file actions".into())
+                        }
+                    } else {
+                        Err("Folder is empty".into())
                     }
-                    1 => {
-                        self.text_scale = self.text_scale.next();
-                        self.save_settings();
-                        Ok(format!("Text size: {}", self.text_scale.label()))
+                }
+                Activity::Settings => match self.settings_page {
+                    SettingsPage::Root => {
+                        self.settings_sub_idx = 0;
+                        self.settings_page = match self.settings_idx {
+                            0 => SettingsPage::Display,
+                            1 => SettingsPage::Network,
+                            2 => SettingsPage::Audio,
+                            3 => SettingsPage::Study,
+                            4 => {
+                                self.storage_cache = Some(crate::sys_tools::StorageBreakdown::scan(&self.files.root_dir));
+                                SettingsPage::Storage
+                            }
+                            5 => {
+                                self.record_battery_snapshot();
+                                SettingsPage::Battery
+                            }
+                            _ => SettingsPage::System,
+                        };
+                        Ok(format!("Opened {}", self.settings_page.title()))
                     }
-                    2 => {
-                        self.motion_policy = self.motion_policy.next();
-                        self.save_settings();
-                        Ok(format!("Motion: {}", self.motion_policy.label()))
+                    SettingsPage::Display => match self.settings_sub_idx {
+                        0 => {
+                            self.theme_mode = self.theme_mode.toggle();
+                            self.save_settings();
+                            Ok(format!("Theme: {}", self.theme_mode.label()))
+                        }
+                        1 => {
+                            self.text_scale = self.text_scale.next();
+                            self.save_settings();
+                            Ok(format!("Text size: {}", self.text_scale.label()))
+                        }
+                        2 => {
+                            self.brightness_pct = if self.brightness_pct >= 95 { 25 } else { (self.brightness_pct + 15).min(100) };
+                            let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
+                            self.save_settings();
+                            Ok(format!("Brightness {}%", self.brightness_pct))
+                        }
+                        _ => {
+                            self.motion_policy = self.motion_policy.next();
+                            self.save_settings();
+                            Ok(format!("Motion: {}", self.motion_policy.label()))
+                        }
+                    },
+                    SettingsPage::Network => match self.settings_sub_idx {
+                        0 => self.toggle_wifi_checked(),
+                        1 => {
+                            match crate::sys_tools::scan_wifi_networks() {
+                                Ok(nets) => {
+                                    self.wifi_networks = nets;
+                                    self.settings_page = SettingsPage::WifiScan;
+                                    self.settings_sub_idx = 0;
+                                    Ok(format!("Found {} Wi-Fi networks", self.wifi_networks.len()))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        2 => Ok("USB-C Gadget active at 10.66.0.1".into()),
+                        _ => Ok("Tailscale: offline / on-demand".into()),
+                    },
+                    SettingsPage::WifiScan => {
+                        if let Some(net) = self.wifi_networks.get(self.settings_sub_idx).cloned() {
+                            if net.secured {
+                                self.osk = Some(crate::osk::OskState::new(
+                                    format!("Wi-Fi password: {}", net.ssid),
+                                    crate::osk::OskPurpose::WifiPassphrase { ssid: net.ssid },
+                                    "",
+                                    true,
+                                ));
+                                self.overlay = Overlay::Osk;
+                                Ok("Enter Wi-Fi passphrase".into())
+                            } else {
+                                crate::sys_tools::connect_wifi_network(&net.ssid, None)
+                            }
+                        } else {
+                            Err("No Wi-Fi network selected".into())
+                        }
                     }
-                    3 => self.toggle_wifi_checked(),
-                    4 => {
-                        self.toast = Some("On-device sync UI unavailable (use CLI)".into());
-                        Err("On-device sync UI not yet implemented".into())
+                    SettingsPage::Audio => match self.settings_sub_idx {
+                        0 => {
+                            self.volume_pct = if self.volume_pct >= 95 { 20 } else { (self.volume_pct + 15).min(100) };
+                            crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
+                            self.save_settings();
+                            Ok(format!("Volume {}%", self.volume_pct))
+                        }
+                        _ => Ok("Audio output: RK817 Speaker / Headphones".into()),
+                    },
+                    SettingsPage::Study => match self.settings_sub_idx {
+                        0 => {
+                            let inbox = self.files.root_dir.join("Inbox");
+                            let mut imported = 0usize;
+                            if let Ok(rd) = std::fs::read_dir(&inbox) {
+                                for ent in rd.flatten() {
+                                    let p = ent.path();
+                                    if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("apkg")).unwrap_or(false) {
+                                        if let Ok((_, n)) = self.backend.import_apkg(&p) {
+                                            imported += n;
+                                        }
+                                    }
+                                }
+                            }
+                            self.decks = self.backend.list_decks().unwrap_or_default();
+                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            if imported > 0 {
+                                self.toast = Some(format!("Imported {imported} notes from Inbox"));
+                                Ok(format!("Imported {imported} notes"))
+                            } else {
+                                Ok("No .apkg files found in /data/study/Inbox".into())
+                            }
+                        }
+                        1 => {
+                            self.toast = Some("On-device sync UI unavailable (use CLI)".into());
+                            Err("On-device sync UI not yet implemented".into())
+                        }
+                        _ => Ok("FSRS scheduling enabled".into()),
+                    },
+                    SettingsPage::Storage => match self.settings_sub_idx {
+                        0 => {
+                            self.storage_cache = Some(crate::sys_tools::StorageBreakdown::scan(&self.files.root_dir));
+                            Ok("Refreshed storage usage".into())
+                        }
+                        _ => {
+                            self.media_cache.clear();
+                            self.slides.page_cache.clear();
+                            self.toast = Some("Cleared in-memory media & slide caches".into());
+                            Ok("Cleared caches".into())
+                        }
+                    },
+                    SettingsPage::Battery => {
+                        self.record_battery_snapshot();
+                        Ok("Refreshed battery telemetry".into())
                     }
-                    5 => {
-                        self.last_telemetry = sample_system_telemetry();
-                        self.activity = Activity::PowerHud;
-                        Ok("Opened Power & diagnostics".into())
-                    }
-                    6 => {
-                        self.toast = Some("Slot A active (OTA unverified)".into());
-                        Err("Executable OTA update not yet implemented".into())
-                    }
-                    _ => {
-                        self.overlay = Overlay::PowerConfirm;
-                        self.overlay_idx = 0;
-                        Ok("Opened power confirmation".into())
-                    }
+                    SettingsPage::System => match self.settings_sub_idx {
+                        0 => {
+                            self.nerds_mode = !self.nerds_mode;
+                            self.save_settings();
+                            Ok(format!("Stats for Nerds: {}", if self.nerds_mode { "ON" } else { "OFF" }))
+                        }
+                        1 => {
+                            self.overlay = Overlay::ClockRecovery;
+                            self.overlay_idx = 0;
+                            Ok("Opened clock recovery".into())
+                        }
+                        2 => {
+                            self.overlay = Overlay::PowerConfirm;
+                            self.overlay_idx = 0;
+                            Ok("Opened power confirmation".into())
+                        }
+                        3 if self.nerds_mode => {
+                            self.record_battery_snapshot();
+                            self.transition_activity(Activity::PowerHud);
+                            Ok("Opened Diagnostics".into())
+                        }
+                        _ => {
+                            self.toast = Some("Slot A active (OTA dev)".into());
+                            Ok("Slot A active".into())
+                        }
+                    },
                 },
                 Activity::AnkiReview => {
                     if self.current_card.is_none() {
@@ -1276,6 +1696,7 @@ impl StudyApp {
             Activity::Home => self.render_home(&pal),
             Activity::DeckSelect => self.render_decks(&pal),
             Activity::Slides => self.render_slides(&pal),
+            Activity::Files => self.render_files(&pal),
             Activity::AnkiReview => self.render_anki_review(&pal),
             Activity::Stats => self.render_stats(&pal),
             Activity::Settings => self.render_settings(&pal),
@@ -1785,6 +2206,62 @@ impl StudyApp {
         }
     }
 
+    fn render_files(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+        let crumb = self.files.breadcrumb();
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 52, (w - 96) as f32, hd.px, hd.line_h, 600, false, TextAlign::Left, &crumb, pal.text_primary, 0, 118);
+
+        let mut y = 124u32;
+        if let Some(clip) = self.files.clipboard.clone() {
+            let banner = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 42 };
+            self.fb.fill_rounded_rect(banner, RADIUS_SM, pal.bg_surface);
+            let op_s = if clip.op == crate::files::ClipboardOp::Copy { "Copy" } else { "Cut" };
+            let msg = format!("Clipboard ({op_s}): {} — press Y -> Paste here", clip.name);
+            let _ = self.tt.draw_text_styled(&mut self.fb, 64, (y + 8) as i32, (w - 128) as f32, mt.px * 0.9, mt.line_h, 600, false, TextAlign::Left, &msg, pal.accent_solid, y as i32, (y + 42) as i32);
+            y += 50;
+        }
+
+        if self.files.entries.is_empty() {
+            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 260, (w - 96) as f32, rw.px, rw.line_h, 400, false, TextAlign::Center, "Empty folder (press Y for New Folder / Paste)", pal.text_secondary, 120, h as i32);
+        } else {
+            let row_h = 66u32;
+            let visible = 7usize;
+            let start = self.files.scroll_offset;
+            let end = (start + visible).min(self.files.entries.len());
+            for idx in start..end {
+                let ent = self.files.entries[idx].clone();
+                let focused = idx == self.files.selected_idx;
+                let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: row_h };
+                self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+                let ic = if ent.is_dir { "folder" } else { "file" };
+                self.fb.draw_icon(&mut self.icon_cache, ic, 68, (y + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                let clip_y0 = y as i32;
+                let clip_y1 = (y + row_h) as i32;
+                let name_y = (y + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+                let val_y = (y + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+                let _ = self.tt.draw_text_styled(&mut self.fb, 108, name_y, (w - 300) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, &ent.name, pal.text_primary, clip_y0, clip_y1);
+                let right = if ent.is_dir { "Folder >".into() } else { crate::sys_tools::format_bytes(ent.size_bytes) };
+                let _ = self.tt.draw_text_styled(&mut self.fb, (w - 204) as i32, val_y, 140.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &right, pal.text_secondary, clip_y0, clip_y1);
+                y += 70;
+            }
+        }
+        // Bottom storage footer
+        if let Some((used, total, avail)) = crate::sys_tools::fs_usage_bytes(&self.files.root_dir) {
+            let foot = format!(
+                "Study Storage: {} used / {} total ({} free)  ·  Y: Actions",
+                crate::sys_tools::format_bytes(used),
+                crate::sys_tools::format_bytes(total),
+                crate::sys_tools::format_bytes(avail)
+            );
+            let _ = self.tt.draw_text_styled(&mut self.fb, 48, (h - 42) as i32, (w - 96) as f32, mt.px * 0.85, mt.line_h, 400, false, TextAlign::Left, &foot, pal.text_muted, (h - 48) as i32, h as i32);
+        }
+    }
+
     fn render_settings(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         self.draw_top_status_strip(pal);
@@ -1792,30 +2269,204 @@ impl StudyApp {
         let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
         let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
 
-        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 52, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Settings", pal.text_primary, 0, 118);
+        let title = if self.settings_page == SettingsPage::Root {
+            "Settings".to_string()
+        } else {
+            format!("< Settings  ·  {}", self.settings_page.title())
+        };
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 52, (w - 96) as f32, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Left, &title, pal.text_primary, 0, 118);
 
-        let rows: [(&str, &str, String); 8] = [
-            ("sun", "Theme", self.theme_mode.label().into()),
-            ("type", "Text size", self.text_scale.label().into()),
-            ("motion", "Motion", self.motion_policy.label().into()),
-            ("wifi", "Network", if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() }),
-            ("sync", "Anki sync", "Local ready".into()),
-            ("pulse", "Power & diagnostics", "View >".into()),
-            ("download", "Software updates", "Slot A (OTA dev)".into()),
-            ("power", "Power & restart", "Reboot / Off >".into()),
-        ];
+        if self.settings_page == SettingsPage::Root {
+            // iOS-style 3 grouped rounded panels matching PHASE2.md
+            let groups: &[&[(usize, &str, &str, String)]] = &[
+                &[
+                    (0, "display", "Appearance & Display", format!("{} · {}", self.theme_mode.label(), self.brightness_pct)),
+                    (1, "wifi", "Wi-Fi & Network", if self.wifi_enabled { "Wi-Fi On".into() } else { "Offline".into() }),
+                    (2, "volume", "Audio", format!("{}%", self.volume_pct)),
+                ],
+                &[
+                    (3, "decks", "Anki & Study", format!("{} decks", self.decks.len())),
+                    (4, "storage", "Storage", "Disks & usage >".into()),
+                    (5, "battery", "Battery & Power", self.last_telemetry.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "Health >".into())),
+                ],
+                &[
+                    (6, "settings", "System & Updates", if self.nerds_mode { "Nerds ON >".into() } else { "Slot A >".into() }),
+                ],
+            ];
+            let mut gy = 132u32;
+            let row_h = 66u32;
+            for grp in groups {
+                let gh = (grp.len() as u32) * (row_h + 4) + 8;
+                let gpanel = DirtyRect { x: 48, y: gy, w: w.saturating_sub(96), h: gh };
+                self.fb.fill_rounded_rect(gpanel, RADIUS_LG, pal.bg_surface);
+                self.fb.stroke_rounded_rect_inset(gpanel, RADIUS_LG, 1.0, pal.border_subtle);
+                let mut ry = gy + 6;
+                for (idx, ic, name, val) in *grp {
+                    let focused = *idx == self.settings_idx;
+                    let rect = DirtyRect { x: 54, y: ry, w: w.saturating_sub(108), h: row_h };
+                    self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                    self.fb.draw_icon(&mut self.icon_cache, ic, 72, (ry + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let clip_y0 = ry as i32;
+                    let clip_y1 = (ry + row_h) as i32;
+                    let name_y = (ry + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+                    let val_y = (ry + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 110, name_y, 380.0, rw.px * 0.94, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (w - 494) as i32, val_y, 420.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
+                    ry += row_h + 4;
+                }
+                gy += gh + 16;
+            }
+            return;
+        }
+
+        // Submenus
+        let mut rows: Vec<(&str, String, String)> = Vec::new();
+        match self.settings_page {
+            SettingsPage::Display => {
+                rows.push(("sun", "Theme".into(), self.theme_mode.label().into()));
+                rows.push(("type", "Text size".into(), self.text_scale.label().into()));
+                rows.push(("display", "Brightness (Left/Right)".into(), format!("{}%", self.brightness_pct)));
+                rows.push(("motion", "Motion".into(), self.motion_policy.label().into()));
+            }
+            SettingsPage::Network => {
+                let conn = crate::sys_tools::current_wifi_ssid().unwrap_or_else(|| "Not connected".into());
+                rows.push(("wifi", "Wi-Fi radio".into(), if self.wifi_enabled { "On".into() } else { "Off".into() }));
+                rows.push(("search", "Scan & join Wi-Fi".into(), conn));
+                rows.push(("usb", "USB-C Gadget".into(), "10.66.0.1 (ACM + RNDIS)".into()));
+                rows.push(("tailscale", "Tailscale".into(), "On-demand".into()));
+            }
+            SettingsPage::WifiScan => {
+                if self.wifi_networks.is_empty() {
+                    rows.push(("wifi", "No networks found".into(), "Press B to go back".into()));
+                } else {
+                    for net in self.wifi_networks.iter().take(8) {
+                        let ic = if net.secured { "wifi_lock" } else { "wifi" };
+                        let right = if net.connected {
+                            format!("Connected ({} dBm)", net.signal_dbm)
+                        } else {
+                            format!("{} dBm", net.signal_dbm)
+                        };
+                        rows.push((ic, net.ssid.clone(), right));
+                    }
+                }
+            }
+            SettingsPage::Audio => {
+                rows.push(("volume", "Master volume (Left/Right)".into(), format!("{}%", self.volume_pct)));
+                rows.push(("audio", "Output device".into(), "RK817 Speaker / AUX".into()));
+            }
+            SettingsPage::Study => {
+                rows.push(("download", "Import .apkg from Inbox".into(), "/data/study/Inbox".into()));
+                rows.push(("sync", "Anki sync".into(), "CLI local sync ready".into()));
+                rows.push(("decks", "Collection".into(), format!("{} decks", self.decks.len())));
+            }
+            SettingsPage::Storage => {
+                let st = self.storage_cache.clone().unwrap_or_else(|| crate::sys_tools::StorageBreakdown::scan(&self.files.root_dir));
+                // Visual disk bar at top
+                let bar = DirtyRect { x: 48, y: 128, w: w.saturating_sub(96), h: 52 };
+                self.fb.fill_rounded_rect(bar, RADIUS_MD, pal.bg_surface);
+                let frac = if st.data_total > 0 { (st.data_used as f32 / st.data_total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let track = DirtyRect { x: 64, y: 162, w: w.saturating_sub(128), h: 10 };
+                self.fb.fill_rounded_rect(track, 5.0, pal.border_subtle);
+                let fw = ((track.w as f32) * frac).round().max(6.0) as u32;
+                self.fb.fill_rounded_rect(DirtyRect { x: track.x, y: track.y, w: fw.min(track.w), h: 10 }, 5.0, pal.accent_solid);
+                let cap_s = format!(
+                    "Study Data (/data): {} used / {} total ({} free)",
+                    crate::sys_tools::format_bytes(st.data_used),
+                    crate::sys_tools::format_bytes(st.data_total),
+                    crate::sys_tools::format_bytes(st.data_avail)
+                );
+                let _ = self.tt.draw_text_styled(&mut self.fb, 64, 134, (w - 128) as f32, mt.px * 0.9, mt.line_h, 600, false, TextAlign::Left, &cap_s, pal.text_primary, 128, 162);
+
+                let mut cy = 192u32;
+                for (name, bytes) in &st.categories {
+                    self.fb.draw_hline(48, cy + 44, w.saturating_sub(96), pal.border_subtle);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 60, (cy + 8) as i32, 420.0, mt.px, mt.line_h, 400, false, TextAlign::Left, name, pal.text_primary, cy as i32, (cy + 44) as i32);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (w - 300) as i32, (cy + 8) as i32, 240.0, mt.px, mt.line_h, 600, false, TextAlign::Right, &crate::sys_tools::format_bytes(*bytes), pal.text_secondary, cy as i32, (cy + 44) as i32);
+                    cy += 48;
+                }
+                let root_s = format!("{} / {}", crate::sys_tools::format_bytes(st.root_used), crate::sys_tools::format_bytes(st.root_total));
+                let _ = self.tt.draw_text_styled(&mut self.fb, 60, (cy + 8) as i32, 420.0, mt.px, mt.line_h, 400, false, TextAlign::Left, "System OS (/)", pal.text_secondary, cy as i32, (cy + 44) as i32);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (w - 300) as i32, (cy + 8) as i32, 240.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &root_s, pal.text_secondary, cy as i32, (cy + 44) as i32);
+
+                // Two action buttons at bottom
+                let acts = [("Refresh storage", 0usize), ("Clear memory caches", 1usize)];
+                let mut ay = 556u32;
+                for (lbl, i) in acts {
+                    let focused = i == self.settings_sub_idx;
+                    let rect = DirtyRect { x: 48, y: ay, w: w.saturating_sub(96), h: 64 };
+                    self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 72, (ay + 18) as i32, 500.0, rw.px * 0.9, rw.line_h, 500, false, TextAlign::Left, lbl, pal.text_primary, ay as i32, (ay + 64) as i32);
+                    ay += 70;
+                }
+                return;
+            }
+            SettingsPage::Battery => {
+                let t = &self.last_telemetry;
+                let (avg_w, drain, vrange, est) = self.battery_history.summary();
+                let pct_s = t.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
+                let cur_w = t.battery_power_mw.map(|mw| format!("{:.2} W", mw as f64 / 1000.0)).unwrap_or_else(|| "-- W".into());
+                let v_s = t.battery_voltage_uv.map(|uv| format!("{:.2} V", uv as f64 / 1_000_000.0)).unwrap_or_else(|| "-- V".into());
+                let stats_rows = [
+                    ("Live RK817 battery", format!("{pct_s}  ·  {v_s}  ·  {cur_w}")),
+                    ("Average power draw", avg_w.map(|w| format!("{w:.2} W")).unwrap_or_else(|| "Collecting...".into())),
+                    ("Drain rate & estimate", match (drain, est) {
+                        (Some(d), Some(e)) => format!("{d:.1}%/hr  (~{e:.1} hrs left)"),
+                        _ => "Collecting history...".into(),
+                    }),
+                    ("Voltage health range", vrange.map(|(lo, hi)| format!("{lo:.2} V – {hi:.2} V ({} samples)", self.battery_history.samples.len())).unwrap_or_else(|| "No samples yet".into())),
+                ];
+                let mut by = 132u32;
+                for (k, v) in stats_rows {
+                    self.fb.draw_hline(48, by + 56, w.saturating_sub(96), pal.border_subtle);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 56, (by + 12) as i32, 340.0, rw.px * 0.88, rw.line_h, 400, false, TextAlign::Left, k, pal.text_secondary, by as i32, (by + 56) as i32);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 400, (by + 14) as i32, (w - 456) as f32, mt.px, mt.line_h, 600, false, TextAlign::Right, &v, pal.text_primary, by as i32, (by + 56) as i32);
+                    by += 60;
+                }
+                // Battery % history sparkline box
+                let chart = DirtyRect { x: 48, y: 396, w: w.saturating_sub(96), h: 220 };
+                self.fb.fill_rounded_rect(chart, RADIUS_MD, pal.bg_surface);
+                self.fb.stroke_rounded_rect_inset(chart, RADIUS_MD, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, 68, 408, 400.0, mt.px * 0.9, mt.line_h, 600, false, TextAlign::Left, "Battery level over time (%)", pal.text_secondary, 400, 440);
+                let n = self.battery_history.samples.len().min(48);
+                if n > 0 {
+                    let slice = &self.battery_history.samples[self.battery_history.samples.len() - n..];
+                    let bar_w = ((chart.w.saturating_sub(48)) / (n as u32).max(1)).clamp(6, 24);
+                    for (i, smp) in slice.iter().enumerate() {
+                        let bh = (((smp.pct as f32) / 100.0) * 140.0).round().max(4.0) as u32;
+                        let bx = chart.x + 24 + (i as u32) * bar_w;
+                        let by_bar = chart.y + chart.h - 20 - bh;
+                        self.fb.fill_rounded_rect(DirtyRect { x: bx, y: by_bar, w: bar_w.saturating_sub(2).max(3), h: bh }, 2.0, pal.accent_solid);
+                    }
+                }
+                let rbtn = DirtyRect { x: 48, y: 636, w: w.saturating_sub(96), h: 64 };
+                self.draw_focus_box(rbtn, RADIUS_MD, true, pal.bg_canvas, pal);
+                let _ = self.tt.draw_text_styled(&mut self.fb, 72, 654, 400.0, rw.px * 0.9, rw.line_h, 500, false, TextAlign::Left, "Refresh battery sample", pal.text_primary, 636, 700);
+                return;
+            }
+            SettingsPage::System => {
+                rows.push(("pulse", "Stats for Nerds".into(), if self.nerds_mode { "Enabled".into() } else { "Off".into() }));
+                rows.push(("clock", "Clock recovery".into(), "Manual offline sync".into()));
+                rows.push(("power", "Power & restart".into(), "Reboot / Off >".into()));
+                if self.nerds_mode {
+                    rows.push(("stats", "Diagnostics & Hardware Monitor".into(), "PSS / CPU / mW >".into()));
+                }
+                rows.push(("download", "Software updates".into(), "Slot A (OTA dev)".into()));
+            }
+            SettingsPage::Root => {}
+        }
+
         let row_h = 68u32;
-        let mut y = 124u32;
+        let mut y = 132u32;
         for (i, (ic, name, val)) in rows.iter().enumerate() {
-            let focused = i == self.settings_idx;
+            let focused = i == self.settings_sub_idx;
             let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: row_h };
             self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
             self.fb.draw_icon(&mut self.icon_cache, ic, 68, (y + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
-            let name_y = (y + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
-            let val_y = (y + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
             let clip_y0 = y as i32;
             let clip_y1 = (y + row_h) as i32;
-            let _ = self.tt.draw_text_styled(&mut self.fb, 108, name_y, 380.0, rw.px, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
+            let name_y = (y + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+            let val_y = (y + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+            let _ = self.tt.draw_text_styled(&mut self.fb, 108, name_y, 380.0, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
             let _ = self.tt.draw_text_styled(&mut self.fb, (w - 504) as i32, val_y, 440.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
             y += 72;
         }
@@ -1926,6 +2577,7 @@ impl StudyApp {
                     ("decks", "Decks"),
                     ("card", "Resume review"),
                     ("file", "Slides"),
+                    ("folder", "Files"),
                     ("stats", "Study stats"),
                     ("settings", "Settings"),
                 ];
@@ -2034,6 +2686,91 @@ impl StudyApp {
                 let _ = self.tt.draw_text_styled(&mut self.fb, bx as i32 + 28, by as i32 + 24, 464.0, lb.px, lb.line_h, 600, false, TextAlign::Left, "Offline clock recovery required", pal.text_primary, 0, h as i32);
                 let msg = format!("Target UNIX time: {} (Left/Right: +-1h, Confirm: Apply)", self.clock_recovery_unix);
                 let _ = self.tt.draw_text_styled(&mut self.fb, bx as i32 + 28, by as i32 + 96, 464.0, mt.px, mt.line_h, 400, false, TextAlign::Left, &msg, pal.text_secondary, 0, h as i32);
+            }
+            Overlay::Osk => {
+                if let Some(osk) = self.osk.clone() {
+                    let panel = DirtyRect { x: 32, y: 76, w: w.saturating_sub(64), h: 616 };
+                    self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                    self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 56, 96, (w - 112) as f32, hd.px * 0.72, hd.line_h, 600, false, TextAlign::Left, &osk.title, pal.text_primary, 88, 140);
+                    let field = DirtyRect { x: 56, y: 146, w: w.saturating_sub(112), h: 76 };
+                    self.fb.fill_rounded_rect(field, RADIUS_MD, pal.bg_surface);
+                    self.fb.stroke_rounded_rect_inset(field, RADIUS_MD, 1.5, pal.border_strong);
+                    let disp = format!("{}|", osk.display_text());
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 74, 168, (field.w - 36) as f32, rw.px, rw.line_h, 500, false, TextAlign::Left, &disp, pal.text_primary, 146, 222);
+
+                    let char_rows = osk.char_rows();
+                    for (r, row_keys) in char_rows.iter().enumerate() {
+                        let ky = 242 + (r as u32) * 76;
+                        for (c, key) in row_keys.iter().enumerate() {
+                            let kx = 56 + (c as u32) * 92;
+                            let focused = osk.row == r && osk.col == c;
+                            let kr = DirtyRect { x: kx, y: ky, w: 84, h: 66 };
+                            self.draw_focus_box(kr, RADIUS_SM, focused, pal.bg_surface, pal);
+                            let _ = self.tt.draw_text_styled(&mut self.fb, kx as i32, (ky + 16) as i32, 84.0, rw.px * 0.95, rw.line_h, 600, false, TextAlign::Center, key, pal.text_primary, ky as i32, (ky + 66) as i32);
+                        }
+                    }
+                    let acts = osk.action_row_labels();
+                    let ay = 242 + 4 * 76;
+                    for (c, lbl) in acts.iter().enumerate() {
+                        let kx = 56 + (c as u32) * 154;
+                        let focused = osk.row == 4 && osk.col == c;
+                        let kr = DirtyRect { x: kx, y: ay, w: 144, h: 66 };
+                        self.draw_focus_box(kr, RADIUS_SM, focused, pal.bg_surface, pal);
+                        let _ = self.tt.draw_text_styled(&mut self.fb, kx as i32, (ay + 18) as i32, 144.0, mt.px, mt.line_h, 600, false, TextAlign::Center, lbl, pal.text_primary, ay as i32, (ay + 66) as i32);
+                    }
+                }
+            }
+            Overlay::FileActions => {
+                let mpw = 560u32.min(w.saturating_sub(48));
+                let mph = 480u32;
+                let mpx = (w - mpw) / 2;
+                let mpy = (h.saturating_sub(mph)) / 2;
+                let panel = DirtyRect { x: mpx, y: mpy, w: mpw, h: mph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 28) as i32, (mpy + 22) as i32, (mpw - 56) as f32, hd.px * 0.78, hd.line_h, 600, false, TextAlign::Left, "File actions", pal.text_primary, mpy as i32, (mpy + 72) as i32);
+                let acts = [
+                    ("copy", "Copy"),
+                    ("cut", "Cut"),
+                    ("paste", "Paste here"),
+                    ("rename", "Rename"),
+                    ("folder", "New folder"),
+                    ("trash", "Delete"),
+                ];
+                let mut ry = mpy + 82;
+                for (i, (ic, lbl)) in acts.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: mpx + 20, y: ry, w: mpw - 40, h: 58 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    let fg = if i == 5 { pal.status_error } else { pal.text_primary };
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (mpx + 38) as i32, (ry + 17) as i32, 24, Some(if focused { pal.focus_ring } else { fg }));
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 76) as i32, (ry + 14) as i32, (mpw - 110) as f32, rw.px * 0.9, rw.line_h, 500, false, TextAlign::Left, lbl, fg, ry as i32, (ry + 58) as i32);
+                    ry += 62;
+                }
+            }
+            Overlay::DeleteConfirm => {
+                let mpw = 600u32.min(w.saturating_sub(48));
+                let mph = 280u32;
+                let mpx = (w - mpw) / 2;
+                let mpy = (h.saturating_sub(mph)) / 2;
+                let panel = DirtyRect { x: mpx, y: mpy, w: mpw, h: mph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let fname = self.files.selected().map(|e| e.name.clone()).unwrap_or_else(|| "item".into());
+                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 28) as i32, (mpy + 24) as i32, (mpw - 56) as f32, hd.px * 0.78, hd.line_h, 600, false, TextAlign::Left, "Delete item?", pal.status_error, mpy as i32, (mpy + 72) as i32);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 28) as i32, (mpy + 76) as i32, (mpw - 56) as f32, mt.px, mt.line_h, 400, false, TextAlign::Left, &fname, pal.text_secondary, (mpy + 72) as i32, (mpy + 116) as i32);
+                let opts = [("close", "Cancel"), ("trash", "Delete permanently")];
+                let mut ry = mpy + 126;
+                for (i, (ic, lbl)) in opts.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: mpx + 24, y: ry, w: mpw - 48, h: 62 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    let fg = if i == 1 { pal.status_error } else { pal.text_primary };
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (mpx + 42) as i32, (ry + 19) as i32, 24, Some(if focused { pal.focus_ring } else { fg }));
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 80) as i32, (ry + 16) as i32, (mpw - 110) as f32, rw.px * 0.9, rw.line_h, 500, false, TextAlign::Left, lbl, fg, ry as i32, (ry + 62) as i32);
+                    ry += 68;
+                }
             }
             Overlay::None => {}
         }
