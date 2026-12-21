@@ -65,7 +65,14 @@ impl StudyBackend {
         mono_secs: u64,
         observed_wall_secs: Option<i64>,
     ) -> Result<Self, String> {
-        let col = CollectionBuilder::new(col_path)
+        if let Some(parent) = col_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut builder = CollectionBuilder::new(col_path);
+        if col_path.to_str() != Some(":memory:") {
+            builder.with_desktop_media_paths();
+        }
+        let col = builder
             .build()
             .map_err(|e| format!("failed to open Anki 26.11 collection: {e:?}"))?;
         let mut clock_guard = ClockGuard::load_or_init(clock_ckpt_path, mono_secs)
