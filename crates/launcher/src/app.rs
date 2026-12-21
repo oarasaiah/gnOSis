@@ -44,6 +44,12 @@ impl Activity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemPowerRequest {
+    Reboot,
+    PowerOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     None,
     CardActions,
@@ -51,6 +57,7 @@ pub enum Overlay {
     QuickSwitcher,
     QuickControls,
     ClockRecovery,
+    PowerConfirm,
 }
 
 #[allow(dead_code)]
@@ -87,6 +94,7 @@ pub enum AppAction {
     AdjustVolume(i32),
     ToggleWifi,
     RecoverClock(i64),
+    OpenPowerMenu,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +137,7 @@ pub struct StudyApp {
     pub home_focus_idx: usize,
     pub settings_idx: usize,
     pub overlay_idx: usize,
+    pub pending_power: Option<SystemPowerRequest>,
     pub brightness_pct: u8,
     pub volume_pct: u8,
     pub wifi_enabled: bool,
@@ -206,6 +215,7 @@ impl StudyApp {
             home_focus_idx: 0,
             settings_idx: 0,
             overlay_idx: 0,
+            pending_power: None,
             brightness_pct: 65,
             volume_pct: 45,
             wifi_enabled: false,
@@ -378,6 +388,16 @@ impl StudyApp {
                     Err(e) => Err(e),
                 }
             }
+            AppAction::OpenPowerMenu => {
+                if self.overlay == Overlay::PowerConfirm {
+                    self.overlay = Overlay::None;
+                    Ok("Closed power menu".into())
+                } else {
+                    self.overlay = Overlay::PowerConfirm;
+                    self.overlay_idx = 0;
+                    Ok("Opened power confirmation".into())
+                }
+            }
             AppAction::Back => {
                 if self.overlay != Overlay::None {
                     self.overlay = if self.overlay == Overlay::FlagPicker {
@@ -439,8 +459,9 @@ impl StudyApp {
             Overlay::CardActions => 7,
             Overlay::FlagPicker => 8,
             Overlay::QuickSwitcher => 5,
-            Overlay::QuickControls => 4,
+            Overlay::QuickControls => 5,
             Overlay::ClockRecovery => 2,
+            Overlay::PowerConfirm => 3,
             Overlay::None => 0,
         };
         match action {
@@ -548,9 +569,32 @@ impl StudyApp {
                         Ok(format!("Theme: {}", self.theme_mode.label()))
                     }
                     3 => self.toggle_wifi_checked(),
+                    4 => {
+                        self.overlay = Overlay::PowerConfirm;
+                        self.overlay_idx = 0;
+                        Ok("Opened power confirmation".into())
+                    }
                     _ => {
                         self.overlay = Overlay::None;
                         Ok("Closed quick controls".into())
+                    }
+                },
+                Overlay::PowerConfirm => match self.overlay_idx {
+                    1 => {
+                        self.overlay = Overlay::None;
+                        self.pending_power = Some(SystemPowerRequest::Reboot);
+                        self.toast = Some("Restarting safely...".into());
+                        Ok("Restart confirmed".into())
+                    }
+                    2 => {
+                        self.overlay = Overlay::None;
+                        self.pending_power = Some(SystemPowerRequest::PowerOff);
+                        self.toast = Some("Shutting down safely...".into());
+                        Ok("Power off confirmed".into())
+                    }
+                    _ => {
+                        self.overlay = Overlay::None;
+                        Ok("Cancelled power action".into())
                     }
                 },
                 Overlay::ClockRecovery => {
@@ -621,7 +665,7 @@ impl StudyApp {
                     Ok("Deck focus down".into())
                 }
                 Activity::Settings => {
-                    self.settings_idx = (self.settings_idx + 1).min(6);
+                    self.settings_idx = (self.settings_idx + 1).min(7);
                     Ok("Settings down".into())
                 }
                 Activity::AnkiReview => {
@@ -728,9 +772,14 @@ impl StudyApp {
                         self.activity = Activity::PowerHud;
                         Ok("Opened Power & diagnostics".into())
                     }
-                    _ => {
-                        self.toast = Some("Slot A active (executable OTA unverified)".into());
+                    6 => {
+                        self.toast = Some("Slot A active (OTA unverified)".into());
                         Err("Executable OTA update not yet implemented".into())
+                    }
+                    _ => {
+                        self.overlay = Overlay::PowerConfirm;
+                        self.overlay_idx = 0;
+                        Ok("Opened power confirmation".into())
                     }
                 },
                 Activity::AnkiReview => {
@@ -1366,32 +1415,37 @@ impl StudyApp {
 
     fn render_settings(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
-        let h = self.fb.height();
         self.draw_top_status_strip(pal);
         let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
         let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
         let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
 
-        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 56, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Settings", pal.text_primary, 0, h as i32);
+        let _ = self.tt.draw_text_styled(&mut self.fb, 48, 52, 480.0, hd.px, hd.line_h, 600, false, TextAlign::Left, "Settings", pal.text_primary, 0, 118);
 
-        let rows: [(&str, &str, String); 7] = [
+        let rows: [(&str, &str, String); 8] = [
             ("sun", "Theme", self.theme_mode.label().into()),
             ("type", "Text size", self.text_scale.label().into()),
             ("motion", "Motion", self.motion_policy.label().into()),
             ("wifi", "Network", if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() }),
             ("sync", "Anki sync", "Local ready".into()),
             ("pulse", "Power & diagnostics", "View >".into()),
-            ("download", "Software updates", "Slot A active (OTA unverified)".into()),
+            ("download", "Software updates", "Slot A (OTA dev)".into()),
+            ("power", "Power & restart", "Reboot / Off >".into()),
         ];
-        let mut y = 148u32;
+        let row_h = 68u32;
+        let mut y = 124u32;
         for (i, (ic, name, val)) in rows.iter().enumerate() {
             let focused = i == self.settings_idx;
-            let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 70 };
+            let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: row_h };
             self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
-            self.fb.draw_icon(&mut self.icon_cache, ic, 68, (y + 22) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
-            let _ = self.tt.draw_text_styled(&mut self.fb, 108, (y + 16) as i32, 460.0, rw.px, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, 0, h as i32);
-            let _ = self.tt.draw_text_styled(&mut self.fb, (w - 368) as i32, (y + 19) as i32, 300.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, 0, h as i32);
-            y += 74;
+            self.fb.draw_icon(&mut self.icon_cache, ic, 68, (y + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+            let name_y = (y + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+            let val_y = (y + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+            let clip_y0 = y as i32;
+            let clip_y1 = (y + row_h) as i32;
+            let _ = self.tt.draw_text_styled(&mut self.fb, 108, name_y, 380.0, rw.px, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
+            let _ = self.tt.draw_text_styled(&mut self.fb, (w - 504) as i32, val_y, 440.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
+            y += 72;
         }
     }
 
@@ -1410,15 +1464,21 @@ impl StudyApp {
             ("System memory", format!("{:.0} MiB free / {:.0} MiB total", t.mem_available_kib as f64 / 1024.0, t.mem_total_kib as f64 / 1024.0)),
             ("Threads & wakes", format!("{} threads - {} vol ctxt", t.proc.threads, t.proc.voluntary_ctxt_switches)),
             ("CPU governor", t.cpu_governor.clone().unwrap_or_else(|| "n/a".into())),
-            ("Battery & power", format!("{} - {:?} mW", t.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into()), t.battery_power_mw)),
-            ("Board & display", format!("{} - {}×{}", self.platform.profile().model_id, w, h)),
-            ("Media & icon cache", format!("{} KiB media - {} KiB icons", self.media_cache.used_bytes() / 1024, self.icon_cache.used_bytes() / 1024)),
+            ("Battery & power", {
+                let pct_s = t.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "--".into());
+                let pwr_s = t.battery_power_mw.map(|mw| format!("{:.2} W ({mw} mW)", mw as f64 / 1000.0)).unwrap_or_else(|| "-- mW".into());
+                format!("{pct_s} · {pwr_s}")
+            }),
+            ("Board & display", format!("{} · {}×{}", self.platform.profile().model_id, w, h)),
+            ("Media & icon cache", format!("{} KiB media · {} KiB icons", self.media_cache.used_bytes() / 1024, self.icon_cache.used_bytes() / 1024)),
         ];
         let mut y = 148u32;
         for (name, val) in rows {
             self.fb.draw_hline(48, y + 66, w.saturating_sub(96), pal.border_subtle);
-            let _ = self.tt.draw_text_styled(&mut self.fb, 56, (y + 16) as i32, 340.0, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Left, name, pal.text_secondary, 0, h as i32);
-            let _ = self.tt.draw_text_styled(&mut self.fb, 400, (y + 18) as i32, w.saturating_sub(456) as f32, mt.px, mt.line_h, 600, false, TextAlign::Right, &val, pal.text_primary, 0, h as i32);
+            let clip_y0 = y as i32;
+            let clip_y1 = (y + 66) as i32;
+            let _ = self.tt.draw_text_styled(&mut self.fb, 56, (y + 16) as i32, 300.0, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Left, name, pal.text_secondary, clip_y0, clip_y1);
+            let _ = self.tt.draw_text_styled(&mut self.fb, 364, (y + 18) as i32, w.saturating_sub(420) as f32, mt.px, mt.line_h, 600, false, TextAlign::Right, &val, pal.text_primary, clip_y0, clip_y1);
             y += 72;
         }
     }
@@ -1513,45 +1573,84 @@ impl StudyApp {
                 let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 220) as i32, (ry + 28) as i32, 184.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &vol_s, pal.text_secondary, 0, h as i32);
             }
             Overlay::QuickControls => {
-                let ph = 560u32;
+                let ph = 616u32;
                 let py = (h.saturating_sub(ph)) / 2;
                 let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
                 self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
                 self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
-                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 24) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Quick controls", pal.text_primary, 0, h as i32);
-                let items: [(&str, &str, Option<u8>, String); 4] = [
+                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 20) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Quick controls", pal.text_primary, py as i32, (py + 80) as i32);
+                let items: [(&str, &str, Option<u8>, String); 5] = [
                     ("sun", "Brightness", Some(self.brightness_pct), format!("{}%", self.brightness_pct)),
                     ("volume", "Volume", Some(self.volume_pct), format!("{}%", self.volume_pct)),
                     ("moon", "Theme", None, self.theme_mode.label().into()),
                     ("wifi", "Network", None, if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() }),
+                    ("power", "Power & restart", None, "Open >".into()),
                 ];
-                let mut ry = py + 94;
+                let row_h = 60u32;
+                let mut ry = py + 84;
                 for (i, (ic, lbl, slider, val)) in items.iter().enumerate() {
                     let focused = i == self.overlay_idx;
-                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 66 };
+                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: row_h };
                     self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
-                    self.fb.draw_icon(&mut self.icon_cache, ic, (px + 42) as i32, (ry + 21) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 80) as i32, (ry + 16) as i32, 260.0, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, lbl, pal.text_primary, 0, h as i32);
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (px + 42) as i32, (ry + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let clip_y0 = ry as i32;
+                    let clip_y1 = (ry + row_h) as i32;
+                    let lbl_y = (ry + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+                    let val_y = (ry + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 80) as i32, lbl_y, 240.0, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Left, lbl, pal.text_primary, clip_y0, clip_y1);
                     if let Some(pct) = slider {
-                        let tx = px + 380;
-                        let tw = 220u32;
-                        self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + 29, w: tw, h: 8 }, 4.0, pal.border_subtle);
+                        let tx = px + 330;
+                        let tw = 210u32;
+                        self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + 26, w: tw, h: 8 }, 4.0, pal.border_subtle);
                         let fw = ((tw as f32) * (*pct as f32 / 100.0)).round() as u32;
                         if fw > 0 {
-                            self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + 29, w: fw, h: 8 }, 4.0, pal.accent_solid);
+                            self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + 26, w: fw, h: 8 }, 4.0, pal.accent_solid);
                         }
+                        let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 140) as i32, val_y, 104.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
+                    } else {
+                        let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 336) as i32, val_y, 300.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
                     }
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + pw - 150) as i32, (ry + 19) as i32, 114.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, 0, h as i32);
-                    ry += 68;
+                    ry += 64;
                 }
                 // Tucked-away controller reference (never clutters the study screen!)
-                self.fb.draw_hline(px + 32, ry + 12, pw - 64, pal.border_subtle);
+                self.fb.draw_hline(px + 32, ry + 10, pw - 64, pal.border_subtle);
                 let left_ref = ["A - Reveal / select", "B - Back", "X - Undo", "Y - Actions"];
-                let right_ref = ["L2 - Again / L1 - Hard", "R1 - Good / R2 - Easy", "START - Switcher", "SELECT - Sync"];
+                let right_ref = ["L2 - Again / L1 - Hard", "R1 - Good / R2 - Easy", "START - Switcher", "POWER - Restart / Off"];
                 for i in 0..4 {
-                    let ly = (ry + 26 + (i as u32) * 32) as i32;
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 36) as i32, ly, 310.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, left_ref[i], pal.text_secondary, 0, h as i32);
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 390) as i32, ly, 330.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, right_ref[i], pal.text_secondary, 0, h as i32);
+                    let ly = (ry + 22 + (i as u32) * 32) as i32;
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 36) as i32, ly, 310.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, left_ref[i], pal.text_secondary, ly, ly + 30);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (px + 390) as i32, ly, 330.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, right_ref[i], pal.text_secondary, ly, ly + 30);
+                }
+            }
+            Overlay::PowerConfirm => {
+                let mpw = 620u32.min(w.saturating_sub(48));
+                let mph = 368u32;
+                let mpx = (w - mpw) / 2;
+                let mpy = (h.saturating_sub(mph)) / 2;
+                let panel = DirtyRect { x: mpx, y: mpy, w: mpw, h: mph };
+                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 32) as i32, (mpy + 24) as i32, (mpw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Power & restart", pal.text_primary, mpy as i32, (mpy + 76) as i32);
+                let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 32) as i32, (mpy + 78) as i32, (mpw - 64) as f32, mt.px * 0.92, mt.line_h, 400, false, TextAlign::Left, "Study progress and database will be saved safely.", pal.text_secondary, (mpy + 72) as i32, (mpy + 116) as i32);
+                let opts = [
+                    ("close", "Cancel", "Return to StudyOS"),
+                    ("sync", "Restart device", "Save & reboot"),
+                    ("power", "Power off", "Save & shut down"),
+                ];
+                let row_h = 68u32;
+                let mut ry = mpy + 128;
+                for (i, (ic, lbl, sub)) in opts.iter().enumerate() {
+                    let focused = i == self.overlay_idx;
+                    let r = DirtyRect { x: mpx + 24, y: ry, w: mpw - 48, h: row_h };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
+                    self.fb.draw_icon(&mut self.icon_cache, ic, (mpx + 42) as i32, (ry + (row_h - 24) / 2) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let clip_y0 = ry as i32;
+                    let clip_y1 = (ry + row_h) as i32;
+                    let lbl_y = (ry + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
+                    let sub_y = (ry + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + 80) as i32, lbl_y, 240.0, rw.px * 0.92, rw.line_h, 500, false, TextAlign::Left, lbl, pal.text_primary, clip_y0, clip_y1);
+                    let _ = self.tt.draw_text_styled(&mut self.fb, (mpx + mpw - 280) as i32, sub_y, 240.0, mt.px, mt.line_h, 400, false, TextAlign::Right, sub, pal.text_secondary, clip_y0, clip_y1);
+                    ry += 72;
                 }
             }
             Overlay::ClockRecovery => {

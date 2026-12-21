@@ -122,7 +122,7 @@ impl TypeMetrics {
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_MD: f32 = 12.0;
 pub const RADIUS_LG: f32 = 18.0;
-pub const FOCUS_STROKE_PX: f32 = 3.0;
+pub const FOCUS_STROKE_PX: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {

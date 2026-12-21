@@ -8,17 +8,19 @@ A dedicated, distraction-free, offline-first study OS built in Rust for affordab
 
 ## Features & Status
 
-### Verified Now (Native Software & QEMU ARM64)
+### Verified Now (Native Software, QEMU ARM64 & Physical R36 Ultra X Boot)
+- **Live RK3326 Hardware Boot**: Boots in ~13 seconds directly into native Rust StudyOS on `/dev/fb0` (`1024×768 @ 32 bpp`), using **`~17 MiB` app PSS** and **`~902 MiB` free RAM** (out of 959 MiB, 0 KiB swap), with real `rk817` PMIC power telemetry (`~1.5 W` at 78% backlight, 4×408 MHz), working gamepad controls, safe Power/Restart confirmation modal, `rk915` Wi-Fi driver probe, and wired USB-C Gadget (`ACM` serial + `RNDIS` Ethernet + opt-in key-only dev SSH on `10.66.0.1:22`).
 - **Anki Flashcard Engine**: Powered by Anki's official `26.11` `rslib` (FSRS), with offline reviews, deck tree navigation, undo, flags, suspend/bury, study stats, and CLI-tested local sync interoperability.
 - **Native StudyOS UI & Rich Card Display**: Light (*Warm Paper*) and Dark (*Low-Glare Charcoal*) themes, Atkinson Hyperlegible Next typography (with `DejaVuSans.ttf` fallback), 42 embedded SVG icons, Home / Deck Browser / Card Reviewer with real FSRS intervals / Overlays / Study Stats / Settings, plus HTML/CSS styling, Cloze, SVG & Canvas Image Occlusion, hints, zoom/pan, and bounded-memory image decoding with pure-Rust JPEG fallback.
 - **Offline Reliability**: Monotonic-anchored offline clock protection and manual clock recovery UI for RTC-less devices, crash-safe atomic storage writes, and verified review-integrity guards.
-- **Reproducible Bootable microSD Images**: 100% rootless, Debian-metadata-preserving 3-partition MBR image builder (`firmware/recipes/build_sbc_image.sh`), Option A external `INITRD` (`rdinit=/ultrax-init` with pure-MBR `PARTUUID` resolution, verified in layered QEMU ARM64 boot), and independent verifier (`scripts/verify_sbc_image.sh`).
+- **Reproducible Bootable microSD Images**: 100% rootless, Debian-metadata-preserving 3-partition MBR image builder (`firmware/recipes/build_sbc_image.sh`), Option A external `INITRD` (`rdinit=/ultrax-init` with pure-MBR `PARTUUID` resolution), and independent verifier (`scripts/verify_sbc_image.sh`).
 - **Browser Preview**: Test the study interface and live resource telemetry directly in a desktop web browser (`target/release/ultrax-launcher --web-preview`).
 
-### In Progress / Pending Physical Hardware Bring-Up (G4/G5)
-- **Physical R36 Ultra X Bring-Up**: Live boot on RK3326 hardware, `/dev/fb0` panel verification, physical `micro,gamepad` evdev keycodes, `rk817` PMIC power telemetry, ALSA audio output, `rk915` Wi-Fi association, Tailscale, and wired USB-C Gadget telemetry enumeration.
+### In Progress (Hardware Bring-Up & Next Modules)
+- **PDF Lecture Slides**: Fast native slide viewer with paging, zoom, and bounded page caching.
+- **Hardware Bring-Up Completion**: Real `rk915` Wi-Fi association, ALSA speaker/headphone audio output, Tailscale, backlight/idle power tuning, and clean custom Option B RK3326 kernel.
 - **On-Device UI Wiring & Executable A/B OTA**: Connecting UI sync/audio/volume controls end-to-end and implementing executable A/B slot installation with boot-health confirmation.
-- **Expanded Card Compatibility**: Broader CSS layout and complex deck template parity tested against desktop Anki.
+- **Expanded Card Compatibility**: Real-world deck testing and broader CSS/template parity against desktop Anki.
 
 ### Planned Study Modules
 - **PDF Lecture Slides**: Fast slide viewer with paging and zoom.

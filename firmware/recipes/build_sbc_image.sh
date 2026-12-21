@@ -13,6 +13,7 @@ DEB_CACHE="/workspace/artifacts/cache/bookworm_debs"
 OUT_IMG=""
 DRY_RUN=0
 CHOWN_UID=""
+DEV_SSH_PUBKEY=""
 DISK_ID_HEX="55583336"
 
 while [ $# -gt 0 ]; do
@@ -24,6 +25,7 @@ while [ $# -gt 0 ]; do
     --deb-cache) DEB_CACHE="$2"; shift 2 ;;
     --out) OUT_IMG="$2"; shift 2 ;;
     --chown-uid) CHOWN_UID="$2"; shift 2 ;;
+    --dev-ssh-pubkey) DEV_SSH_PUBKEY="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       echo "Usage: $0 --board <name> [--stock-backup <dir>] [--debian-qcow2 <file>] [--binary <arm64-bin>] [--deb-cache <dir>] [--out <file.img>] [--dry-run]"
@@ -62,6 +64,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     "$REPO/firmware/initramfs/build_initrd.py" \
     "$REPO/firmware/recipes/inject_ext4_rootless.py" \
     "$REPO/firmware/configs/ultrax-usb-gadget.sh" \
+    "$REPO/firmware/configs/logind-ultrax-power.conf" \
+    "$REPO/firmware/configs/systemd/ultrax-usb-ssh.service" \
     "$REPO/firmware/configs/systemd/ultrax-study.service" \
     "$REPO/firmware/configs/systemd/ultrax-power-init.service" \
     "$REPO/firmware/configs/systemd/ultrax-zram.service" \
@@ -161,6 +165,8 @@ mkdir -p \
   "$WORK/overlay/etc/ultrax" \
   "$WORK/overlay/etc/systemd/system/multi-user.target.wants" \
   "$WORK/overlay/etc/systemd/system/local-fs.target.wants" \
+  "$WORK/overlay/etc/systemd/logind.conf.d" \
+  "$WORK/overlay/etc/dropbear" \
   "$WORK/overlay/etc/modules-load.d" \
   "$WORK/overlay/usr/local/sbin" \
   "$WORK/overlay/usr/lib/firmware" \
@@ -181,7 +187,15 @@ cp "$WORK/sq_extract/usr/lib/firmware/rk915_patch.bin" "$WORK/overlay/usr/lib/fi
 cp -a "$WORK/sq_extract/usr/lib/kernel-overlays/base/lib/modules/5.10.160/." "$WORK/overlay/usr/lib/modules/5.10.160/"
 echo "rk915" > "$WORK/overlay/etc/modules-load.d/rk915.conf"
 
-for svc in ultrax-study.service ultrax-power-init.service ultrax-zram.service ultrax-usb-gadget.service; do
+cp "$REPO/firmware/configs/logind-ultrax-power.conf" "$WORK/overlay/etc/systemd/logind.conf.d/ultrax-power.conf"
+chmod 0644 "$WORK/overlay/etc/systemd/logind.conf.d/ultrax-power.conf"
+if [ -n "$DEV_SSH_PUBKEY" ] && [ -r "$DEV_SSH_PUBKEY" ]; then
+  mkdir -p "$WORK/overlay/root/.ssh"
+  chmod 0700 "$WORK/overlay/root/.ssh"
+  cp "$DEV_SSH_PUBKEY" "$WORK/overlay/root/.ssh/authorized_keys"
+  chmod 0600 "$WORK/overlay/root/.ssh/authorized_keys"
+fi
+for svc in ultrax-study.service ultrax-power-init.service ultrax-zram.service ultrax-usb-gadget.service ultrax-usb-ssh.service; do
   cp "$REPO/firmware/configs/systemd/$svc" "$WORK/overlay/etc/systemd/system/$svc"
   ln -sfn "/etc/systemd/system/$svc" "$WORK/overlay/etc/systemd/system/multi-user.target.wants/$svc"
 done
@@ -197,6 +211,16 @@ FSTAB
 
 echo "[6/8] Injecting overlay into P2 ext4 rootless (preserving all 26,000+ Debian inodes)..."
 python3 "$REPO/firmware/recipes/inject_ext4_rootless.py" "$WORK/p2.img" "$WORK/overlay"
+if [ -n "$DEV_SSH_PUBKEY" ] && [ -r "$DEV_SSH_PUBKEY" ]; then
+  debugfs -w "$WORK/p2.img" >/dev/null 2>&1 << "DBGSSH"
+set_inode_field /root/.ssh uid 0
+set_inode_field /root/.ssh gid 0
+set_inode_field /root/.ssh mode 040700
+set_inode_field /root/.ssh/authorized_keys uid 0
+set_inode_field /root/.ssh/authorized_keys gid 0
+set_inode_field /root/.ssh/authorized_keys mode 0100600
+DBGSSH
+fi
 e2fsck -fn "$WORK/p2.img" >/dev/null
 
 echo "[7/8] Building P1 FAT32 (ULTRAX_BOOT) & P3 ext4 (ULTRAX_DATA)..."

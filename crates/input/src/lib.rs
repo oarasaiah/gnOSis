@@ -30,6 +30,7 @@ pub enum StudyAction {
     ToggleSwitcher,
     ToggleQuickControls,
     ToggleTheme,
+    PowerButton,
     EmergencyExit,
 }
 
@@ -73,6 +74,7 @@ impl InputMapper {
         bindings.insert(0x2c0, StudyAction::ToggleHints); // BTN_SELECT
         bindings.insert(0x2c1, StudyAction::Menu); // BTN_START
         bindings.insert(0x2c4, StudyAction::EmergencyExit); // BTN_F
+        bindings.insert(116, StudyAction::PowerButton); // KEY_POWER (0x74)
         Self {
             bindings,
             debounce_ms,
@@ -145,6 +147,7 @@ impl InputMapper {
                 "ToggleSwitcher" => Some(StudyAction::ToggleSwitcher),
                 "ToggleQuickControls" => Some(StudyAction::ToggleQuickControls),
                 "ToggleTheme" => Some(StudyAction::ToggleTheme),
+                "PowerButton" => Some(StudyAction::PowerButton),
                 "EmergencyExit" => Some(StudyAction::EmergencyExit),
                 _ => None,
             };

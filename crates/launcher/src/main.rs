@@ -367,6 +367,7 @@ fn run_handheld(
                 StudyAction::ToggleSwitcher => Some(app::AppAction::ToggleSwitcher),
                 StudyAction::ToggleQuickControls => Some(app::AppAction::ToggleQuickControls),
                 StudyAction::ToggleTheme => Some(app::AppAction::ToggleTheme),
+                StudyAction::PowerButton => Some(app::AppAction::OpenPowerMenu),
                 StudyAction::SwitchView(0) => Some(app::AppAction::SwitchActivity(app::Activity::AnkiReview)),
                 StudyAction::SwitchView(1) => Some(app::AppAction::SwitchActivity(app::Activity::DeckSelect)),
                 StudyAction::SwitchView(2) => Some(app::AppAction::SwitchActivity(app::Activity::Stats)),
@@ -379,13 +380,26 @@ fn run_handheld(
                 if let Some(l) = &mut logger {
                     let _ = l.record(&ultrax_telemetry::sample_system_telemetry());
                 }
+                if app.pending_power.is_some() {
+                    running = false;
+                    break;
+                }
             }
         }
     }
+    let power_req = app.pending_power;
     if let Some(l) = &mut logger {
         let _ = l.flush();
     }
-    app.close()
+    app.close()?;
+    if let Some(req) = power_req {
+        let verb = match req {
+            app::SystemPowerRequest::Reboot => "reboot",
+            app::SystemPowerRequest::PowerOff => "poweroff",
+        };
+        let _ = std::process::Command::new("systemctl").arg(verb).status();
+    }
+    Ok(())
 }
 
 fn main() {
@@ -902,5 +916,50 @@ mod integrity_tests {
         assert_eq!(app.backend.inspect_revlog_and_cards().unwrap().total_revlogs, 1);
         app.close().unwrap();
         disp.cleanup().unwrap();
+    }
+
+    #[test]
+    fn power_confirm_modal_defaults_to_cancel_and_blocks_card_mutations() {
+        let mut mapper = InputMapper::default_sbc_with_keyboard(50);
+        assert_eq!(
+            mapper.handle_event(RawInputEvent {
+                code: 116,
+                state: KeyState::Pressed,
+                timestamp_ms: 100
+            }),
+            Some(StudyAction::PowerButton)
+        );
+        let dir = std::env::temp_dir().join(format!("ultrax_power_confirm_{}", std::process::id()));
+        let col_dir = dir.join("col");
+        std::fs::create_dir_all(&col_dir).unwrap();
+        let clock = Box::new(ultrax_anki_adapter::DeterministicClock::new(1_740_000_000, 100));
+        let mut app = app::StudyApp::open_with_size(&col_dir, clock, 1024, 768).unwrap();
+        // Open power modal -> defaults to 0 (Cancel)
+        let out = app.handle_action(app::AppAction::OpenPowerMenu);
+        assert!(out.ok);
+        assert_eq!(app.overlay, app::Overlay::PowerConfirm);
+        assert_eq!(app.overlay_idx, 0);
+        // Card mutations blocked while modal is open
+        assert!(!app.handle_action(app::AppAction::Grade(StudyGrade::Good)).ok);
+        assert!(!app.handle_action(app::AppAction::Bury).ok);
+        // Confirming default (0) cancels safely
+        let out = app.handle_action(app::AppAction::Confirm);
+        assert!(out.ok);
+        assert_eq!(app.overlay, app::Overlay::None);
+        assert_eq!(app.pending_power, None);
+        // Selecting 1 -> Reboot
+        app.handle_action(app::AppAction::OpenPowerMenu);
+        app.handle_action(app::AppAction::NavDown);
+        app.handle_action(app::AppAction::Confirm);
+        assert_eq!(app.pending_power, Some(app::SystemPowerRequest::Reboot));
+        // Selecting 2 -> PowerOff
+        app.pending_power = None;
+        app.handle_action(app::AppAction::OpenPowerMenu);
+        app.handle_action(app::AppAction::NavDown);
+        app.handle_action(app::AppAction::NavDown);
+        app.handle_action(app::AppAction::Confirm);
+        assert_eq!(app.pending_power, Some(app::SystemPowerRequest::PowerOff));
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

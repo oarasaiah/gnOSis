@@ -1,0 +1,15 @@
+[Unit]
+Description=UltraX Study OS Wired USB-C Dev SSH (10.66.0.1 key-only)
+After=ultrax-usb-gadget.service
+Wants=ultrax-usb-gadget.service
+ConditionPathExists=/root/.ssh/authorized_keys
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /etc/dropbear
+ExecStart=/usr/sbin/dropbear -F -E -s -g -R -p 10.66.0.1:22
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

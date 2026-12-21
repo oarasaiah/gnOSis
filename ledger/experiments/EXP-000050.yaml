@@ -1,0 +1,30 @@
+id: EXP-000050
+kind: experiment
+gate: G4
+agent: execution-agent
+started_utc: "2026-12-21T04:55:00Z"
+status: verified
+title: Supervised Physical Boot #2 on R36 Ultra X — live native video, telemetry, USB-C gadget & Boot #3 UX/SSH polish
+requirements:
+  - R01
+  - R08
+  - R11
+  - R23
+  - R24
+summary: >
+  Executed supervised Physical Boot #2 on the unmodified R36 Ultra X with the 6d79c7e image.
+  Native Rust StudyOS booted in ~13s directly onto /dev/fb0 (1024x768 @ 32bpp, stride 4096) with
+  crisp orientation, accurate Warm Paper/Charcoal colors, and working gamepad controls. Real RK817
+  PMIC telemetry recorded 16.7-17.1 MiB app PSS (5 threads, 0 bytes app disk writes), 901.6 MiB
+  free RAM out of 958.7 MiB (0 KiB swap used), 4x 408 MHz powersave CPUs, 1.49-1.59 W draw at
+  200/255 backlight (35-39 C SoC), rk915 SDIO probe with rfkill off, and live USB-C composite
+  gadget (ACM ttyACM0 + RNDIS Ethernet). Confirmed physical Reset is hardwired silicon reset
+  while Power (rk805 pwrkey, KEY_POWER 116) is software-interceptable. Implemented Boot #3 fixes:
+  per-row text clipping and wider value columns to eliminate 2-line overlap, 2px focus rim,
+  systemd-logind HandlePowerKey=ignore + safe PowerConfirm modal (Cancel default, Reboot/PowerOff
+  with clean Anki DB flush), and opt-in key-only Dropbear SSH strictly on USB-C 10.66.0.1:22.
+metrics:
+  physical_boot2_video_and_input: "PASS (1024x768 @ 32bpp /dev/fb0, right-side-up, gamepad controls working)"
+  physical_boot2_memory: "16.7-17.1 MiB app PSS; 901.6 MiB / 958.7 MiB free RAM; 0 KiB swap"
+  physical_boot2_power_rk817: "1.49-1.59 W (3.88-3.89 V, -384..-475 mA) at 200/255 backlight, 408 MHz"
+  physical_boot2_usb_gadget: "PASS (1d6b:0104 ACM /dev/ttyACM0 + RNDIS UP,LOWER_UP in 13.3s)"

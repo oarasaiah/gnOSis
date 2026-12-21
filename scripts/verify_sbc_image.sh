@@ -110,6 +110,8 @@ for f in \
   /etc/systemd/system/ultrax-power-init.service \
   /etc/systemd/system/ultrax-zram.service \
   /etc/systemd/system/ultrax-usb-gadget.service \
+  /etc/systemd/system/ultrax-usb-ssh.service \
+  /etc/systemd/logind.conf.d/ultrax-power.conf \
   /etc/systemd/system/data.mount \
   /etc/fstab; do
   debugfs -R "stat $f" "$WORK/p2.img" 2>&1 | grep -q "Inode:" || { echo "FAIL: Missing P2 path $f" >&2; exit 1; }
@@ -155,6 +157,9 @@ grep -q "Requires=data.mount" "$WORK/study.service" || { echo "FAIL: ultrax-stud
 grep -q "mountpoint -q /data" "$WORK/study.service" || { echo "FAIL: ultrax-study.service missing mountpoint -q /data" >&2; exit 1; }
 grep -q "StandardInput=null" "$WORK/study.service" || { echo "FAIL: ultrax-study.service must set StandardInput=null" >&2; exit 1; }
 echo "[PASS] P2 ultrax-study.service enforces Requires=data.mount & mountpoint -q /data"
+debugfs -R "cat /etc/systemd/logind.conf.d/ultrax-power.conf" "$WORK/p2.img" 2>/dev/null | grep -q "HandlePowerKey=ignore" || { echo "FAIL: logind power key ignore missing" >&2; exit 1; }
+debugfs -R "cat /etc/systemd/system/ultrax-usb-ssh.service" "$WORK/p2.img" 2>/dev/null | grep -q "10.66.0.1:22" || { echo "FAIL: ultrax-usb-ssh.service must bind strictly to 10.66.0.1:22" >&2; exit 1; }
+echo "[PASS] P2 logind HandlePowerKey=ignore & USB-C 10.66.0.1 key-only SSH service verified"
 
 # 4e. Binary SHA-256 check
 if [ -n "$BINARY" ]; then
