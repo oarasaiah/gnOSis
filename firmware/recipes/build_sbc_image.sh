@@ -122,8 +122,12 @@ open(sys.argv[2], "w").write(patched)
 PYEOF
 dtc -q -I dts -O dtb -o "$WORK/boot_files/rk3326-evb-lp3-v12-linux.dtb" "$WORK/board_patched.dts"
 
-echo "[3/8] Building Option A early userspace (/ultrax-initrd.gz with static ARM64 busybox)..."
-BB_DEB="$(ls "$DEB_CACHE"/busybox-static_*_arm64.deb | head -n1)"
+echo "[3/8] Verifying Bookworm ARM64 .deb cache against SHA256SUMS.txt (strict 1:1) & building Option A initrd..."
+diff -u <(ls "$DEB_CACHE"/*.deb | xargs -n1 basename | sort) <(awk '{print $2}' "$DEB_CACHE/SHA256SUMS.txt" | sort) >/dev/null || { echo "ERROR: $DEB_CACHE/*.deb does not match SHA256SUMS.txt 1:1" >&2; exit 1; }
+(cd "$DEB_CACHE" && awk '{print $1"  "$2}' SHA256SUMS.txt | sha256sum -c - >/dev/null)
+BB_NAME="$(awk '$2 ~ /^busybox-static_.*_arm64\.deb$/ {print $2; exit}' "$DEB_CACHE/SHA256SUMS.txt")"
+test -n "$BB_NAME"
+BB_DEB="$DEB_CACHE/$BB_NAME"
 dpkg-deb -x "$BB_DEB" "$WORK/bb_pkg"
 BB_BIN="$WORK/bb_pkg/bin/busybox"
 test -x "$BB_BIN"
@@ -144,13 +148,12 @@ truncate -s 2048M "$WORK/p2.img"
 resize2fs "$WORK/p2.img" >/dev/null 2>&1
 tune2fs -L ULTRAX_ROOT "$WORK/p2.img" >/dev/null 2>&1
 
-echo "[5/8] Verifying Bookworm ARM64 .deb SHA-256s & staging overlay..."
-(cd "$DEB_CACHE" && awk '{print $1"  "$2}' SHA256SUMS.txt | sha256sum -c - >/dev/null)
-for deb in "$DEB_CACHE"/*.deb; do
-  base="$(basename "$deb")"
+echo "[5/8] Staging verified Bookworm ARM64 runtime .debs + StudyOS overlay..."
+while read -r _sha base _pkg; do
+  [ -z "$base" ] && continue
   [[ "$base" == busybox-static_* ]] && continue
-  dpkg-deb -x "$deb" "$WORK/overlay"
-done
+  dpkg-deb -x "$DEB_CACHE/$base" "$WORK/overlay"
+done < "$DEB_CACHE/SHA256SUMS.txt"
 
 mkdir -p \
   "$WORK/overlay/opt/ultrax/slots/slot_a" \
@@ -187,7 +190,7 @@ ln -sfn /etc/systemd/system/data.mount "$WORK/overlay/etc/systemd/system/local-f
 
 cat > "$WORK/overlay/etc/fstab" << FSTAB
 LABEL=ULTRAX_ROOT          /      ext4  defaults,noatime,errors=remount-ro                 0 1
-PARTUUID=${DISK_ID_HEX}-01 /boot  vfat  defaults,noatime,nofail,x-systemd.device-timeout=5s 0 2
+PARTUUID=${DISK_ID_HEX}-01 /boot  vfat  defaults,noatime,nofail,x-systemd.device-timeout=60s 0 2
 LABEL=ULTRAX_DATA          /data  ext4  defaults,noatime,errors=remount-ro                 0 2
 tmpfs                      /tmp   tmpfs defaults,nosuid,nodev,size=128M                    0 0
 FSTAB

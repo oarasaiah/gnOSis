@@ -246,6 +246,23 @@ impl StudyApp {
         }
     }
 
+    fn toggle_wifi_checked(&mut self) -> Result<String, String> {
+        let target = !self.wifi_enabled;
+        match ultrax_platform::power::SysfsPowerControl::system_default()
+            .set_wifi_soft_block(!target)
+        {
+            Ok(n) if n > 0 => {
+                self.wifi_enabled = target;
+                Ok(if target { "Wi-Fi on".into() } else { "Offline".into() })
+            }
+            Ok(_) => {
+                self.wifi_enabled = false;
+                Err("No Wi-Fi rfkill device detected".into())
+            }
+            Err(e) => Err(format!("Wi-Fi toggle failed: {e}")),
+        }
+    }
+
     fn transition_activity(&mut self, next: Activity) {
         if self.activity == Activity::AnkiReview && next != Activity::AnkiReview {
             self.revealed = false;
@@ -347,12 +364,7 @@ impl StudyApp {
                 self.volume_pct = (self.volume_pct as i32 + d).clamp(0, 100) as u8;
                 Ok(format!("Volume {}%", self.volume_pct))
             }
-            AppAction::ToggleWifi => {
-                self.wifi_enabled = !self.wifi_enabled;
-                let _ = ultrax_platform::power::SysfsPowerControl::system_default()
-                    .set_wifi_soft_block(!self.wifi_enabled);
-                Ok(if self.wifi_enabled { "Wi-Fi on".into() } else { "Offline".into() })
-            }
+            AppAction::ToggleWifi => self.toggle_wifi_checked(),
             AppAction::RecoverClock(ts) => {
                 let mono = self.clock.mono_secs();
                 match self.backend.recover_clock_manual(ts, mono) {
@@ -465,10 +477,7 @@ impl StudyApp {
                     self.theme_mode = self.theme_mode.toggle();
                     Ok(format!("Theme: {}", self.theme_mode.label()))
                 }
-                3 => {
-                    self.wifi_enabled = !self.wifi_enabled;
-                    Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
-                }
+                3 => self.toggle_wifi_checked(),
                 _ => Ok("".into()),
             },
             AppAction::NavRight if self.overlay == Overlay::QuickControls => match self.overlay_idx {
@@ -486,10 +495,7 @@ impl StudyApp {
                     self.theme_mode = self.theme_mode.toggle();
                     Ok(format!("Theme: {}", self.theme_mode.label()))
                 }
-                3 => {
-                    self.wifi_enabled = !self.wifi_enabled;
-                    Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
-                }
+                3 => self.toggle_wifi_checked(),
                 _ => Ok("".into()),
             },
             AppAction::Confirm | AppAction::Reveal => match self.overlay {
@@ -541,12 +547,7 @@ impl StudyApp {
                         self.theme_mode = self.theme_mode.toggle();
                         Ok(format!("Theme: {}", self.theme_mode.label()))
                     }
-                    3 => {
-                        self.wifi_enabled = !self.wifi_enabled;
-                        let _ = ultrax_platform::power::SysfsPowerControl::system_default()
-                            .set_wifi_soft_block(!self.wifi_enabled);
-                        Ok(if self.wifi_enabled { "Wi-Fi".into() } else { "Offline".into() })
-                    }
+                    3 => self.toggle_wifi_checked(),
                     _ => {
                         self.overlay = Overlay::None;
                         Ok("Closed quick controls".into())
@@ -717,13 +718,10 @@ impl StudyApp {
                         self.motion_policy = self.motion_policy.next();
                         Ok(format!("Motion: {}", self.motion_policy.label()))
                     }
-                    3 => {
-                        self.wifi_enabled = !self.wifi_enabled;
-                        Ok(if self.wifi_enabled { "Wi-Fi on".into() } else { "Offline".into() })
-                    }
+                    3 => self.toggle_wifi_checked(),
                     4 => {
-                        self.toast = Some("Anki sync ready".into());
-                        Ok("Sync checked".into())
+                        self.toast = Some("On-device sync UI unavailable (use CLI)".into());
+                        Err("On-device sync UI not yet implemented".into())
                     }
                     5 => {
                         self.last_telemetry = sample_system_telemetry();
@@ -731,8 +729,8 @@ impl StudyApp {
                         Ok("Opened Power & diagnostics".into())
                     }
                     _ => {
-                        self.toast = Some("A/B OTA slot healthy".into());
-                        Ok("Updates checked".into())
+                        self.toast = Some("Slot A active (executable OTA unverified)".into());
+                        Err("Executable OTA update not yet implemented".into())
                     }
                 },
                 Activity::AnkiReview => {
