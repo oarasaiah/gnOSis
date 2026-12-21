@@ -404,6 +404,149 @@ pub fn parse_iw_scan_output(raw: &str, connected_ssid: Option<&str>) -> Vec<Wifi
     out
 }
 
+const WIFI_CONF_PATH: &str = "/data/study/wifi_networks.conf";
+const WPA_HEADER: &str = "ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n\n";
+
+pub fn unblock_wifi_rfkill() {
+    if let Ok(rd) = std::fs::read_dir("/sys/class/rfkill") {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if std::fs::read_to_string(p.join("type"))
+                .map(|t| t.trim() == "wlan")
+                .unwrap_or(false)
+            {
+                let _ = std::fs::write(p.join("soft"), b"0\n");
+            }
+        }
+    }
+}
+
+pub fn stop_wpa_supplicant_wlan0() {
+    let _ = Command::new("pkill")
+        .args(["-TERM", "-f", "wpa_supplicant.*wlan0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..12 {
+        let alive = Command::new("pgrep")
+            .args(["-f", "wpa_supplicant.*wlan0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file("/run/wpa_supplicant/wlan0");
+    let _ = std::fs::remove_file("/var/run/wpa_supplicant/wlan0");
+}
+
+pub fn parse_ipv4_from_ip_addr(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for (i, &t) in toks.iter().enumerate() {
+            if t == "inet" {
+                if let Some(&cidr) = toks.get(i + 1) {
+                    let ip = cidr.split('/').next().unwrap_or("");
+                    if !ip.is_empty() && ip != "127.0.0.1" {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn current_wifi_ipv4() -> Option<String> {
+    let out = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ipv4_from_ip_addr(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses `network={...}` blocks from a wpa_supplicant config, preserving all other SSIDs
+/// and replacing/appending the block for `target_ssid`.
+pub fn upsert_wpa_network_block(existing: &str, target_ssid: &str, new_block: &str) -> String {
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut in_net = false;
+    let mut cur_ssid = String::new();
+    for line in existing.lines() {
+        let t = line.trim();
+        if !in_net {
+            if t.starts_with("network={") {
+                in_net = true;
+                cur.clear();
+                cur_ssid.clear();
+                cur.push_str(line);
+                cur.push('\n');
+            }
+        } else {
+            cur.push_str(line);
+            cur.push('\n');
+            if let Some(rest) = t.strip_prefix("ssid=\"") {
+                if let Some(end) = rest.find('"') {
+                    cur_ssid = rest[..end].to_string();
+                }
+            }
+            if t == "}" {
+                in_net = false;
+                if !cur_ssid.is_empty() && cur_ssid != target_ssid {
+                    blocks.push((cur_ssid.clone(), cur.clone()));
+                }
+            }
+        }
+    }
+    blocks.push((target_ssid.to_string(), format!("{}\n", new_block.trim())));
+    let mut out = String::from(WPA_HEADER);
+    for (_, blk) in blocks {
+        out.push_str(&blk);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn list_saved_wifi_ssids_from_str(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("ssid=\"") {
+            if let Some(end) = rest.find('"') {
+                let s = &rest[..end];
+                if !s.is_empty() && !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn list_saved_wifi_ssids() -> Vec<String> {
+    std::fs::read_to_string(WIFI_CONF_PATH)
+        .map(|raw| list_saved_wifi_ssids_from_str(&raw))
+        .unwrap_or_default()
+}
+
+pub fn has_saved_wifi_network(ssid: &str) -> bool {
+    list_saved_wifi_ssids().iter().any(|s| s == ssid)
+}
+
+pub fn forget_saved_wifi_networks() -> Result<String, String> {
+    stop_wpa_supplicant_wlan0();
+    let _ = std::fs::remove_file(WIFI_CONF_PATH);
+    let _ = std::fs::remove_file("/etc/wpa_supplicant/wpa_supplicant-wlan0.conf");
+    Ok("Forgot all saved Wi-Fi networks".into())
+}
+
 pub fn current_wifi_ssid() -> Option<String> {
     let out = Command::new("iw").args(["dev", "wlan0", "link"]).output().ok()?;
     if !out.status.success() {
@@ -422,36 +565,97 @@ pub fn current_wifi_ssid() -> Option<String> {
 }
 
 pub fn scan_wifi_networks() -> Result<Vec<WifiNetwork>, String> {
+    unblock_wifi_rfkill();
     let _ = Command::new("ip").args(["link", "set", "wlan0", "up"]).status();
-    let out = Command::new("iw")
-        .args(["dev", "wlan0", "scan"])
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let out = Command::new("iw")
+            .args(["dev", "wlan0", "scan"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("iw scan unavailable: {e}"))?;
+        if out.status.success() {
+            let connected = current_wifi_ssid();
+            return Ok(parse_iw_scan_output(
+                &String::from_utf8_lossy(&out.stdout),
+                connected.as_deref(),
+            ));
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if attempt == 0 && last_err.to_ascii_lowercase().contains("busy") {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
+        break;
+    }
+    Err(format!("Wi-Fi scan failed: {last_err}"))
+}
+
+fn start_wpa_and_wait_dhcp(target_ssid: Option<&str>) -> Result<String, String> {
+    unblock_wifi_rfkill();
+    let _ = Command::new("ip").args(["link", "set", "wlan0", "up"]).status();
+    stop_wpa_supplicant_wlan0();
+
+    let out = Command::new("wpa_supplicant")
+        .args(["-B", "-D", "nl80211,wext", "-i", "wlan0", "-c", WIFI_CONF_PATH])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("iw scan unavailable: {e}"))?;
+        .map_err(|e| format!("wpa_supplicant start failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "Wi-Fi scan failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "wpa_supplicant failed to start".into()
+        } else {
+            format!("wpa_supplicant error: {err}")
+        });
     }
-    let connected = current_wifi_ssid();
-    Ok(parse_iw_scan_output(
-        &String::from_utf8_lossy(&out.stdout),
-        connected.as_deref(),
-    ))
+
+    let _ = Command::new("networkctl").args(["reconfigure", "wlan0"]).status();
+
+    // Poll up to 10 seconds for association + DHCP IPv4
+    let mut last_ssid: Option<String> = None;
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if let Some(ssid) = current_wifi_ssid() {
+            let matched = target_ssid.map(|t| t == ssid).unwrap_or(true);
+            if matched {
+                last_ssid = Some(ssid.clone());
+                if let Some(ip) = current_wifi_ipv4() {
+                    let _ = Command::new("timedatectl").args(["set-ntp", "true"]).status();
+                    return Ok(format!("Connected to {ssid} ({ip})"));
+                }
+            }
+        }
+    }
+    if let Some(ssid) = last_ssid {
+        Err(format!("Joined {ssid} (waiting for DHCP IP)"))
+    } else if let Some(t) = target_ssid {
+        Err(format!("Could not join {t} (check password)"))
+    } else {
+        Err("No saved Wi-Fi network in range".into())
+    }
+}
+
+pub fn reconnect_saved_wifi() -> Result<String, String> {
+    if !Path::new(WIFI_CONF_PATH).exists() {
+        return Err("No saved Wi-Fi networks".into());
+    }
+    start_wpa_and_wait_dhcp(None)
 }
 
 pub fn connect_wifi_network(ssid: &str, passphrase: Option<&str>) -> Result<String, String> {
     if ssid.is_empty() || ssid.contains('\n') || ssid.contains('\r') || ssid.contains('"') {
         return Err("Invalid SSID".into());
     }
-    let conf_path = Path::new("/etc/wpa_supplicant/wpa_supplicant-wlan0.conf");
+    let conf_path = Path::new(WIFI_CONF_PATH);
     if let Some(parent) = conf_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut conf = String::from("ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\n\n");
-    if let Some(pass) = passphrase {
+    let existing = std::fs::read_to_string(conf_path).unwrap_or_default();
+
+    let updated = if let Some(pass) = passphrase {
         if pass.len() < 8 || pass.len() > 63 {
             return Err("WPA passphrase must be 8–63 characters".into());
         }
@@ -463,34 +667,32 @@ pub fn connect_wifi_network(ssid: &str, passphrase: Option<&str>) -> Result<Stri
         if !out.status.success() {
             return Err("wpa_passphrase rejected credentials".into());
         }
-        // Strip cleartext `#psk=...` comment line before persisting
+        let mut blk = String::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             if !line.trim_start().starts_with("#psk=") {
-                conf.push_str(line);
-                conf.push('\n');
+                blk.push_str(line);
+                blk.push('\n');
             }
         }
+        upsert_wpa_network_block(&existing, ssid, &blk)
+    } else if has_saved_wifi_network(ssid) {
+        // Reconnect using already-saved credentials without overwriting
+        existing
     } else {
-        conf.push_str(&format!("network={{\n  ssid=\"{ssid}\"\n  key_mgmt=NONE\n}}\n"));
-    }
-    std::fs::write(conf_path, conf).map_err(|e| format!("write wpa_supplicant conf: {e}"))?;
+        let blk = format!("network={{\n\tssid=\"{ssid}\"\n\tkey_mgmt=NONE\n}}\n");
+        upsert_wpa_network_block(&existing, ssid, &blk)
+    };
+
+    let tmp = conf_path.with_extension("conf.tmp");
+    std::fs::write(&tmp, &updated).map_err(|e| format!("write wifi conf: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(conf_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    let _ = Command::new("ip").args(["link", "set", "wlan0", "up"]).status();
-    let _ = Command::new("pkill").args(["-f", "wpa_supplicant.*wlan0"]).status();
-    let st = Command::new("wpa_supplicant")
-        .args(["-B", "-i", "wlan0", "-c", "/etc/wpa_supplicant/wpa_supplicant-wlan0.conf"])
-        .status()
-        .map_err(|e| format!("wpa_supplicant start failed: {e}"))?;
-    if !st.success() {
-        return Err("wpa_supplicant failed to start".into());
-    }
-    let _ = Command::new("networkctl").args(["reconfigure", "wlan0"]).status();
-    let _ = Command::new("dhclient").args(["-nw", "wlan0"]).status();
-    Ok(format!("Connecting to {ssid}..."))
+    std::fs::rename(&tmp, conf_path).map_err(|e| format!("rename wifi conf: {e}"))?;
+
+    start_wpa_and_wait_dhcp(Some(ssid))
 }
 
 
@@ -589,6 +791,31 @@ BSS aa:bb:cc:dd:ee:02(on wlan0)
         assert!(nets[0].secured);
         assert_eq!(nets[1].ssid, "HomeNet");
         assert_eq!(nets[1].signal_dbm, -48);
+    }
+
+    #[test]
+    fn wpa_upsert_preserves_other_networks_and_updates_existing() {
+        let b1 = "network={\n\tssid=\"Home\"\n\tpsk=1111\n}\n";
+        let c1 = upsert_wpa_network_block("", "Home", b1);
+        assert_eq!(list_saved_wifi_ssids_from_str(&c1), vec!["Home"]);
+        assert!(!c1.contains("GROUP=netdev"));
+
+        let b2 = "network={\n\tssid=\"Campus\"\n\tpsk=2222\n}\n";
+        let c2 = upsert_wpa_network_block(&c1, "Campus", b2);
+        assert_eq!(list_saved_wifi_ssids_from_str(&c2), vec!["Home", "Campus"]);
+
+        let b1_new = "network={\n\tssid=\"Home\"\n\tpsk=9999\n}\n";
+        let c3 = upsert_wpa_network_block(&c2, "Home", b1_new);
+        assert_eq!(list_saved_wifi_ssids_from_str(&c3), vec!["Campus", "Home"]);
+        assert!(c3.contains("psk=9999"));
+        assert!(!c3.contains("psk=1111"));
+    }
+
+    #[test]
+    fn parses_ipv4_from_ip_addr_output() {
+        let sample = "3: wlan0    inet 192.168.1.42/24 metric 1024 brd 192.168.1.255 scope global dynamic wlan0\\       valid_lft 86399sec preferred_lft 86399sec\n";
+        assert_eq!(parse_ipv4_from_ip_addr(sample).as_deref(), Some("192.168.1.42"));
+        assert_eq!(parse_ipv4_from_ip_addr("1: lo inet 127.0.0.1/8 scope host lo\n"), None);
     }
 
     #[test]

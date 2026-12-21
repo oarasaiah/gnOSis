@@ -35,6 +35,7 @@ pub enum OskPurpose {
     AnkiSyncPass { username: String },
     AnkiSyncEndpoint,
     DeckSteps { is_relearn: bool },
+    #[allow(dead_code)]
     TypeAnswer,
 }
 

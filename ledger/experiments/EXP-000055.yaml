@@ -1,0 +1,28 @@
+id: EXP-000055
+kind: experiment
+agent: antigravity
+started_utc: "2026-12-21T15:38:00Z"
+requirements: [R04, R06, R26]
+date: 2026-12-21
+gate: G3
+title: Fix Deploy Path (/opt/ultrax/current) and Repair On-Device Wi-Fi Association, Multi-Network Persistence & DHCP
+status: passed
+summary: >
+  Diagnosed two live hardware issues on R36 Ultra X: (1) ultrax-study.service executes
+  /opt/ultrax/current/ultrax-launcher (previous hot-deploy went to /usr/local/bin/ultrax-launcher);
+  (2) wpa_supplicant failed on device because wpa_supplicant-wlan0.conf specified GROUP=netdev
+  (group netdev does not exist on rootfs), rfkill was soft-blocked, pkill raced with socket cleanup,
+  and saved networks were overwritten on each join. Fixed all Wi-Fi issues in sys_tools.rs and app.rs
+  with persistent 0600 /data/study/wifi_networks.conf, rfkill unblock, clean wpa_supplicant restart,
+  10s association + DHCP IPv4 verification, startup auto-reconnect, live SSID+IP display, and Forget
+  Saved Networks UI. Verified 59/59 workspace tests (0 warnings), ARM64 release (GLIBC <= 2.35),
+  and live hot-deploy to /opt/ultrax/current/ultrax-launcher.
+commands:
+  - ./infra/dev/run_dev.sh bash -lc 'cd /workspace/repo && cargo test --workspace && cargo check -p ultrax-launcher --features desktop-preview'
+  - ./infra/dev/run_bookworm_arm64.sh bash -c 'cd /workspace/repo && CARGO_TARGET_DIR=/workspace/artifacts/cache/ws_target_bookworm cargo build --release --target aarch64-unknown-linux-gnu -p ultrax-launcher'
+results:
+  workspace_tests: "59/59 PASS (0 warnings)"
+  desktop_preview_check: "PASS (0 warnings)"
+  arm64_release_sha256: "636593acd28d8065189a15e2dc623ba0a4cfd3d9169649f3ed51b9b4990d21e6"
+  arm64_glibc_max: "GLIBC_2.35"
+  hardware_deploy: "Live hot-deployed to /opt/ultrax/current/ultrax-launcher on R36 Ultra X (10.66.0.1), ultrax-study active"

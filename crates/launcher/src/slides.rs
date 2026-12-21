@@ -20,6 +20,7 @@ pub struct SlideEntry {
     pub rel_key: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+    #[allow(dead_code)]
     pub last_page: Option<u32>,
 }
 

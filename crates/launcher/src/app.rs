@@ -526,6 +526,11 @@ impl StudyApp {
             }
         }
         app.refresh_active_deck_options();
+        if app.wifi_enabled {
+            std::thread::spawn(|| {
+                let _ = crate::sys_tools::reconnect_saved_wifi();
+            });
+        }
         app.record_battery_snapshot();
         app.rebuild_cached_doc();
         app.render_frame();
@@ -605,7 +610,17 @@ impl StudyApp {
             Ok(n) if n > 0 => {
                 self.wifi_enabled = target;
                 self.save_settings();
-                Ok(if target { "Wi-Fi on".into() } else { "Offline".into() })
+                if target {
+                    if !crate::sys_tools::list_saved_wifi_ssids().is_empty() {
+                        std::thread::spawn(|| {
+                            let _ = crate::sys_tools::reconnect_saved_wifi();
+                        });
+                    }
+                    Ok("Wi-Fi on".into())
+                } else {
+                    crate::sys_tools::stop_wpa_supplicant_wlan0();
+                    Ok("Offline".into())
+                }
             }
             Ok(_) => {
                 self.wifi_enabled = false;
@@ -1310,9 +1325,17 @@ impl StudyApp {
                         return match purpose {
                             crate::osk::OskPurpose::WifiPassphrase { ssid } => {
                                 let res = crate::sys_tools::connect_wifi_network(&ssid, Some(&value));
-                                if res.is_ok() {
-                                    self.wifi_enabled = true;
-                                    self.save_settings();
+                                match &res {
+                                    Ok(msg) => {
+                                        self.wifi_enabled = true;
+                                        self.save_settings();
+                                        self.toast = Some(msg.clone());
+                                        self.settings_page = SettingsPage::Network;
+                                        self.settings_sub_idx = 1;
+                                    }
+                                    Err(e) => {
+                                        self.toast = Some(e.clone());
+                                    }
                                 }
                                 res
                             }
@@ -1791,7 +1814,7 @@ impl StudyApp {
                     } else {
                         let max_idx = match self.settings_page {
                             SettingsPage::Display => 4,
-                            SettingsPage::Network => 3,
+                            SettingsPage::Network => 4,
                             SettingsPage::WifiScan => self.wifi_networks.len().saturating_sub(1),
                             SettingsPage::Audio => 1,
                             SettingsPage::Study => 6,
@@ -2143,12 +2166,47 @@ impl StudyApp {
                                 Err(e) => Err(e),
                             }
                         }
-                        2 => Ok("USB-C Gadget active at 10.66.0.1".into()),
+                        2 => {
+                            let msg = crate::sys_tools::forget_saved_wifi_networks()?;
+                            self.toast = Some(msg.clone());
+                            Ok(msg)
+                        }
+                        3 => Ok("USB-C Gadget active at 10.66.0.1".into()),
                         _ => Ok("Tailscale: offline / on-demand".into()),
                     },
                     SettingsPage::WifiScan => {
                         if let Some(net) = self.wifi_networks.get(self.settings_sub_idx).cloned() {
-                            if net.secured {
+                            if net.connected {
+                                self.toast = Some(format!("Already connected to {}", net.ssid));
+                                Ok(format!("Connected to {}", net.ssid))
+                            } else if !net.secured || crate::sys_tools::has_saved_wifi_network(&net.ssid) {
+                                match crate::sys_tools::connect_wifi_network(&net.ssid, None) {
+                                    Ok(msg) => {
+                                        self.wifi_enabled = true;
+                                        self.save_settings();
+                                        self.toast = Some(msg.clone());
+                                        self.settings_page = SettingsPage::Network;
+                                        self.settings_sub_idx = 1;
+                                        Ok(msg)
+                                    }
+                                    Err(e) if net.secured => {
+                                        // Saved password failed -> prompt via OSK to re-enter
+                                        self.toast = Some(e);
+                                        self.osk = Some(crate::osk::OskState::new(
+                                            format!("Wi-Fi password: {}", net.ssid),
+                                            crate::osk::OskPurpose::WifiPassphrase { ssid: net.ssid },
+                                            "",
+                                            true,
+                                        ));
+                                        self.overlay = Overlay::Osk;
+                                        Ok("Re-enter Wi-Fi passphrase".into())
+                                    }
+                                    Err(e) => {
+                                        self.toast = Some(e.clone());
+                                        Err(e)
+                                    }
+                                }
+                            } else {
                                 self.osk = Some(crate::osk::OskState::new(
                                     format!("Wi-Fi password: {}", net.ssid),
                                     crate::osk::OskPurpose::WifiPassphrase { ssid: net.ssid },
@@ -2157,8 +2215,6 @@ impl StudyApp {
                                 ));
                                 self.overlay = Overlay::Osk;
                                 Ok("Enter Wi-Fi passphrase".into())
-                            } else {
-                                crate::sys_tools::connect_wifi_network(&net.ssid, None)
                             }
                         } else {
                             Err("No Wi-Fi network selected".into())
@@ -3371,9 +3427,16 @@ impl StudyApp {
                 rows.push(("motion", "Motion".into(), self.motion_policy.label().into()));
             }
             SettingsPage::Network => {
-                let conn = crate::sys_tools::current_wifi_ssid().unwrap_or_else(|| "Not connected".into());
+                let conn = match (crate::sys_tools::current_wifi_ssid(), crate::sys_tools::current_wifi_ipv4()) {
+                    (Some(ssid), Some(ip)) => format!("{ssid} · {ip}"),
+                    (Some(ssid), None) => format!("{ssid} (no IP)"),
+                    (None, _) => "Not connected".into(),
+                };
+                let saved_n = crate::sys_tools::list_saved_wifi_ssids().len();
+                let saved_lbl = if saved_n == 0 { "None".into() } else { format!("{saved_n} saved · A to forget") };
                 rows.push(("wifi", "Wi-Fi radio".into(), if self.wifi_enabled { "On".into() } else { "Off".into() }));
                 rows.push(("search", "Scan & join Wi-Fi".into(), conn));
+                rows.push(("wifi_lock", "Saved Wi-Fi networks".into(), saved_lbl));
                 rows.push(("usb", "USB-C Gadget".into(), "10.66.0.1 (ACM + RNDIS)".into()));
                 rows.push(("tailscale", "Tailscale".into(), "On-demand".into()));
             }
