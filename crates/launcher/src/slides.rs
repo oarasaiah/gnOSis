@@ -2,6 +2,8 @@
 //! `pdftoppm`/`pdfinfo` rendering, crisp vector zoom + pan, night invert, persistent last page).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,6 +35,17 @@ pub struct OpenPdfDoc {
     pub pan_y: i32,
     pub night_invert: bool,
     pub show_hud: bool,
+    pub hud_deadline: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct PrefetchReq {
+    path: PathBuf,
+    rel_key: String,
+    pages: Vec<u32>,
+    box_w: u32,
+    box_h: u32,
+    aspect: f32,
 }
 
 pub struct SlidesState {
@@ -42,15 +55,65 @@ pub struct SlidesState {
     pub entries: Vec<SlideEntry>,
     pub selected_idx: usize,
     pub scroll_offset: usize,
+    pub dir_cursor_stack: Vec<(usize, usize)>,
     pub open_doc: Option<OpenPdfDoc>,
     pub last_pages: HashMap<String, u32>,
-    pub page_cache: BoundedByteCache<(u32, u32, Vec<u8>)>,
+    pub page_cache: Arc<Mutex<BoundedByteCache<(u32, u32, Vec<u8>)>>>,
+    prefetch_slot: Arc<(Mutex<Option<PrefetchReq>>, Condvar)>,
     pub last_error: Option<String>,
 }
 
 impl SlidesState {
     pub fn new(root_dir: PathBuf, state_path: PathBuf) -> Self {
         let last_pages = load_last_pages(&state_path);
+        let page_cache = Arc::new(Mutex::new(BoundedByteCache::new(16 * 1024 * 1024)));
+        let prefetch_slot: Arc<(Mutex<Option<PrefetchReq>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let cache_bg = Arc::clone(&page_cache);
+            let slot_bg = Arc::clone(&prefetch_slot);
+            let _ = std::thread::Builder::new()
+                .name("ultrax-pdf-prefetch".into())
+                .spawn(move || loop {
+                    let req = {
+                        let (lock, cvar) = &*slot_bg;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while guard.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        guard.take()
+                    };
+                    let Some(req) = req else { continue };
+                    for page in req.pages {
+                        if let Ok(g) = slot_bg.0.lock() {
+                            if g.is_some() {
+                                break;
+                            }
+                        }
+                        let key = format!("{}#p{}#{}x{}", req.rel_key, page, req.box_w, req.box_h);
+                        let already = cache_bg
+                            .lock()
+                            .ok()
+                            .map(|c| c.get(&key).is_some())
+                            .unwrap_or(false);
+                        if already {
+                            continue;
+                        }
+                        if let Ok((iw, ih, rgba)) = render_pdf_page_rgba(&req.path, page, req.box_w, req.box_h, req.aspect) {
+                            let bytes = rgba.len();
+                            if let Ok(mut c) = cache_bg.lock() {
+                                c.insert(key, bytes, (iw, ih, rgba));
+                            }
+                        }
+                    }
+                });
+        }
         let mut st = Self {
             current_dir: root_dir.clone(),
             root_dir,
@@ -58,9 +121,11 @@ impl SlidesState {
             entries: Vec::new(),
             selected_idx: 0,
             scroll_offset: 0,
+            dir_cursor_stack: Vec::new(),
             open_doc: None,
             last_pages,
-            page_cache: BoundedByteCache::new(16 * 1024 * 1024),
+            page_cache,
+            prefetch_slot,
             last_error: None,
         };
         st.refresh_entries();
@@ -136,6 +201,7 @@ impl SlidesState {
             return Err("No PDFs in /data/study/Slides".into());
         };
         if ent.is_dir {
+            self.dir_cursor_stack.push((self.selected_idx, self.scroll_offset));
             self.current_dir = ent.path;
             self.selected_idx = 0;
             self.scroll_offset = 0;
@@ -167,6 +233,7 @@ impl SlidesState {
             pan_y: 0,
             night_invert: false,
             show_hud: true,
+            hud_deadline: Some(Instant::now() + Duration::from_millis(2600)),
         });
         self.last_error = None;
         Ok(format!("Opened {title} (p. {saved}/{page_count})"))
@@ -231,13 +298,152 @@ impl SlidesState {
         let max_w = ((fb_w as f32) * doc.zoom).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
         let max_h = ((fb_h as f32) * doc.zoom).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
         let cache_key = format!("{}#p{}@{}x{}", doc.rel_key, doc.current_page, max_w, max_h);
-        if let Some(hit) = self.page_cache.get(&cache_key) {
+        if let Some(hit) = self.page_cache.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
             return Ok(hit.clone());
         }
         let rendered = render_pdf_page_rgba(&doc.path, doc.current_page, max_w, max_h, doc.aspect)?;
         let bytes = rendered.2.len();
-        self.page_cache.insert(cache_key, bytes, rendered.clone());
+        if let Ok(mut c) = self.page_cache.lock() { c.insert(cache_key, bytes, rendered.clone()); }
         Ok(rendered)
+    }
+
+    pub fn clear_cache(&mut self) {
+        if let Ok(mut c) = self.page_cache.lock() {
+            c.clear();
+        }
+    }
+
+    pub fn schedule_prefetch(&self, view_w: u32, view_h: u32) {
+        let Some(doc) = &self.open_doc else { return };
+        if doc.zoom > 1.05 {
+            return;
+        }
+        let mut pages = Vec::new();
+        if doc.current_page < doc.page_count {
+            pages.push(doc.current_page + 1);
+        }
+        if doc.current_page > 1 {
+            pages.push(doc.current_page - 1);
+        }
+        if pages.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.prefetch_slot;
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(PrefetchReq {
+                path: doc.path.clone(),
+                rel_key: doc.rel_key.clone(),
+                pages,
+                box_w: view_w,
+                box_h: view_h,
+                aspect: doc.aspect,
+            });
+            cvar.notify_one();
+        }
+    }
+
+    pub fn jump_to_page(&mut self, target: u32) -> Result<String, String> {
+        let Some(doc) = self.open_doc.as_mut() else {
+            return Err("No slide open".into());
+        };
+        let clamped = target.clamp(1, doc.page_count.max(1));
+        doc.current_page = clamped;
+        doc.pan_x = 0;
+        doc.pan_y = 0;
+        doc.show_hud = true;
+        doc.hud_deadline = Some(Instant::now() + Duration::from_millis(2600));
+        let rel = doc.rel_key.clone();
+        let total = doc.page_count;
+        self.last_pages.insert(rel, clamped);
+        self.save_last_pages_file();
+        Ok(format!("Slide {clamped} / {total}"))
+    }
+
+    pub fn jump_first(&mut self) -> Result<String, String> {
+        self.jump_to_page(1)
+    }
+
+    pub fn jump_one_third(&mut self) -> Result<String, String> {
+        let pc = self.open_doc.as_ref().map(|d| d.page_count).unwrap_or(1);
+        self.jump_to_page(((pc as f32) / 3.0).round().max(1.0) as u32)
+    }
+
+    pub fn jump_two_thirds(&mut self) -> Result<String, String> {
+        let pc = self.open_doc.as_ref().map(|d| d.page_count).unwrap_or(1);
+        self.jump_to_page(((pc as f32) * 2.0 / 3.0).round().max(1.0) as u32)
+    }
+
+    pub fn jump_last(&mut self) -> Result<String, String> {
+        let pc = self.open_doc.as_ref().map(|d| d.page_count).unwrap_or(1);
+        self.jump_to_page(pc)
+    }
+
+    pub fn adjust_zoom_delta(&mut self, delta: f32) -> bool {
+        let Some(doc) = self.open_doc.as_mut() else { return false };
+        let next = (doc.zoom + delta).clamp(1.0, 3.0);
+        if (next - doc.zoom).abs() < 0.005 {
+            return false;
+        }
+        doc.zoom = next;
+        if doc.zoom <= 1.01 {
+            doc.zoom = 1.0;
+            doc.pan_x = 0;
+            doc.pan_y = 0;
+        }
+        true
+    }
+
+    pub fn pan_by(&mut self, dx: i32, dy: i32, view_w: u32, view_h: u32) -> bool {
+        let Some(doc) = self.open_doc.as_mut() else { return false };
+        if doc.zoom <= 1.01 {
+            return false;
+        }
+        let max_px = ((view_w as f32 * (doc.zoom - 1.0)) * 0.5).round() as i32;
+        let max_py = ((view_h as f32 * (doc.zoom - 1.0)) * 0.5).round() as i32;
+        let nx = (doc.pan_x + dx).clamp(-max_px, max_px);
+        let ny = (doc.pan_y + dy).clamp(-max_py, max_py);
+        if nx == doc.pan_x && ny == doc.pan_y {
+            return false;
+        }
+        doc.pan_x = nx;
+        doc.pan_y = ny;
+        true
+    }
+
+    pub fn reset_zoom(&mut self) -> bool {
+        let Some(doc) = self.open_doc.as_mut() else { return false };
+        if doc.zoom <= 1.01 && doc.pan_x == 0 && doc.pan_y == 0 {
+            return false;
+        }
+        doc.zoom = 1.0;
+        doc.pan_x = 0;
+        doc.pan_y = 0;
+        true
+    }
+
+    pub fn tick_hud_timeout(&mut self) -> bool {
+        let Some(doc) = self.open_doc.as_mut() else { return false };
+        if doc.show_hud {
+            if let Some(dl) = doc.hud_deadline {
+                if Instant::now() >= dl {
+                    doc.show_hud = false;
+                    doc.hud_deadline = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn toggle_hud(&mut self) {
+        if let Some(doc) = self.open_doc.as_mut() {
+            doc.show_hud = !doc.show_hud;
+            doc.hud_deadline = if doc.show_hud {
+                Some(Instant::now() + Duration::from_millis(2600))
+            } else {
+                None
+            };
+        }
     }
 }
 
@@ -455,5 +661,21 @@ mod tests {
         let st2 = SlidesState::new(slides_dir, state_path);
         assert_eq!(st2.last_pages.get("Genetics/L9.pdf"), Some(&14));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+impl SlidesState {
+    fn save_last_pages_file(&self) {
+        let mut s = String::from("{\n");
+        let len = self.last_pages.len();
+        for (i, (k, v)) in self.last_pages.iter().enumerate() {
+            let esc = k.replace('\\', "\\\\").replace('"', "\\\"");
+            s.push_str(&format!("  \"{esc}\": {v}{}\n", if i + 1 < len { "," } else { "" }));
+        }
+        s.push_str("}\n");
+        let tmp = self.state_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.state_path);
+        }
     }
 }

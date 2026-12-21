@@ -6,7 +6,7 @@ After=local-fs.target boot.mount data.mount
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo powersave > "$g" || true; done'
+ExecStart=/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && (echo ondemand > "$g" 2>/dev/null || echo powersave > "$g") || true; done'
 ExecStart=/bin/sh -c 'for l in /sys/class/leds/*/brightness; do [ -w "$l" ] && echo 0 > "$l" || true; done'
 ExecStart=/bin/sh -c 'for r in /sys/class/rfkill/rfkill*; do [ -r "$r/type" ] && [ "$(cat "$r/type")" = "wlan" ] && [ -w "$r/soft" ] && echo 1 > "$r/soft" || true; done'
 ExecStart=/bin/sh -c 'mountpoint -q /data && mkdir -p /data/study || exit 0; LOG=/data/study/boot_probe.log; { echo "=== ULTRAX FIRSTBOOT PROBE ==="; uname -a; cat /proc/cmdline; free -m; lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT; echo "--- FB0 ---"; ls -l /dev/fb* /dev/dri/* 2>&1; for f in virtual_size bits_per_pixel stride; do echo "$f=$(cat /sys/class/graphics/fb0/$f 2>/dev/null)"; done; echo "--- INPUT ---"; cat /proc/bus/input/devices 2>/dev/null; echo "--- SYSFS ---"; ls /sys/class/leds /sys/class/backlight /sys/class/power_supply /sys/class/rfkill /sys/class/udc /sys/kernel/config/usb_gadget 2>/dev/null; echo "--- LSMOD ---"; lsmod 2>/dev/null; echo "--- DMESG TAIL ---"; dmesg | tail -n 80; } > "$LOG" 2>&1; mountpoint -q /boot && [ -w /boot ] && cp "$LOG" /boot/ultrax_firstboot.log 2>/dev/null || true'

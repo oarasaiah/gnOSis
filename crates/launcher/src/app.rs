@@ -4,7 +4,7 @@
 //! hierarchical deck tree, student stats, and handheld-ergonomic overlays.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ultrax_anki_adapter::{
     CardId, DeckId, DeckRow, DueCounts, PresentedCard, StudentStats, StudyBackend, StudyClock,
@@ -27,6 +27,7 @@ pub enum Activity {
     DeckSelect,
     Slides,
     Files,
+    YouTube,
     Stats,
     PowerHud,
     Settings,
@@ -40,6 +41,7 @@ impl Activity {
             Activity::DeckSelect => "Decks",
             Activity::Slides => "Slides",
             Activity::Files => "Files",
+            Activity::YouTube => "YouTube",
             Activity::Stats => "Study stats",
             Activity::PowerHud => "Power & diagnostics",
             Activity::Settings => "Settings",
@@ -57,6 +59,7 @@ pub enum SettingsPage {
     Study,
     Storage,
     Battery,
+    Clock,
     System,
 }
 
@@ -71,6 +74,7 @@ impl SettingsPage {
             SettingsPage::Study => "Anki & Study",
             SettingsPage::Storage => "Storage",
             SettingsPage::Battery => "Battery & Power",
+            SettingsPage::Clock => "Date, Time & Timezone",
             SettingsPage::System => "System & Updates",
         }
     }
@@ -82,6 +86,40 @@ pub enum SystemPowerRequest {
     PowerOff,
 }
 
+
+const TIMEZONES: &[(&str, &str, i32)] = &[
+    ("America/Phoenix", "MST (UTC-7)", -7 * 3600),
+    ("America/Los_Angeles", "PT (UTC-8)", -8 * 3600),
+    ("America/Denver", "MT (UTC-7)", -7 * 3600),
+    ("America/Chicago", "CT (UTC-6)", -6 * 3600),
+    ("America/New_York", "ET (UTC-5)", -5 * 3600),
+    ("UTC", "UTC (UTC+0)", 0),
+    ("Europe/London", "GMT (UTC+0)", 0),
+];
+
+fn format_local_clock(unix_secs: i64, tz_offset_secs: i32) -> (String, String) {
+    let local = unix_secs.saturating_add(tz_offset_secs as i64);
+    let day_secs = local.rem_euclid(86_400);
+    let hh = day_secs / 3600;
+    let mm = (day_secs % 3600) / 60;
+    let time_24 = format!("{hh:02}:{mm:02}");
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = local.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    let mon = months.get((m.saturating_sub(1)) as usize).copied().unwrap_or("Jan");
+    let full = format!("{mon} {d:02}, {yr} · {hh:02}:{mm:02}");
+    (time_24, full)
+}
+
 #[derive(Debug, Clone)]
 struct PersistedSettings {
     theme_mode: String,
@@ -91,6 +129,8 @@ struct PersistedSettings {
     volume_pct: u8,
     wifi_enabled: bool,
     nerds_mode: bool,
+    audio_output: String,
+    timezone_idx: usize,
 }
 
 impl Default for PersistedSettings {
@@ -103,6 +143,8 @@ impl Default for PersistedSettings {
             volume_pct: 45,
             wifi_enabled: false,
             nerds_mode: false,
+            audio_output: "speaker".into(),
+            timezone_idx: 0,
         }
     }
 }
@@ -134,6 +176,8 @@ impl PersistedSettings {
                 }
                 "wifi_enabled" => out.wifi_enabled = val == "true",
                 "nerds_mode" => out.nerds_mode = val == "true",
+                "audio_output" => out.audio_output = val.to_string(),
+                "timezone_idx" => if let Ok(n) = val.parse::<usize>() { out.timezone_idx = n; },
                 _ => {}
             }
         }
@@ -142,14 +186,16 @@ impl PersistedSettings {
 
     fn save_atomic(&self, path: &Path) {
         let json = format!(
-            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {},\n  \"nerds_mode\": {}\n}}\n",
+            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {},\n  \"nerds_mode\": {},\n  \"audio_output\": \"{}\",\n  \"timezone_idx\": {}\n}}\n",
             self.theme_mode,
             self.text_scale,
             self.motion_policy,
             self.brightness_pct,
             self.volume_pct,
             self.wifi_enabled,
-            self.nerds_mode
+            self.nerds_mode,
+            self.audio_output,
+            self.timezone_idx
         );
         let tmp = path.with_extension("json.tmp");
         if let Ok(mut f) = std::fs::File::create(&tmp) {
@@ -220,6 +266,9 @@ pub enum AppAction {
     PanLeft,
     PanRight,
     ToggleZoom,
+    ResetZoom,
+    VolumeMuteToggle,
+    ToggleAudioOutput,
     ToggleHints,
     NextDeck,
     ToggleActions,
@@ -298,6 +347,12 @@ pub struct StudyApp {
     pub wifi_networks: Vec<crate::sys_tools::WifiNetwork>,
     pub storage_cache: Option<crate::sys_tools::StorageBreakdown>,
     pub battery_history: crate::sys_tools::BatteryHistory,
+    pub audio_output: crate::sys_tools::AudioOutput,
+    pub timezone_idx: usize,
+    pub volume_hud_until: Option<Instant>,
+    pub slides_return_activity: Activity,
+    pub youtube: crate::youtube::YouTubeState,
+    pub last_battery_tick: Instant,
     pub revealed: bool,
     pub scroll_y: i32,
     pub pan_x: i32,
@@ -393,6 +448,12 @@ impl StudyApp {
             wifi_networks: Vec::new(),
             storage_cache: None,
             battery_history: crate::sys_tools::BatteryHistory::load(col_dir.join("battery_history.jsonl")),
+            audio_output: crate::sys_tools::AudioOutput::from_str(&saved.audio_output),
+            timezone_idx: saved.timezone_idx.min(TIMEZONES.len() - 1),
+            volume_hud_until: None,
+            slides_return_activity: Activity::Slides,
+            youtube: crate::youtube::YouTubeState::new(col_dir.join("Videos")),
+            last_battery_tick: Instant::now(),
             revealed: false,
             scroll_y: 0,
             pan_x: 0,
@@ -407,6 +468,20 @@ impl StudyApp {
             fb: Framebuffer::with_size(width, height),
             tt: TrueTypeRenderer::load_default(),
         };
+        crate::sys_tools::set_audio_output(app.audio_output);
+        if app.current_card.is_none() {
+            if let Some(first_due) = app
+                .deck_rows
+                .iter()
+                .find(|d| d.new_count + d.learn_count + d.review_count > 0)
+                .map(|d| d.deck_id)
+            {
+                if app.backend.select_deck(first_due).is_ok() {
+                    let _ = app.refresh_current_card();
+                }
+            }
+        }
+        app.record_battery_snapshot();
         app.rebuild_cached_doc();
         app.render_frame();
         Ok(app)
@@ -469,6 +544,8 @@ impl StudyApp {
             volume_pct: self.volume_pct,
             wifi_enabled: self.wifi_enabled,
             nerds_mode: self.nerds_mode,
+            audio_output: self.audio_output.as_str().into(),
+            timezone_idx: self.timezone_idx,
         };
         ps.save_atomic(&self.settings_path);
     }
@@ -533,12 +610,153 @@ impl StudyApp {
         Ok(())
     }
 
-    pub fn handle_action(&mut self, action: AppAction) -> ActionOutcome {
+
+    pub fn total_collection_due(&self) -> DueCounts {
+        let mut n = 0usize;
+        let mut l = 0usize;
+        let mut r = 0usize;
+        for row in &self.deck_rows {
+            if row.level == 0 {
+                n += row.new_count as usize;
+                l += row.learn_count as usize;
+                r += row.review_count as usize;
+            }
+        }
+        if n + l + r == 0 {
+            self.cached_due.clone()
+        } else {
+            DueCounts {
+                new_count: n,
+                learning_count: l,
+                review_count: r,
+            }
+        }
+    }
+
+    pub fn has_active_hud_timer(&self) -> bool {
+        self.volume_hud_until.is_some()
+            || self
+                .slides
+                .open_doc
+                .as_ref()
+                .map(|d| d.show_hud && d.hud_deadline.is_some())
+                .unwrap_or(false)
+    }
+
+    pub fn tick_periodic(&mut self) -> bool {
+        let mut dirty = false;
+        if let Some(until) = self.volume_hud_until {
+            if Instant::now() >= until {
+                self.volume_hud_until = None;
+                dirty = true;
+            }
+        }
+        if self.slides.tick_hud_timeout() {
+            dirty = true;
+        }
+        if self.last_battery_tick.elapsed() >= Duration::from_secs(60) {
+            self.last_battery_tick = Instant::now();
+            self.record_battery_snapshot();
+            if self.activity == Activity::Settings && self.settings_page == SettingsPage::Battery {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    /// Handles smooth dual analog sticks: Right Stick Y = zoom in/out, Left Stick X/Y = pan FOV.
+    pub fn handle_sticks(&mut self, lx: i8, ly: i8, _rx: i8, ry: i8) -> bool {
+        if self.overlay != Overlay::None {
+            return false;
+        }
+        let mut changed = false;
+        if self.activity == Activity::Slides && self.slides.open_doc.is_some() {
+            if ry != 0 {
+                let dz = -(ry as f32) / 100.0 * 0.08;
+                if self.slides.adjust_zoom_delta(dz) {
+                    changed = true;
+                }
+            }
+            if lx != 0 || ly != 0 {
+                let dx = (lx as f32 / 100.0 * 28.0).round() as i32;
+                let dy = (ly as f32 / 100.0 * 28.0).round() as i32;
+                let w = self.fb.width();
+                let h = self.fb.height();
+                if self.slides.pan_by(dx, dy, w, h) {
+                    changed = true;
+                }
+            }
+        } else if self.activity == Activity::AnkiReview {
+            if ry != 0 {
+                let next = (self.zoom - (ry as f32) / 100.0 * 0.08).clamp(1.0, 3.0);
+                if (next - self.zoom).abs() >= 0.005 {
+                    self.zoom = next;
+                    if self.zoom <= 1.01 {
+                        self.zoom = 1.0;
+                        self.pan_x = 0;
+                    }
+                    changed = true;
+                }
+            }
+            if lx != 0 || ly != 0 {
+                let dx = (lx as f32 / 100.0 * 24.0).round() as i32;
+                let dy = (ly as f32 / 100.0 * 28.0).round() as i32;
+                if dx != 0 && self.zoom > 1.01 {
+                    self.pan_x = (self.pan_x + dx).clamp(-640, 640);
+                    changed = true;
+                }
+                if dy != 0 {
+                    self.scroll_y = (self.scroll_y + dy).max(0);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Executes an action WITHOUT immediately calling `render_frame()` (for batched evdev coalescing).
+    pub fn handle_action_deferred(&mut self, action: AppAction) -> ActionOutcome {
         let t0 = Instant::now();
         self.toast = None;
+        let res = self.handle_action_core(action);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.last_action_us = elapsed_us;
+        self.latencies_us.push(elapsed_us);
+        if self.latencies_us.len() > 2048 {
+            self.latencies_us.remove(0);
+        }
+        match res {
+            Ok(msg) => {
+                self.status_msg = msg.clone();
+                ActionOutcome {
+                    ok: true,
+                    message: msg,
+                    revealed: self.revealed,
+                    active_card_id: self.current_card.as_ref().map(|c| c.card_id.0),
+                    latency_us: elapsed_us,
+                }
+            }
+            Err(msg) => {
+                self.status_msg = msg.clone();
+                ActionOutcome {
+                    ok: false,
+                    message: msg,
+                    revealed: self.revealed,
+                    active_card_id: self.current_card.as_ref().map(|c| c.card_id.0),
+                    latency_us: elapsed_us,
+                }
+            }
+        }
+    }
 
-        // Global overlay toggles & appearance shortcuts always work
-        let res: Result<String, String> = match action {
+    pub fn handle_action(&mut self, action: AppAction) -> ActionOutcome {
+        let out = self.handle_action_deferred(action);
+        self.render_frame();
+        out
+    }
+
+    fn handle_action_core(&mut self, action: AppAction) -> Result<String, String> {
+        match action {
             AppAction::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggle();
                 self.save_settings();
@@ -604,7 +822,34 @@ impl StudyApp {
                 self.volume_pct = (self.volume_pct as i32 + d).clamp(0, 100) as u8;
                 crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                 self.save_settings();
+                self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
                 Ok(format!("Volume {}%", self.volume_pct))
+            }
+            AppAction::VolumeMuteToggle => {
+                self.volume_pct = if self.volume_pct > 0 { 0 } else { 50 };
+                crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
+                self.save_settings();
+                self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
+                Ok(if self.volume_pct == 0 { "Muted".into() } else { format!("Volume {}%", self.volume_pct) })
+            }
+            AppAction::ToggleAudioOutput => {
+                self.audio_output = self.audio_output.toggle();
+                crate::sys_tools::set_audio_output(self.audio_output);
+                self.save_settings();
+                self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
+                Ok(format!("Audio output: {}", self.audio_output.label()))
+            }
+            AppAction::ResetZoom => {
+                if self.activity == Activity::Slides && self.slides.open_doc.is_some() {
+                    self.slides.reset_zoom();
+                    Ok("Zoom reset to 1.0x".into())
+                } else if self.activity == Activity::AnkiReview {
+                    self.zoom = 1.0;
+                    self.pan_x = 0;
+                    Ok("Zoom reset to 1.0x".into())
+                } else {
+                    Ok("Zoom reset".into())
+                }
             }
             AppAction::ToggleWifi => self.toggle_wifi_checked(),
             AppAction::RecoverClock(ts) => {
@@ -666,7 +911,7 @@ impl StudyApp {
                             }
                             Activity::AnkiReview => Activity::DeckSelect,
                             Activity::DeckSelect | Activity::Slides | Activity::Files | Activity::Stats | Activity::Settings => Activity::Home,
-                            Activity::Home => Activity::Home,
+                            Activity::Home | Activity::YouTube => Activity::Home,
                         };
                         self.transition_activity(next);
                         Ok(format!("View: {}", self.activity.label()))
@@ -680,33 +925,6 @@ impl StudyApp {
             }
             _ if self.overlay != Overlay::None => self.handle_overlay_action(action),
             _ => self.handle_screen_action(action),
-        };
-
-        let us = t0.elapsed().as_micros() as u64;
-        self.last_action_us = us;
-        self.latencies_us.push(us);
-        if self.latencies_us.len() > 2048 {
-            self.latencies_us.remove(0);
-        }
-
-        let (ok, message) = match res {
-            Ok(m) => {
-                self.status_msg = m.clone();
-                (true, m)
-            }
-            Err(e) => {
-                self.status_msg = format!("Error: {e}");
-                self.toast = Some(e.clone());
-                (false, e)
-            }
-        };
-        self.render_frame();
-        ActionOutcome {
-            ok,
-            message,
-            latency_us: us,
-            active_card_id: self.current_card.as_ref().map(|c| c.card_id.0),
-            revealed: self.revealed,
         }
     }
 
@@ -1069,6 +1287,7 @@ impl StudyApp {
                             SettingsPage::Battery => 1,
                             SettingsPage::System => if self.nerds_mode { 4 } else { 3 },
                             SettingsPage::Root => 6,
+                            SettingsPage::Clock => 3,
                         };
                         self.settings_sub_idx = (self.settings_sub_idx + 1).min(max_idx);
                     }
@@ -1190,14 +1409,31 @@ impl StudyApp {
             },
             AppAction::Confirm => match self.activity {
                 Activity::Home => match self.home_focus_idx {
-                    0 | 1 => {
-                        self.activity = Activity::AnkiReview;
-                        Ok("Opened Anki".into())
+                    0 => {
+                        if self.current_card.is_some() {
+                            self.transition_activity(Activity::AnkiReview);
+                            Ok("Continued in Anki".into())
+                        } else {
+                            self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                            self.transition_activity(Activity::DeckSelect);
+                            Ok("Opened Decks".into())
+                        }
+                    }
+                    1 => {
+                        self.deck_rows = self.backend.deck_tree_rows().unwrap_or_default();
+                        self.transition_activity(Activity::DeckSelect);
+                        Ok("Opened Anki Decks".into())
                     }
                     2 => {
+                        self.slides_return_activity = Activity::Slides;
                         self.slides.refresh_entries();
                         self.transition_activity(Activity::Slides);
                         Ok("Opened Slides".into())
+                    }
+                    4 => {
+                        self.youtube.refresh_downloads();
+                        self.transition_activity(Activity::YouTube);
+                        Ok("Opened YouTube".into())
                     }
                     7 => {
                         self.files.refresh();
@@ -1354,9 +1590,15 @@ impl StudyApp {
                             self.volume_pct = if self.volume_pct >= 95 { 20 } else { (self.volume_pct + 15).min(100) };
                             crate::sys_tools::set_alsa_volume_pct(self.volume_pct);
                             self.save_settings();
+                            self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1800));
                             Ok(format!("Volume {}%", self.volume_pct))
                         }
-                        _ => Ok("Audio output: RK817 Speaker / Headphones".into()),
+                        _ => {
+                            self.audio_output = self.audio_output.toggle();
+                            crate::sys_tools::set_audio_output(self.audio_output);
+                            self.save_settings();
+                            Ok(format!("Audio output: {}", self.audio_output.label()))
+                        }
                     },
                     SettingsPage::Study => match self.settings_sub_idx {
                         0 => {
@@ -1394,15 +1636,32 @@ impl StudyApp {
                         }
                         _ => {
                             self.media_cache.clear();
-                            self.slides.page_cache.clear();
+                            self.slides.clear_cache();
                             self.toast = Some("Cleared in-memory media & slide caches".into());
                             Ok("Cleared caches".into())
                         }
                     },
-                    SettingsPage::Battery => {
-                        self.record_battery_snapshot();
-                        Ok("Refreshed battery telemetry".into())
-                    }
+                    SettingsPage::Battery => Ok("Battery telemetry records automatically".into()),
+                    SettingsPage::Clock => match self.settings_sub_idx {
+                        0 => {
+                            self.timezone_idx = (self.timezone_idx + 1) % TIMEZONES.len();
+                            self.save_settings();
+                            Ok(format!("Timezone: {}", TIMEZONES[self.timezone_idx].0))
+                        }
+                        1 => {
+                            let _ = std::process::Command::new("timedatectl").args(["set-ntp", "true"]).status();
+                            self.toast = Some("Requested Wi-Fi NTP time sync".into());
+                            Ok("Requested NTP sync".into())
+                        }
+                        _ => {
+                            let mono = self.clock.mono_secs();
+                            let ts = self.clock_recovery_unix;
+                            let _ = self.backend.recover_clock_manual(ts, mono);
+                            self.manual_clock_anchor = Some((ts, mono));
+                            self.toast = Some("Applied local clock".into());
+                            Ok("Applied local clock".into())
+                        }
+                    },
                     SettingsPage::System => match self.settings_sub_idx {
                         0 => {
                             self.nerds_mode = !self.nerds_mode;
@@ -1410,9 +1669,9 @@ impl StudyApp {
                             Ok(format!("Stats for Nerds: {}", if self.nerds_mode { "ON" } else { "OFF" }))
                         }
                         1 => {
-                            self.overlay = Overlay::ClockRecovery;
-                            self.overlay_idx = 0;
-                            Ok("Opened clock recovery".into())
+                            self.settings_page = SettingsPage::Clock;
+                            self.settings_sub_idx = 0;
+                            Ok("Opened Date, Time & Timezone".into())
                         }
                         2 => {
                             self.overlay = Overlay::PowerConfirm;
@@ -1450,6 +1709,26 @@ impl StudyApp {
                     }
                 } else {
                     Err("Open a PDF slide deck first".into())
+                }
+            }
+            AppAction::Grade(g) if self.activity == Activity::Slides && self.overlay == Overlay::None && self.slides.open_doc.is_some() => {
+                match g {
+                    StudyGrade::Again => self.slides.jump_first(),
+                    StudyGrade::Hard => self.slides.jump_one_third(),
+                    StudyGrade::Good => self.slides.jump_two_thirds(),
+                    StudyGrade::Easy => self.slides.jump_last(),
+                }
+            }
+            AppAction::Grade(g) if self.activity == Activity::YouTube && self.overlay == Overlay::None => {
+                match g {
+                    StudyGrade::Again | StudyGrade::Hard => {
+                        self.youtube.tab = self.youtube.tab.prev();
+                        Ok(format!("YouTube: {}", self.youtube.tab.label()))
+                    }
+                    StudyGrade::Good | StudyGrade::Easy => {
+                        self.youtube.tab = self.youtube.tab.next();
+                        Ok(format!("YouTube: {}", self.youtube.tab.label()))
+                    }
                 }
             }
             AppAction::Grade(g) => {
@@ -1656,10 +1935,8 @@ impl StudyApp {
     fn draw_top_status_strip(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         let meta = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
-        let secs = self.effective_wall_secs().rem_euclid(86_400);
-        let hh = secs / 3600;
-        let mm = (secs % 3600) / 60;
-        let time_s = format!("{hh:02}:{mm:02}");
+        let tz_off = TIMEZONES.get(self.timezone_idx).map(|t| t.2).unwrap_or(0);
+        let (time_s, _) = format_local_clock(self.effective_wall_secs(), tz_off);
         let _ = self.tt.draw_text_styled(
             &mut self.fb, 48, 16, 160.0, meta.px, meta.line_h, 400, false, TextAlign::Left,
             &time_s, pal.text_secondary, 0, 56,
@@ -1697,6 +1974,7 @@ impl StudyApp {
             Activity::DeckSelect => self.render_decks(&pal),
             Activity::Slides => self.render_slides(&pal),
             Activity::Files => self.render_files(&pal),
+            Activity::YouTube => self.render_youtube(&pal),
             Activity::AnkiReview => self.render_anki_review(&pal),
             Activity::Stats => self.render_stats(&pal),
             Activity::Settings => self.render_settings(&pal),
@@ -1705,6 +1983,29 @@ impl StudyApp {
 
         if self.overlay != Overlay::None {
             self.render_overlay(&pal);
+        }
+
+
+        if self.volume_hud_until.is_some() {
+            let meta = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+            let vw = 340u32.min(w.saturating_sub(64));
+            let vx = (w - vw) / 2;
+            let vy = 16u32;
+            let rect = DirtyRect { x: vx, y: vy, w: vw, h: 46 };
+            self.fb.fill_rounded_rect(rect, RADIUS_LG, pal.bg_elevated);
+            self.fb.stroke_rounded_rect_inset(rect, RADIUS_LG, 1.2, pal.border_strong);
+            self.fb.draw_icon(&mut self.icon_cache, "volume", (vx + 16) as i32, (vy + 11) as i32, 24, Some(pal.accent_solid));
+            let track = DirtyRect { x: vx + 50, y: vy + 19, w: vw.saturating_sub(176), h: 8 };
+            self.fb.fill_rounded_rect(track, 4.0, pal.border_subtle);
+            let fw = ((track.w as f32) * (self.volume_pct as f32 / 100.0)).round() as u32;
+            if fw > 0 {
+                self.fb.fill_rounded_rect(DirtyRect { x: track.x, y: track.y, w: fw.min(track.w), h: 8 }, 4.0, pal.accent_solid);
+            }
+            let lbl = format!("{}% · {}", self.volume_pct, if self.audio_output == crate::sys_tools::AudioOutput::Speaker { "SPK" } else { "AUX" });
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, (vx + vw.saturating_sub(118)) as i32, (vy + 10) as i32, 104.0,
+                meta.px * 0.88, meta.line_h, 600, TextAlign::Right, &lbl, pal.text_primary, vy as i32, (vy + 46) as i32,
+            );
         }
 
         if let Some(msg) = self.toast.clone() {
@@ -1750,13 +2051,15 @@ impl StudyApp {
             .map(|c| c.deck_name.rsplit("::").next().unwrap_or(&c.deck_name).to_string())
             .or_else(|| self.deck_rows.first().map(|d| d.name.clone()))
             .unwrap_or_else(|| "All decks".into());
-        let _ = self.tt.draw_text_styled(
-            &mut self.fb, 78, 202, 620.0, pr.px, pr.line_h, 600, false, TextAlign::Left,
-            &deck_title, pal.text_primary, 0, h as i32,
+        let hero_text_w = hero.w.saturating_sub(210) as f32;
+        let _ = self.tt.draw_text_single_line(
+            &mut self.fb, 78, 200, hero_text_w, pr.px * 0.92, pr.line_h, 600, TextAlign::Left,
+            &deck_title, pal.text_primary, 194, 248,
         );
+        let agg_due = self.total_collection_due();
         let due_str = format!(
-            "{} new - {} learning - {} due",
-            self.cached_due.new_count, self.cached_due.learning_count, self.cached_due.review_count
+            "{} new · {} learning · {} due",
+            agg_due.new_count, agg_due.learning_count, agg_due.review_count
         );
         let _ = self.tt.draw_text_styled(
             &mut self.fb, 78, 250, 620.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
@@ -1789,9 +2092,11 @@ impl StudyApp {
                 36,
                 Some(ic_tint),
             );
-            let _ = self.tt.draw_text_styled(
-                &mut self.fb, x as i32, (y + 78) as i32, tile_w as f32, lb.px, lb.line_h, 600, false,
-                TextAlign::Center, label, pal.text_primary, 0, h as i32,
+            let tile_lbl_px = (lb.px * 1.12).min(28.0);
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, (x + 8) as i32, (y + 76) as i32, (tile_w.saturating_sub(16)) as f32,
+                tile_lbl_px, tile_lbl_px * 1.25, 600, TextAlign::Center,
+                label, pal.text_primary, (y + 68) as i32, (y + tile_h - 6) as i32,
             );
         }
     }
@@ -1979,7 +2284,7 @@ impl StudyApp {
         if !self.revealed {
             let cy = (h.saturating_sub(42)) as i32;
             let cx = (w / 2 - 58) as i32;
-            self.fb.draw_button_cap(&mut self.tt, cx, cy, 30, 30, "A", true, pal.border_strong, pal.text_secondary);
+            self.fb.draw_button_cap(&mut self.tt, cx, cy, 30, 30, "B", true, pal.btn_b_yellow, pal.btn_b_yellow);
             let _ = self.tt.draw_text_styled(
                 &mut self.fb, cx + 40, cy + 2, 120.0, mt.px, mt.line_h, 400, false, TextAlign::Left,
                 "Reveal", pal.text_secondary, 0, h as i32,
@@ -1990,22 +2295,23 @@ impl StudyApp {
             let pill_w = (w.saturating_sub(48 + gap * 3)) / 4;
             let pill_h = 74u32;
             let grades = [
-                ("L2", "Again", &card.interval_labels[0], pal.grade_again, pal.grade_again_bg),
-                ("L1", "Hard", &card.interval_labels[1], pal.grade_hard, pal.grade_hard_bg),
-                ("R1", "Good", &card.interval_labels[2], pal.grade_good, pal.grade_good_bg),
-                ("R2", "Easy", &card.interval_labels[3], pal.grade_easy, pal.grade_easy_bg),
+                ("L1", "Again", &card.interval_labels[0], pal.grade_again, pal.grade_again_bg),
+                ("L2", "Hard", &card.interval_labels[1], pal.grade_hard, pal.grade_hard_bg),
+                ("R2", "Good", &card.interval_labels[2], pal.grade_good, pal.grade_good_bg),
+                ("R1", "Easy", &card.interval_labels[3], pal.grade_easy, pal.grade_easy_bg),
             ];
             for (i, (cap, name, ivl, fg, bg)) in grades.iter().enumerate() {
                 let x = 24 + (i as u32) * (pill_w + gap);
                 self.fb.fill_rounded_rect(DirtyRect { x, y: dock_y, w: pill_w, h: pill_h }, RADIUS_MD, *bg);
-                self.fb.draw_button_cap(&mut self.tt, (x + 28) as i32, (dock_y + 21) as i32, 44, 32, cap, false, *fg, *fg);
-                let _ = self.tt.draw_text_styled(
-                    &mut self.fb, (x + 84) as i32, (dock_y + 11) as i32, (pill_w.saturating_sub(92)) as f32,
-                    lb.px, lb.line_h, 600, false, TextAlign::Left, name, *fg, 0, h as i32,
-                );
-                let _ = self.tt.draw_text_styled(
-                    &mut self.fb, (x + 84) as i32, (dock_y + 40) as i32, (pill_w.saturating_sub(92)) as f32,
-                    mt.px * 0.9, mt.line_h, 400, false, TextAlign::Left, ivl, *fg, 0, h as i32,
+                let cap_w = 38u32;
+                let cap_h = 26u32;
+                let cap_x = (x + (pill_w.saturating_sub(cap_w)) / 2) as i32;
+                self.fb.draw_button_cap(&mut self.tt, cap_x, (dock_y + 6) as i32, cap_w, cap_h, cap, false, *fg, *fg);
+                let sub = format!("{name} · {ivl}");
+                let _ = self.tt.draw_text_single_line(
+                    &mut self.fb, (x + 8) as i32, (dock_y + 38) as i32, (pill_w.saturating_sub(16)) as f32,
+                    mt.px * 0.96, mt.line_h, 600, TextAlign::Center, &sub, *fg,
+                    (dock_y + 34) as i32, (dock_y + pill_h) as i32,
                 );
             }
         }
@@ -2119,6 +2425,7 @@ impl StudyApp {
                         }
                     }
                     self.fb.mark_dirty(DirtyRect::full(w, h));
+                    self.slides.schedule_prefetch(w, h);
                 }
                 Err(e) => {
                     let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
@@ -2196,10 +2503,8 @@ impl StudyApp {
             let _ = self.tt.draw_text_styled(&mut self.fb, 108, name_y, (w - 280) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, disp, pal.text_primary, clip_y0, clip_y1);
             let right_lbl = if ent.is_dir {
                 "Open >".to_string()
-            } else if let Some(lp) = ent.last_page {
-                format!("p. {lp}")
             } else {
-                "PDF".to_string()
+                format!("Slide {}", ent.last_page.unwrap_or(1))
             };
             let _ = self.tt.draw_text_styled(&mut self.fb, (w - 184) as i32, val_y, 120.0, mt.px, mt.line_h, 400, false, TextAlign::Right, &right_lbl, pal.text_secondary, clip_y0, clip_y1);
             y += 72;
@@ -2262,6 +2567,60 @@ impl StudyApp {
         }
     }
 
+
+    fn render_youtube(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, 52, (w - 96) as f32, hd.px * 0.9, hd.line_h, 600, TextAlign::Left, "YouTube", pal.text_primary, 0, 118);
+
+        // 5-tab strip matching PHASE2.md
+        let tab_w = (w.saturating_sub(96 + 40)) / 5;
+        for (i, tab) in crate::youtube::YouTubeTab::ALL.iter().enumerate() {
+            let tx = 48 + (i as u32) * (tab_w + 10);
+            let active = *tab == self.youtube.tab;
+            let rect = DirtyRect { x: tx, y: 124, w: tab_w, h: 48 };
+            self.draw_focus_box(rect, RADIUS_MD, active, pal.bg_surface, pal);
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, tx as i32, 134, tab_w as f32, mt.px * 0.95, mt.line_h, 600, TextAlign::Center,
+                tab.label(), if active { pal.focus_ring } else { pal.text_secondary }, 124, 172,
+            );
+        }
+
+        let mut y = 196u32;
+        if self.youtube.tab == crate::youtube::YouTubeTab::Downloads {
+            if self.youtube.downloads.is_empty() {
+                let _ = self.tt.draw_text_styled(
+                    &mut self.fb, 48, 280, (w - 96) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Center,
+                    "No offline videos in /data/study/Videos yet.\nUse L1/R1 to switch tabs · Connect Wi-Fi for online YouTube.",
+                    pal.text_secondary, 180, h as i32,
+                );
+            } else {
+                let vids: Vec<_> = self.youtube.downloads.iter().take(6).cloned().collect();
+                for (i, vid) in vids.iter().enumerate() {
+                    let focused = i == self.youtube.selected_idx;
+                    let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 72 };
+                    self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
+                    self.fb.draw_icon(&mut self.icon_cache, "youtube", 68, (y + 24) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 108, (y + 20) as i32, (w - 280) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &vid.title, pal.text_primary, y as i32, (y + 72) as i32);
+                    let sz = crate::sys_tools::format_bytes(vid.size_bytes);
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, (w - 180) as i32, (y + 22) as i32, 120.0, mt.px * 0.9, mt.line_h, 400, TextAlign::Right, &sz, pal.text_secondary, y as i32, (y + 72) as i32);
+                    y += 78;
+                }
+            }
+        } else {
+            let msg = format!(
+                "YouTube {} — online client (rustypipe + yt-dlp + mpv) ready for integration.\nSwitch to Downloads (L1/R1) for offline videos in /data/study/Videos.",
+                self.youtube.tab.label()
+            );
+            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 280, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, &msg, pal.text_secondary, 180, h as i32);
+        }
+    }
+
     fn render_settings(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         self.draw_top_status_strip(pal);
@@ -2310,8 +2669,8 @@ impl StudyApp {
                     let clip_y1 = (ry + row_h) as i32;
                     let name_y = (ry + row_h.saturating_sub(rw.line_h.round() as u32) / 2) as i32;
                     let val_y = (ry + row_h.saturating_sub(mt.line_h.round() as u32) / 2) as i32;
-                    let _ = self.tt.draw_text_styled(&mut self.fb, 110, name_y, 380.0, rw.px * 0.94, rw.line_h, 400, false, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
-                    let _ = self.tt.draw_text_styled(&mut self.fb, (w - 494) as i32, val_y, 420.0, mt.px, mt.line_h, 400, false, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 110, name_y, 380.0, rw.px * 0.92, rw.line_h, 400, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, (w - 494) as i32, val_y, 420.0, mt.px, mt.line_h, 400, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
                     ry += row_h + 4;
                 }
                 gy += gh + 16;
@@ -2352,7 +2711,7 @@ impl StudyApp {
             }
             SettingsPage::Audio => {
                 rows.push(("volume", "Master volume (Left/Right)".into(), format!("{}%", self.volume_pct)));
-                rows.push(("audio", "Output device".into(), "RK817 Speaker / AUX".into()));
+                rows.push(("audio", "Audio output".into(), self.audio_output.label().into()));
             }
             SettingsPage::Study => {
                 rows.push(("download", "Import .apkg from Inbox".into(), "/data/study/Inbox".into()));
@@ -2442,6 +2801,14 @@ impl StudyApp {
                 self.draw_focus_box(rbtn, RADIUS_MD, true, pal.bg_canvas, pal);
                 let _ = self.tt.draw_text_styled(&mut self.fb, 72, 654, 400.0, rw.px * 0.9, rw.line_h, 500, false, TextAlign::Left, "Refresh battery sample", pal.text_primary, 636, 700);
                 return;
+            }
+            SettingsPage::Clock => {
+                let tz = TIMEZONES.get(self.timezone_idx).copied().unwrap_or(TIMEZONES[0]);
+                let (_, full_local) = format_local_clock(self.effective_wall_secs(), tz.2);
+                rows.push(("clock", "Local time".into(), full_local));
+                rows.push(("settings", "Timezone".into(), format!("{} ({})", tz.0, tz.1)));
+                rows.push(("wifi", "Sync time via Wi-Fi (NTP)".into(), "Press B".into()));
+                rows.push(("check", "Apply manual time".into(), "Press B".into()));
             }
             SettingsPage::System => {
                 rows.push(("pulse", "Stats for Nerds".into(), if self.nerds_mode { "Enabled".into() } else { "Off".into() }));
@@ -2639,8 +3006,8 @@ impl StudyApp {
                 }
                 // Tucked-away controller reference (never clutters the study screen!)
                 self.fb.draw_hline(px + 32, ry + 10, pw - 64, pal.border_subtle);
-                let left_ref = ["A - Reveal / select", "B - Back", "X - Undo", "Y - Actions"];
-                let right_ref = ["L2 - Again / L1 - Hard", "R1 - Good / R2 - Easy", "START - Switcher", "POWER - Restart / Off"];
+                let left_ref = ["B (Yellow) - Select / Reveal", "A (Red) - Back", "X (Blue) - Undo / Invert", "Y (Green) - Actions"];
+                let right_ref = ["L1 Again · L2 Hard · R2 Good · R1 Easy", "Sticks - Zoom & Pan (Click: Reset)", "SELECT - Quick Controls · START - Switcher", "POWER - Safe Restart / Power Off"];
                 for i in 0..4 {
                     let ly = (ry + 22 + (i as u32) * 32) as i32;
                     let _ = self.tt.draw_text_styled(&mut self.fb, (px + 36) as i32, ly, 310.0, mt.px * 0.88, mt.line_h, 400, false, TextAlign::Left, left_ref[i], pal.text_secondary, ly, ly + 30);

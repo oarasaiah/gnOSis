@@ -40,6 +40,7 @@ pub struct FilesState {
     pub entries: Vec<FileEntry>,
     pub selected_idx: usize,
     pub scroll_offset: usize,
+    pub dir_cursor_stack: Vec<(usize, usize)>,
     pub clipboard: Option<ClipboardItem>,
 }
 
@@ -56,6 +57,7 @@ impl FilesState {
             entries: Vec::new(),
             selected_idx: 0,
             scroll_offset: 0,
+            dir_cursor_stack: Vec::new(),
             clipboard: None,
         };
         st.refresh();

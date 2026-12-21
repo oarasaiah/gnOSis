@@ -1,0 +1,23 @@
+id: EXP-000052
+kind: experiment
+agent: antigravity
+started_utc: "2026-12-21T06:40:00Z"
+gate: G3
+requirements: [R02, R05, R07, R08, R15, R26]
+title: "Physical R36 Ultra X Playtest Fixes: Stroke SDF, Real Evdev Keymap, Dual Sticks, Gamma Backlight, RK817 Audio Split, Snappy Slides & Lifetime Battery"
+status: verified_on_hardware
+summary: >
+  Resolved hardware playtest findings from live R36 Ultra X testing of 0241071:
+  fixed inverted inner SDF sign in stroke_rounded_rect_inset and stroke_circle,
+  unified Atkinson Hyperlegible Next typography with single-line ellipsizing,
+  fixed R36 Ultra X evdev keymap (SELECT=0x13a, START=0x13b, FN=0x13c, L3/R3=0x13d/0x13e,
+  L1/L2/R2/R1=Again/Hard/Good/Easy, B=Confirm, A=Back, X=Undo, Y=Actions, adc-keys volume rocker)
+  plus EVIOCGABS dual analog sticks, perceptual gamma^2 backlight curve, separate RK817 Speaker/AUX routing
+  and ALSA softvol Master, ondemand CPU governor + background PDF prefetch + input coalescing + 2.6s auto-hide HUD,
+  permanent battery_lifetime.json cycle/uptime tracking, Files cursor stack & return-to-caller,
+  Date/Time/Timezone settings, Anki non-empty deck auto-selection + center-aligned grade pills, and YouTube 5-tab UI.
+evidence:
+  cargo_test_workspace: "52/52 PASS"
+  desktop_preview_check: "PASS"
+  arm64_abi_check: "PASS (GLIBC_2.35, zero GUI deps)"
+  binary_sha256: "f159404f9022c6fbc7dff41cbeb3bb951f251de154517bbb8af76d1e38694db6"

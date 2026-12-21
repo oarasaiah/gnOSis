@@ -165,6 +165,10 @@ pub struct ThemePalette {
     pub plot_line: [u8; 4],
     pub media_paper: [u8; 4],
     pub media_ink: [u8; 4],
+    pub btn_x_blue: [u8; 4],
+    pub btn_a_red: [u8; 4],
+    pub btn_b_yellow: [u8; 4],
+    pub btn_y_green: [u8; 4],
 }
 
 pub const fn hex_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
@@ -228,6 +232,10 @@ impl ThemePalette {
             plot_line: hex_rgba(0x20, 0x4E, 0x43, 0xFF),
             media_paper: hex_rgba(0xFD, 0xF9, 0xF1, 0xFF),
             media_ink: hex_rgba(0x20, 0x4E, 0x43, 0xFF),
+            btn_x_blue: hex_rgba(0x26, 0x5C, 0x9A, 0xFF),
+            btn_a_red: hex_rgba(0xA6, 0x3A, 0x33, 0xFF),
+            btn_b_yellow: hex_rgba(0x9A, 0x6E, 0x10, 0xFF),
+            btn_y_green: hex_rgba(0x25, 0x6D, 0x48, 0xFF),
         }
     }
 
@@ -280,6 +288,10 @@ impl ThemePalette {
             plot_line: hex_rgba(0xB7, 0xDF, 0xCA, 0xFF),
             media_paper: hex_rgba(0xFD, 0xF9, 0xF1, 0xFF),
             media_ink: hex_rgba(0x20, 0x4E, 0x43, 0xFF),
+            btn_x_blue: hex_rgba(0x78, 0xB4, 0xFA, 0xFF),
+            btn_a_red: hex_rgba(0xF6, 0x8A, 0x82, 0xFF),
+            btn_b_yellow: hex_rgba(0xF5, 0xCE, 0x68, 0xFF),
+            btn_y_green: hex_rgba(0x82, 0xD6, 0xA0, 0xFF),
         }
     }
 }

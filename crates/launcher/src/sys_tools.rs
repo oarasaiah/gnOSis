@@ -130,9 +130,77 @@ pub struct BatterySample {
     pub charging: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BatteryLifetimeStats {
+    pub cumulative_discharge_pct: f64,
+    pub total_uptime_secs: u64,
+    pub boot_count: u64,
+    pub min_temp_mc: i32,
+    pub max_temp_mc: i32,
+    pub min_uv: i64,
+    pub max_uv: i64,
+    pub last_pct: u8,
+    pub last_ts_s: i64,
+}
+
+impl BatteryLifetimeStats {
+    pub fn charge_cycles(&self) -> f64 {
+        self.cumulative_discharge_pct / 100.0
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let mut out = Self::default();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return out;
+        };
+        for line in raw.lines() {
+            let l = line.trim().trim_end_matches(',');
+            let Some((k, v)) = l.split_once(':') else { continue };
+            let key = k.trim().trim_matches('"');
+            let val = v.trim().trim_matches('"');
+            match key {
+                "cumulative_discharge_pct" => if let Ok(x) = val.parse() { out.cumulative_discharge_pct = x; },
+                "total_uptime_secs" => if let Ok(x) = val.parse() { out.total_uptime_secs = x; },
+                "boot_count" => if let Ok(x) = val.parse() { out.boot_count = x; },
+                "min_temp_mc" => if let Ok(x) = val.parse() { out.min_temp_mc = x; },
+                "max_temp_mc" => if let Ok(x) = val.parse() { out.max_temp_mc = x; },
+                "min_uv" => if let Ok(x) = val.parse() { out.min_uv = x; },
+                "max_uv" => if let Ok(x) = val.parse() { out.max_uv = x; },
+                "last_pct" => if let Ok(x) = val.parse() { out.last_pct = x; },
+                "last_ts_s" => if let Ok(x) = val.parse() { out.last_ts_s = x; },
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn save_atomic(&self, path: &Path) {
+        let json = format!(
+            "{{\n  \"cumulative_discharge_pct\": {:.3},\n  \"total_uptime_secs\": {},\n  \"boot_count\": {},\n  \"min_temp_mc\": {},\n  \"max_temp_mc\": {},\n  \"min_uv\": {},\n  \"max_uv\": {},\n  \"last_pct\": {},\n  \"last_ts_s\": {}\n}}\n",
+            self.cumulative_discharge_pct,
+            self.total_uptime_secs,
+            self.boot_count,
+            self.min_temp_mc,
+            self.max_temp_mc,
+            self.min_uv,
+            self.max_uv,
+            self.last_pct,
+            self.last_ts_s,
+        );
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(mut f) = std::fs::File::create(&tmp) {
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
 pub struct BatteryHistory {
     path: PathBuf,
+    lifetime_path: PathBuf,
     pub samples: Vec<BatterySample>,
+    pub lifetime: BatteryLifetimeStats,
 }
 
 impl BatteryHistory {
@@ -145,23 +213,56 @@ impl BatteryHistory {
                 }
             }
         }
-        if samples.len() > 2000 {
-            let drain = samples.len() - 2000;
+        if samples.len() > 4320 {
+            let drain = samples.len() - 4320;
             samples.drain(0..drain);
         }
-        Self { path, samples }
+        let lifetime_path = path.with_file_name("battery_lifetime.json");
+        let mut lifetime = BatteryLifetimeStats::load(&lifetime_path);
+        lifetime.boot_count = lifetime.boot_count.saturating_add(1);
+        lifetime.save_atomic(&lifetime_path);
+        Self { path, lifetime_path, samples, lifetime }
     }
 
     pub fn record_if_due(&mut self, sample: BatterySample) {
         if let Some(last) = self.samples.last() {
             let dt = sample.ts_s.saturating_sub(last.ts_s);
             let dp = sample.pct.abs_diff(last.pct);
-            if dt < 60 && dp == 0 {
+            if dt < 60 && dp == 0 && sample.charging == last.charging {
                 return;
             }
         }
+        if self.lifetime.last_pct > 0 && !sample.charging && sample.pct < self.lifetime.last_pct {
+            self.lifetime.cumulative_discharge_pct += (self.lifetime.last_pct - sample.pct) as f64;
+        }
+        if self.lifetime.last_ts_s > 0 && sample.ts_s > self.lifetime.last_ts_s {
+            let dt = (sample.ts_s - self.lifetime.last_ts_s) as u64;
+            if dt <= 600 {
+                self.lifetime.total_uptime_secs = self.lifetime.total_uptime_secs.saturating_add(dt);
+            }
+        }
+        if sample.temp_mc > 0 {
+            if self.lifetime.min_temp_mc == 0 || sample.temp_mc < self.lifetime.min_temp_mc {
+                self.lifetime.min_temp_mc = sample.temp_mc;
+            }
+            if sample.temp_mc > self.lifetime.max_temp_mc {
+                self.lifetime.max_temp_mc = sample.temp_mc;
+            }
+        }
+        if sample.uv > 0 {
+            if self.lifetime.min_uv == 0 || sample.uv < self.lifetime.min_uv {
+                self.lifetime.min_uv = sample.uv;
+            }
+            if sample.uv > self.lifetime.max_uv {
+                self.lifetime.max_uv = sample.uv;
+            }
+        }
+        self.lifetime.last_pct = sample.pct;
+        self.lifetime.last_ts_s = sample.ts_s;
+        self.lifetime.save_atomic(&self.lifetime_path);
+
         self.samples.push(sample);
-        if self.samples.len() > 2000 {
+        if self.samples.len() > 4320 {
             self.samples.remove(0);
         }
         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -174,6 +275,7 @@ impl BatteryHistory {
                 "{{\"ts\":{},\"pct\":{},\"uv\":{},\"mw\":{},\"temp\":{},\"chg\":{}}}",
                 sample.ts_s, sample.pct, sample.uv, sample.mw, sample.temp_mc, sample.charging
             );
+            let _ = f.sync_data();
         }
     }
 
@@ -386,17 +488,82 @@ pub fn connect_wifi_network(ssid: &str, passphrase: Option<&str>) -> Result<Stri
     if !st.success() {
         return Err("wpa_supplicant failed to start".into());
     }
+    let _ = Command::new("networkctl").args(["reconfigure", "wlan0"]).status();
     let _ = Command::new("dhclient").args(["-nw", "wlan0"]).status();
     Ok(format!("Connecting to {ssid}..."))
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioOutput {
+    Speaker,
+    Aux,
+}
+
+impl AudioOutput {
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioOutput::Speaker => "Speaker",
+            AudioOutput::Aux => "AUX (Headphones)",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AudioOutput::Speaker => "speaker",
+            AudioOutput::Aux => "aux",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("aux") || s.eq_ignore_ascii_case("headphones") {
+            AudioOutput::Aux
+        } else {
+            AudioOutput::Speaker
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            AudioOutput::Speaker => AudioOutput::Aux,
+            AudioOutput::Aux => AudioOutput::Speaker,
+        }
+    }
+}
+
+/// Routes RK817 audio exclusively to built-in Speaker or 3.5mm AUX Headphones.
+pub fn set_audio_output(out: AudioOutput) {
+    let (path_val, spk_sw, hp_sw) = match out {
+        AudioOutput::Speaker => ("SPK", "on", "off"),
+        AudioOutput::Aux => ("HP", "off", "on"),
+    };
+    for args in [
+        ["-q", "-c", "0", "cset", "name=Playback Path", path_val],
+        ["-q", "-c", "0", "cset", "name=Speaker Switch", spk_sw],
+        ["-q", "-c", "0", "cset", "name=Headphone Switch", hp_sw],
+    ] {
+        let _ = Command::new("amixer")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 pub fn set_alsa_volume_pct(pct: u8) {
     let p = format!("{}%", pct.min(100));
-    let _ = Command::new("amixer")
-        .args(["-q", "-c", "0", "sset", "Playback", &p])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    for ctrl in ["Master", "Playback", "PCM"] {
+        if let Ok(s) = Command::new("amixer")
+            .args(["-q", "-c", "0", "sset", ctrl, &p])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            if s.success() {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

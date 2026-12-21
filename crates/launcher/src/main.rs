@@ -3,6 +3,7 @@ mod slides;
 mod osk;
 mod files;
 mod sys_tools;
+mod youtube;
 mod web_preview;
 use std::env;
 use std::fs;
@@ -341,9 +342,19 @@ fn run_handheld(
 
     let mut running = true;
     while running {
-        let events = evdev.poll_events(1000)?;
+        let poll_ms = if evdev.sticks().is_active() {
+            33
+        } else if app.has_active_hud_timer() {
+            250
+        } else {
+            1000
+        };
+        let (events, sticks) = evdev.poll_events_and_sticks(poll_ms)?;
+        let mut dirty = false;
+
+        // Drain all queued button events before presenting (coalesces rapid slide skips!)
         for ev in events {
-            mapper.set_answer_revealed(app.revealed);
+            mapper.set_grade_guard(app.activity == app::Activity::AnkiReview && !app.revealed);
             let Some(act) = mapper.handle_event(ev) else { continue };
             let app_act = match act {
                 StudyAction::EmergencyExit => {
@@ -362,6 +373,7 @@ fn run_handheld(
                 StudyAction::Bury => Some(app::AppAction::Bury),
                 StudyAction::ToggleHints => Some(app::AppAction::ToggleHints),
                 StudyAction::ToggleZoom => Some(app::AppAction::ToggleZoom),
+                StudyAction::ResetZoom => Some(app::AppAction::ResetZoom),
                 StudyAction::NavUp => Some(app::AppAction::NavUp),
                 StudyAction::NavDown => Some(app::AppAction::NavDown),
                 StudyAction::NavLeft => Some(app::AppAction::NavLeft),
@@ -370,8 +382,11 @@ fn run_handheld(
                 StudyAction::Back => Some(app::AppAction::Back),
                 StudyAction::ToggleActions => Some(app::AppAction::ToggleActions),
                 StudyAction::ToggleSwitcher => Some(app::AppAction::ToggleSwitcher),
-                StudyAction::ToggleQuickControls => Some(app::AppAction::ToggleQuickControls),
+                StudyAction::ToggleQuickControls | StudyAction::Help => Some(app::AppAction::ToggleQuickControls),
                 StudyAction::ToggleTheme => Some(app::AppAction::ToggleTheme),
+                StudyAction::VolumeUp => Some(app::AppAction::AdjustVolume(5)),
+                StudyAction::VolumeDown => Some(app::AppAction::AdjustVolume(-5)),
+                StudyAction::VolumeMute => Some(app::AppAction::VolumeMuteToggle),
                 StudyAction::PowerButton => Some(app::AppAction::OpenPowerMenu),
                 StudyAction::SwitchView(0) => Some(app::AppAction::SwitchActivity(app::Activity::AnkiReview)),
                 StudyAction::SwitchView(1) => Some(app::AppAction::SwitchActivity(app::Activity::DeckSelect)),
@@ -380,15 +395,32 @@ fn run_handheld(
                 StudyAction::SwitchView(_) => Some(app::AppAction::SwitchActivity(app::Activity::Settings)),
             };
             if let Some(a) = app_act {
-                let _ = app.handle_action(a);
-                presenter.present(&mut app.fb)?;
-                if let Some(l) = &mut logger {
-                    let _ = l.record(&ultrax_telemetry::sample_system_telemetry());
-                }
+                let _ = app.handle_action_deferred(a);
+                dirty = true;
                 if app.pending_power.is_some() {
                     running = false;
                     break;
                 }
+            }
+        }
+
+        // Smooth dual-joystick zoom (Right Stick Y) & pan (Left Stick X/Y)
+        if running && sticks.is_active() {
+            if app.handle_sticks(sticks.lx, sticks.ly, sticks.rx, sticks.ry) {
+                dirty = true;
+            }
+        }
+
+        // Periodic HUD timeouts (2.6s Slides HUD, 1.8s Volume HUD) & 60s battery lifetime log
+        if running && app.tick_periodic() {
+            dirty = true;
+        }
+
+        if dirty {
+            app.render_frame();
+            presenter.present(&mut app.fb)?;
+            if let Some(l) = &mut logger {
+                let _ = l.record(&ultrax_telemetry::sample_system_telemetry());
             }
         }
     }

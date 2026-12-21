@@ -273,7 +273,7 @@ impl Framebuffer {
                 let sd = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r;
                 // Inset stroke occupies sd in [-stroke_px, 0]
                 let outer = (0.5 - sd).clamp(0.0, 1.0);
-                let inner = (0.5 - (-stroke_px - sd)).clamp(0.0, 1.0);
+                let inner = (0.5 - (sd + stroke_px)).clamp(0.0, 1.0);
                 let cov = (outer - inner).clamp(0.0, 1.0);
                 self.blend_px(px, py, rgba, cov);
             }
@@ -305,7 +305,7 @@ impl Framebuffer {
             for px in x0..x1 {
                 let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - r;
                 let outer = (0.5 - d).clamp(0.0, 1.0);
-                let inner = (0.5 - (-stroke_px - d)).clamp(0.0, 1.0);
+                let inner = (0.5 - (d + stroke_px)).clamp(0.0, 1.0);
                 self.blend_px(px, py, rgba, (outer - inner).clamp(0.0, 1.0));
             }
         }
@@ -345,12 +345,12 @@ impl Framebuffer {
     ) {
         if circular {
             let r = (w.min(h) as f32) * 0.5;
-            self.stroke_circle(x as f32 + r, y as f32 + r, r, 1.6, border);
+            self.stroke_circle(x as f32 + r, y as f32 + r, r, 1.25, border);
         } else {
             self.stroke_rounded_rect_inset(
                 DirtyRect { x: x.max(0) as u32, y: y.max(0) as u32, w, h },
                 6.0,
-                1.6,
+                1.2,
                 border,
             );
         }
@@ -754,8 +754,8 @@ impl Framebuffer {
                     y += dh.max(h_rect_h as i32) + 14;
                 }
                 ultrax_render::LayoutBlock::Image { src } => {
-                    let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
-                    let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
+                    let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, 2048);
+                    let target_h = ((460.0 * clamped_zoom).round() as u32).clamp(64, 1536);
                     let cache_key = format!("img:{src}@{target_w}x{target_h}");
                     let decoded = if let Some(hit) = media_cache.get(&cache_key) {
                         Some(hit.clone())
@@ -1348,7 +1348,7 @@ impl TrueTypeRenderer {
         let metrics = Metrics::new(font_size, line_h);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(&mut self.font_system, Some(max_w), None);
-        let attrs = Attrs::new().family(Family::SansSerif);
+        let attrs = Attrs::new().family(Family::Name("Atkinson Hyperlegible Next"));
         buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -1471,6 +1471,76 @@ impl TrueTypeRenderer {
         });
         (max_line_w.ceil() as i32, measured_h)
     }
+
+    /// Measures single-line width in pixels using Atkinson Hyperlegible Next.
+    pub fn measure_text_width(&mut self, font_size: f32, weight: u16, text: &str) -> f32 {
+        if !self.has_font || text.is_empty() {
+            return (text.chars().count() as f32) * font_size * 0.55;
+        }
+        use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
+        let line_h = (font_size * 1.2).max(font_size + 2.0);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_h));
+        buffer.set_size(&mut self.font_system, Some(4096.0), None);
+        let attrs = Attrs::new()
+            .family(Family::Name("Atkinson Hyperlegible Next"))
+            .weight(Weight(weight));
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0)
+    }
+
+    /// Truncates `text` to fit within `max_w` pixels on a single line, appending `…` if needed.
+    pub fn ellipsize_to_width(&mut self, max_w: f32, font_size: f32, weight: u16, text: &str) -> String {
+        let clean = text.replace('\n', " ").replace('\r', "");
+        if max_w <= 12.0 || clean.is_empty() {
+            return String::new();
+        }
+        if self.measure_text_width(font_size, weight, &clean) <= max_w {
+            return clean;
+        }
+        let chars: Vec<char> = clean.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let mut cand: String = chars[..mid].iter().collect();
+            cand.push('…');
+            if self.measure_text_width(font_size, weight, &cand) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut out: String = chars[..lo].iter().collect();
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+        out
+    }
+
+    /// Draws a guaranteed single-line ellipsized string with strict vertical clipping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_single_line(
+        &mut self,
+        fb: &mut Framebuffer,
+        x: i32,
+        y: i32,
+        max_w: f32,
+        font_size: f32,
+        line_h: f32,
+        weight: u16,
+        align: TextAlign,
+        text: &str,
+        rgba: [u8; 4],
+        clip_top: i32,
+        clip_bottom: i32,
+    ) -> (i32, i32) {
+        let fitted = self.ellipsize_to_width(max_w, font_size, weight, text);
+        self.draw_text_styled(
+            fb, x, y, max_w, font_size, line_h, weight, false, align, &fitted, rgba, clip_top, clip_bottom,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1543,5 +1613,25 @@ mod design_system_tests {
         fb.stroke_rounded_rect_inset(DirtyRect { x: 20, y: 20, w: 160, h: 72 }, theme::RADIUS_MD, theme::FOCUS_STROKE_PX, pal.focus_ring);
         let non_bg = fb.count_non_bg_pixels(DirtyRect { x: 20, y: 20, w: 160, h: 72 }, pal.bg_canvas);
         assert!(non_bg > 5000);
+    }
+
+    #[test]
+    fn stroke_rounded_rect_and_circle_leave_interior_untouched() {
+        let bg = [20, 24, 22, 255];
+        let fg = [162, 213, 184, 255];
+        let mut fb = Framebuffer::with_size(120, 120);
+        fb.fill_rect(DirtyRect::full(120, 120), bg);
+        fb.stroke_rounded_rect_inset(DirtyRect { x: 10, y: 10, w: 100, h: 60 }, 10.0, 2.0, fg);
+        // Center pixel (60, 40) MUST remain bg, NOT filled with fg
+        let c_off = (40 * 120 + 60) * 4;
+        assert_eq!(&fb.pixels()[c_off..c_off + 4], &bg, "rounded rect stroke must not fill interior");
+        // Top border pixel (60, 11) MUST be painted
+        let b_off = (11 * 120 + 60) * 4;
+        assert_ne!(&fb.pixels()[b_off..b_off + 4], &bg, "rounded rect border must be painted");
+
+        fb.fill_rect(DirtyRect::full(120, 120), bg);
+        fb.stroke_circle(60.0, 60.0, 30.0, 2.0, fg);
+        let cc_off = (60 * 120 + 60) * 4;
+        assert_eq!(&fb.pixels()[cc_off..cc_off + 4], &bg, "circle stroke must not fill interior");
     }
 }

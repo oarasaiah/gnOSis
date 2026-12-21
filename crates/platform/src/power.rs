@@ -45,10 +45,12 @@ impl SysfsPowerControl {
         if max == 0 {
             return Ok(100);
         }
-        Ok(((cur as u64 * 100) / max as u64).min(100) as u8)
+        let linear = (cur as f32 / max as f32).clamp(0.0, 1.0);
+        Ok((linear.sqrt() * 100.0).round().clamp(0.0, 100.0) as u8)
     }
 
-    /// Sets backlight percentage clamped to `5..=100%` so the screen is never accidentally blinded.
+    /// Sets backlight percentage (5..=100%) using a perceptual gamma^2 curve into hardware PWM [3..=max]
+    /// so low brightness is genuinely dim & comfortable at night while 100% retains full daylight output.
     pub fn set_backlight_pct(&self, pct: u8) -> Result<(), String> {
         let dir = self.first_backlight_dir()?;
         let max: u32 = fs::read_to_string(dir.join("max_brightness"))
@@ -56,8 +58,10 @@ impl SysfsPowerControl {
             .trim()
             .parse()
             .map_err(|_| "invalid max_brightness".to_string())?;
-        let safe_pct = pct.clamp(5, 100) as u64;
-        let raw = ((max as u64 * safe_pct) / 100).max(1).min(max as u64);
+        let safe_pct = pct.clamp(5, 100) as f32;
+        let gamma = (safe_pct / 100.0).powf(2.0);
+        let min_raw = 3.0f32.min(max.max(1) as f32);
+        let raw = (gamma * max as f32).round().clamp(min_raw, max.max(1) as f32) as u32;
         fs::write(dir.join("brightness"), raw.to_string())
             .map_err(|e| format!("write brightness: {e}"))
     }
@@ -177,7 +181,7 @@ mod tests {
         fs::write(rf.join("soft"), "0\n").unwrap();
 
         let ctrl = SysfsPowerControl::with_sys_root(root.clone());
-        assert_eq!(ctrl.get_backlight_pct().unwrap(), 50);
+        assert!((ctrl.get_backlight_pct().unwrap() as i32 - 71).abs() <= 2);
         ctrl.set_backlight_pct(0).unwrap(); // clamped to 5%
         assert!(ctrl.get_backlight_pct().unwrap() >= 4);
 
