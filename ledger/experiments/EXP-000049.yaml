@@ -1,0 +1,28 @@
+id: EXP-000049
+kind: experiment
+gate: G4
+agent: execution-agent
+started_utc: "2026-12-21T04:25:00Z"
+status: verified
+title: Supervised Physical Boot #1 on R36 Ultra X — Option A initrd verified & U-Boot root= clobbering fixed
+requirements:
+  - R01
+  - R23
+  - R24
+summary: >
+  Executed supervised Physical Boot #1 on the unmodified R36 Ultra X with the verified 339b3ce
+  development microSD image. Black-box early-boot log P1:/ultrax_earlyboot.log confirmed that
+  stock U-Boot loaded extlinux.conf, patched rk3326-evb-lp3-v12-linux.dtb, stock 5.10.160 KERNEL,
+  and external ultrax-initrd.gz, bypassed the embedded EmuELEC /init, executed rdinit=/ultrax-init,
+  resolved ultrax_boot=PARTUUID=55583336-01 to /dev/mmcblk1p1 via pure-MBR scanning, and confirmed
+  zero internal eMMC (mmcblk1 only). Boot #1 stopped cleanly in ultrax-init because Rockchip stock
+  U-Boot rewrote root=PARTUUID=55583336-02 in-place to root=PARTUUID=614e0000-0000 while preserving
+  custom ultrax_* parameters. Remediated by adding ultrax_root=PARTUUID=55583336-02 to extlinux.conf
+  with priority parsing in ultrax-init, setting StandardInput=null in ultrax-study.service, and
+  adding UDC/usb_gadget sysfs diagnostics to ultrax-power-init.service. Verified via rebuilt image
+  and live layered QEMU boot using the exact Rockchip-clobbered kernel cmdline.
+metrics:
+  physical_boot1_initrd_bypass: "PASS (Linux 5.10.160 ran rdinit=/ultrax-init, wrote P1:/ultrax_earlyboot.log)"
+  physical_boot1_mbr_partuuid: "PASS (ultrax_boot=PARTUUID=55583336-01 -> /dev/mmcblk1p1)"
+  physical_boot1_blocker: "Rockchip U-Boot overwrote root= with root=PARTUUID=614e0000-0000"
+  layered_qemu_clobbered_cmdline: "PASS (ultrax_root=55583336-02 overrode clobbered root=614e0000-0000)"

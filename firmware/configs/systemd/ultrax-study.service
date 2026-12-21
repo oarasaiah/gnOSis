@@ -11,7 +11,7 @@ ExecStartPre=/bin/sh -c "mountpoint -q /data && mkdir -p /data/study"
 ExecStart=/opt/ultrax/current/ultrax-launcher --handheld /data/study --fb /dev/fb0 --telemetry-log /data/study/telemetry.jsonl --keymap /etc/ultrax/keymap.conf
 Restart=on-failure
 RestartSec=2
-StandardInput=tty
+StandardInput=null
 StandardOutput=journal
 StandardError=journal
 

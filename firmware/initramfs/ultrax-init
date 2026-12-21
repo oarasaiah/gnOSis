@@ -12,13 +12,16 @@ $BB mount -t sysfs sysfs /sys
 $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
 ROOT_SPEC=""
+ULTRAX_ROOT_SPEC=""
 BOOT_SPEC=""
 for arg in $($BB cat /proc/cmdline); do
   case "$arg" in
     root=*) ROOT_SPEC="${arg#root=}" ;;
+    ultrax_root=*) ULTRAX_ROOT_SPEC="${arg#ultrax_root=}" ;;
     ultrax_boot=*) BOOT_SPEC="${arg#ultrax_boot=}" ;;
   esac
 done
+EFFECTIVE_ROOT_SPEC="${ULTRAX_ROOT_SPEC:-$ROOT_SPEC}"
 
 resolve_dev() {
   spec="$1"
@@ -68,7 +71,7 @@ ROOT_DEV=""
 BOOT_DEV=""
 i=0
 while [ "$i" -lt 40 ]; do
-  [ -z "$ROOT_DEV" ] && [ -n "$ROOT_SPEC" ] && ROOT_DEV="$(resolve_dev "$ROOT_SPEC" || true)"
+  [ -z "$ROOT_DEV" ] && [ -n "$EFFECTIVE_ROOT_SPEC" ] && ROOT_DEV="$(resolve_dev "$EFFECTIVE_ROOT_SPEC" || true)"
   [ -z "$BOOT_DEV" ] && [ -n "$BOOT_SPEC" ] && BOOT_DEV="$(resolve_dev "$BOOT_SPEC" || true)"
   if [ -n "$ROOT_DEV" ] && { [ -z "$BOOT_SPEC" ] || [ -n "$BOOT_DEV" ]; }; then
     break
@@ -84,7 +87,7 @@ write_boot_log() {
       echo "=== ULTRAX EARLYBOOT LOG ==="
       $BB uname -a
       echo "cmdline=$($BB cat /proc/cmdline)"
-      echo "root_spec=$ROOT_SPEC root_dev=$ROOT_DEV"
+      echo "ultrax_root_spec=$ULTRAX_ROOT_SPEC root_spec=$ROOT_SPEC effective_root_spec=$EFFECTIVE_ROOT_SPEC root_dev=$ROOT_DEV"
       echo "boot_spec=$BOOT_SPEC boot_dev=$BOOT_DEV"
       echo "status=$msg"
       echo "--- partitions ---"
@@ -96,8 +99,8 @@ write_boot_log() {
 }
 
 if [ -z "$ROOT_DEV" ]; then
-  write_boot_log "FATAL: could not resolve root device ($ROOT_SPEC)"
-  echo "ULTRAX_INIT FATAL: root device not found ($ROOT_SPEC)" >&2
+  write_boot_log "FATAL: could not resolve root device ($EFFECTIVE_ROOT_SPEC)"
+  echo "ULTRAX_INIT FATAL: root device not found ($EFFECTIVE_ROOT_SPEC)" >&2
   exec $BB sh
 fi
 

@@ -57,6 +57,8 @@ mcopy -i "$WORK/p1.img" ::/extlinux/extlinux.conf "$WORK/extlinux.conf"
 grep -q 'INITRD /ultrax-initrd.gz' "$WORK/extlinux.conf" || { echo "FAIL: extlinux.conf missing INITRD /ultrax-initrd.gz" >&2; exit 1; }
 grep -q 'rdinit=/ultrax-init' "$WORK/extlinux.conf" || { echo "FAIL: extlinux.conf missing rdinit=/ultrax-init" >&2; exit 1; }
 grep -qi "root=PARTUUID=${DISK_ID}-02" "$WORK/extlinux.conf" || { echo "FAIL: extlinux.conf PARTUUID does not match MBR 0x${DISK_ID}-02" >&2; exit 1; }
+grep -qi "ultrax_root=PARTUUID=${DISK_ID}-02" "$WORK/extlinux.conf" || { echo "FAIL: extlinux.conf missing ultrax_root=PARTUUID=${DISK_ID}-02" >&2; exit 1; }
+grep -qi "ultrax_boot=PARTUUID=${DISK_ID}-01" "$WORK/extlinux.conf" || { echo "FAIL: extlinux.conf missing ultrax_boot=PARTUUID=${DISK_ID}-01" >&2; exit 1; }
 
 mcopy -i "$WORK/p1.img" ::/ultrax-initrd.gz "$WORK/ultrax-initrd.gz"
 python3 - "$WORK/ultrax-initrd.gz" << "PYEOF"
@@ -77,6 +79,7 @@ while pos + 110 <= len(raw):
     pos = (data_off + filesize + 3) & ~3
 assert "ultrax-init" in entries and (entries["ultrax-init"][0] & 0o777) == 0o755, "ultrax-init missing or not 0755"
 assert b"$BB blkid" not in entries["ultrax-init"][1], "ultrax-init must not depend on missing busybox blkid applet"
+assert b"ultrax_root=" in entries["ultrax-init"][1], "ultrax-init must parse ultrax_root= to survive Rockchip U-Boot root= clobbering"
 assert "bin/busybox" in entries and (entries["bin/busybox"][0] & 0o777) == 0o755, "bin/busybox missing or not 0755"
 assert entries["bin/busybox"][1][:4] == b"\x7fELF", "bin/busybox is not ELF"
 print(f"[PASS] Option A ultrax-initrd.gz verified ({len(entries)} entries, ultrax-init 0755 + ARM64 ELF busybox)")
@@ -150,6 +153,7 @@ echo "[PASS] P2 Debian metadata preserved (01777 /tmp, 04755 su/sudo/mount/passw
 debugfs -R "cat /etc/systemd/system/ultrax-study.service" "$WORK/p2.img" 2>/dev/null > "$WORK/study.service"
 grep -q "Requires=data.mount" "$WORK/study.service" || { echo "FAIL: ultrax-study.service missing Requires=data.mount" >&2; exit 1; }
 grep -q "mountpoint -q /data" "$WORK/study.service" || { echo "FAIL: ultrax-study.service missing mountpoint -q /data" >&2; exit 1; }
+grep -q "StandardInput=null" "$WORK/study.service" || { echo "FAIL: ultrax-study.service must set StandardInput=null" >&2; exit 1; }
 echo "[PASS] P2 ultrax-study.service enforces Requires=data.mount & mountpoint -q /data"
 
 # 4e. Binary SHA-256 check
