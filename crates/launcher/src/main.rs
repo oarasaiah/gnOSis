@@ -4,6 +4,7 @@ mod deck_options;
 mod slides;
 mod osk;
 mod inbox;
+mod mpv_ipc;
 mod registry;
 mod study_modules_ui;
 mod alpha_tests;
@@ -434,7 +435,7 @@ fn run_handheld(
             dirty = true;
         }
 
-        if dirty {
+        if dirty && !app.is_fullscreen_video_active() {
             app.render_frame();
             presenter.present(&mut app.fb)?;
             app.mark_frame_presented();

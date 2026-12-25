@@ -37,6 +37,7 @@ pub enum OskPurpose {
     DeckSteps { is_relearn: bool },
     #[allow(dead_code)]
     TypeAnswer,
+    YouTubeSearch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

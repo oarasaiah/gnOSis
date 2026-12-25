@@ -1,13 +1,16 @@
 #![allow(dead_code)]
-//! Live interactive UI state & directory scanners for Media/Lectures, Notebooks/Quizlet,
-//! Reader/Tables, and Inbox/Receive (§09, §11, §13, §14, §17).
+//! Live interactive UI state & directory scanners for Media/Lectures (driven by real `mpv` IPC),
+//! Notebooks/Quizlet (with multi-select Quiz support), Reader/Tables, and real TCP Inbox/Receive (§09, §11, §13, §14, §17).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::inbox::{classify_inbox_route, InboxRoute, ReceiveSession, StagedInboxItem};
+use crate::mpv_ipc::MpvController;
 use crate::notebooks::{import_flashcards_csv, LocalFlashcard, LocalQuizFile, QuizSessionState};
 use crate::reader::TableDocument;
-use crate::transcript::{step_speed, TranscriptIndex};
+use crate::sys_tools::AudioOutput;
+use crate::transcript::TranscriptIndex;
 
 // ─────────────────────────── MEDIA / LECTURES (§14) ───────────────────────────
 
@@ -59,10 +62,9 @@ pub struct MediaEntry {
 #[derive(Debug, Clone)]
 pub struct ActiveMediaSession {
     pub entry: MediaEntry,
-    pub playing: bool,
-    pub speed: f32,
     pub transcript: TranscriptIndex,
     pub cue_idx: usize,
+    pub manual_transcript_browse: bool,
 }
 
 pub struct MediaLibraryState {
@@ -71,6 +73,9 @@ pub struct MediaLibraryState {
     pub entries: Vec<MediaEntry>,
     pub selected_idx: usize,
     pub active: Option<ActiveMediaSession>,
+    /// Independent supervised `mpv` controller owned by local Media (isolated from YouTube — §15).
+    pub player: MpvController,
+    pub keep_screen_on_video: bool,
 }
 
 impl MediaLibraryState {
@@ -81,6 +86,8 @@ impl MediaLibraryState {
             entries: Vec::new(),
             selected_idx: 0,
             active: None,
+            player: MpvController::new(),
+            keep_screen_on_video: false, // Default OFF (§12)
         }
     }
 
@@ -105,38 +112,57 @@ impl MediaLibraryState {
         }
     }
 
-    pub fn open_selected(&mut self) -> Result<String, String> {
+    /// Opens the selected media item. For Audio/Video files, ACTUALLY launches supervised `mpv`
+    /// and returns an explicit error if `mpv` is unavailable or fails to start (never fakes Playing!).
+    pub fn open_selected(&mut self, audio_out: AudioOutput) -> Result<String, String> {
         let Some(entry) = self.entries.get(self.selected_idx).cloned() else {
             return Err("No media item selected".into());
         };
         let transcript = if let Some(tp) = &entry.transcript_path {
             load_transcript_file(tp)
-        } else if matches!(
-            entry.path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("srt" | "vtt" | "json")
-        ) {
+        } else if entry.kind == "Transcript" {
             load_transcript_file(&entry.path)
         } else {
             TranscriptIndex::default()
         };
         let title = entry.title.clone();
+        if entry.kind == "Audio" || entry.kind == "Video" {
+            let audio_only = entry.kind == "Audio";
+            self.player.start(
+                &entry.path.to_string_lossy(),
+                &title,
+                audio_only,
+                0.0,
+                1.0,
+                audio_out,
+                None,
+                None,
+            )?;
+        }
         self.active = Some(ActiveMediaSession {
             entry,
-            playing: true,
-            speed: 1.0,
             transcript,
             cue_idx: 0,
+            manual_transcript_browse: false,
         });
         Ok(format!("Opened {title}"))
     }
 
-    pub fn adjust_speed(&mut self, delta: isize) -> String {
-        if let Some(a) = self.active.as_mut() {
-            a.speed = step_speed(a.speed, delta);
-            format!("Speed {:.2}x", a.speed)
-        } else {
-            "No active playback".into()
+    /// Polls real `mpv` clock and auto-follows synchronized transcript cues unless user is manually browsing.
+    pub fn poll_player(&mut self) -> bool {
+        if !self.player.is_active() {
+            return false;
         }
+        let snap = self.player.poll_clock();
+        if let Some(a) = self.active.as_mut() {
+            if !a.manual_transcript_browse {
+                let pos_ms = (snap.time_pos_secs.max(0.0) * 1000.0) as u64;
+                if let Some(idx) = a.transcript.active_cue_at(pos_ms) {
+                    a.cue_idx = idx;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -204,7 +230,7 @@ fn collect_media_in_dir(dir: &Path, tab: MediaTab, out: &mut Vec<MediaEntry>, de
 pub struct NotebookEntry {
     pub title: String,
     pub path: PathBuf,
-    pub kind: &'static str, // "Flashcards" or "Quiz"
+    pub kind: &'static str,
     pub size_bytes: u64,
 }
 
@@ -222,6 +248,8 @@ pub enum ActiveNotebook {
         quiz: LocalQuizFile,
         item_idx: usize,
         choice_idx: usize,
+        /// Multi-select choice IDs toggled by the learner before explicit Submit (§13).
+        selected_ids: Vec<String>,
         submitted: bool,
         last_correct: Option<bool>,
         state: QuizSessionState,
@@ -295,6 +323,7 @@ impl NotebooksLibraryState {
                 quiz,
                 item_idx: 0,
                 choice_idx: 0,
+                selected_ids: Vec::new(),
                 submitted: false,
                 last_correct: None,
                 state: QuizSessionState::default(),
@@ -326,7 +355,7 @@ impl NotebooksLibraryState {
 pub struct ReaderEntry {
     pub title: String,
     pub path: PathBuf,
-    pub kind: &'static str, // "Text" or "Table"
+    pub kind: &'static str,
     pub size_bytes: u64,
 }
 
@@ -448,7 +477,7 @@ impl InboxUiState {
     pub fn refresh(&mut self) {
         if let Some(sess) = &self.receive_session {
             if sess.is_expired() {
-                self.receive_session = None;
+                self.stop_receive();
             }
         }
         let mut out = Vec::new();
@@ -487,11 +516,39 @@ impl InboxUiState {
         }
     }
 
-    pub fn start_receive(&mut self, seed: u64) -> String {
-        let ip = "10.66.0.1".to_string();
-        let sess = ReceiveSession::start(format!("{ip}:8787"), seed);
-        let msg = format!("Receive ready · Code {} · {}", sess.pairing_code, sess.bind_addr);
+    /// Starts a REAL bound TCP HTTP Receive listener on the active `wlan0` IPv4 (or `127.0.0.1`/ephemeral fallback).
+    pub fn start_receive(&mut self, seed: u64) -> Result<String, String> {
+        self.stop_receive();
+        let bind_ip = crate::sys_tools::wlan0_ipv4_addr().unwrap_or_else(|| "0.0.0.0".to_string());
+        let sess = ReceiveSession::start_bound(
+            &bind_ip,
+            8787,
+            self.study_root.clone(),
+            seed,
+            Duration::from_secs(120),
+            64 * 1024 * 1024,
+        )
+        .or_else(|_| {
+            ReceiveSession::start_bound(
+                "127.0.0.1",
+                0,
+                self.study_root.clone(),
+                seed,
+                Duration::from_secs(120),
+                64 * 1024 * 1024,
+            )
+        })?;
+        let msg = format!(
+            "Receive listening on {} · Code {}",
+            sess.bind_addr, sess.pairing_code
+        );
         self.receive_session = Some(sess);
-        msg
+        Ok(msg)
+    }
+
+    pub fn stop_receive(&mut self) {
+        if let Some(mut s) = self.receive_session.take() {
+            s.stop();
+        }
     }
 }

@@ -218,6 +218,13 @@ impl PersistedSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayPowerState {
+    Active,
+    Dim,
+    ScreenOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     None,
     CardActions,
@@ -225,6 +232,8 @@ pub enum Overlay {
     QuickSwitcher,
     QuickControls,
     Help,
+    DeckActions,
+    YouTubeActions,
     ClockRecovery,
     PowerConfirm,
     Osk,
@@ -340,6 +349,10 @@ pub struct StudyApp {
     #[allow(dead_code)]
     pub source_links: crate::source_links::SourceLinkIndex,
     pub jump_stack: crate::source_links::JumpReturnStack,
+    pub recent_activities: Vec<Activity>,
+    pub display_state: DisplayPowerState,
+    pub last_input_at: Instant,
+    last_wifi_probe: Instant,
     pub display_timeout_mins: u16,
     pub keep_screen_on_video: bool,
     pub clock_recovery_unix: i64,
@@ -475,6 +488,10 @@ impl StudyApp {
             inbox_ui: crate::study_modules_ui::InboxUiState::new(col_dir.to_path_buf()),
             source_links: crate::source_links::SourceLinkIndex::load(&col_dir.join("source_links.json")),
             jump_stack: crate::source_links::JumpReturnStack::default(),
+            recent_activities: vec![Activity::Home],
+            display_state: DisplayPowerState::Active,
+            last_input_at: Instant::now(),
+            last_wifi_probe: Instant::now(),
             display_timeout_mins: saved.display_timeout_mins,
             keep_screen_on_video: saved.keep_screen_on_video,
             clock_recovery_unix: 1_770_000_000,
@@ -669,6 +686,22 @@ impl StudyApp {
     }
 
     fn transition_activity(&mut self, next: Activity) {
+        let prev = self.activity;
+        if prev != next {
+            if prev == Activity::Media && self.media_lib.player.is_active() {
+                let _ = self.media_lib.player.enter_audio_only_mode();
+            } else if prev == Activity::YouTube && self.youtube.player.is_active() {
+                let _ = self.youtube.player.enter_audio_only_mode();
+            }
+            if next == Activity::Media && self.media_lib.player.is_active() {
+                let _ = self.media_lib.player.restore_video_at_audio_time();
+            } else if next == Activity::YouTube && self.youtube.player.is_active() {
+                let _ = self.youtube.player.restore_video_at_audio_time();
+            }
+            self.recent_activities.retain(|&a| a != prev);
+            self.recent_activities.insert(0, prev);
+            self.recent_activities.truncate(8);
+        }
         if self.activity == Activity::AnkiReview && next != Activity::AnkiReview {
             self.audio_player.stop();
             self.revealed = false;
@@ -763,6 +796,145 @@ impl StudyApp {
 
     /// Called immediately AFTER `presenter.present(&mut app.fb)` succeeds (P0 03, §05).
     /// Arms grading for a revealed card only once its answer pixels have actually been presented.
+
+    pub fn is_fullscreen_video_active(&mut self) -> bool {
+        if self.display_state == DisplayPowerState::ScreenOff || self.overlay != Overlay::None {
+            return false;
+        }
+        let media_vid = self.activity == Activity::Media
+            && self.media_lib.active.is_some()
+            && self.media_lib.player.is_active()
+            && self.media_lib.player.snapshot.vid_enabled;
+        let yt_vid = self.activity == Activity::YouTube
+            && self.youtube.player.is_active()
+            && self.youtube.player.snapshot.vid_enabled;
+        media_vid || yt_vid
+    }
+
+    /// Reads the ACTUAL active OTA slot from `/opt/ultrax/current` symlink (never hardcodes Slot A!).
+    pub fn read_live_ota_slot_label() -> String {
+        if let Ok(target) = std::fs::read_link("/opt/ultrax/current") {
+            let t = target.to_string_lossy();
+            let slot = t.rsplit('/').next().unwrap_or(&t);
+            let ver = std::fs::read_to_string("/opt/ultrax/current/version.txt")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+            format!("{slot} · v{ver}")
+        } else {
+            format!("dev · v{}", env!("CARGO_PKG_VERSION"))
+        }
+    }
+
+    /// Returns dynamic, enabled recent tasks for Quick Switcher (START), highlighting previous task first.
+    pub fn switcher_items(&self) -> Vec<(Activity, String)> {
+        let mut out: Vec<(Activity, String)> = Vec::new();
+        let is_act_enabled = |a: Activity| -> bool {
+            match a {
+                Activity::AnkiReview | Activity::DeckSelect | Activity::DeckOptions | Activity::Stats => {
+                    self.registry.is_enabled(crate::registry::AppId::Anki)
+                }
+                Activity::Slides => self.registry.is_enabled(crate::registry::AppId::Slides),
+                Activity::Media => self.registry.is_enabled(crate::registry::AppId::Media),
+                Activity::Notebooks => self.registry.is_enabled(crate::registry::AppId::Notebooks),
+                Activity::Reader => self.registry.is_enabled(crate::registry::AppId::Reader),
+                Activity::Inbox => self.registry.is_enabled(crate::registry::AppId::Inbox),
+                Activity::YouTube => self.registry.is_enabled(crate::registry::AppId::YouTube),
+                Activity::Home | Activity::Files | Activity::Settings | Activity::PowerHud => true,
+            }
+        };
+        let status_for = |a: Activity| -> String {
+            match a {
+                Activity::Media if self.media_lib.player.snapshot.running => {
+                    if self.media_lib.player.snapshot.paused { "Paused".into() } else { "Playing".into() }
+                }
+                Activity::YouTube if self.youtube.player.snapshot.running => {
+                    if self.youtube.player.snapshot.paused { "Paused".into() } else { "Playing".into() }
+                }
+                _ => "Saved".into(),
+            }
+        };
+        for &act in &self.recent_activities {
+            if act != self.activity && is_act_enabled(act) && !out.iter().any(|(x, _)| *x == act) {
+                out.push((act, status_for(act)));
+            }
+        }
+        if self.activity != Activity::Home && !out.iter().any(|(x, _)| *x == Activity::Home) {
+            out.push((Activity::Home, "Home".into()));
+        }
+        if out.is_empty() {
+            out.push((Activity::Home, "Home".into()));
+        }
+        out.truncate(6);
+        out
+    }
+
+    pub fn enter_screen_off(&mut self) {
+        self.display_state = DisplayPowerState::ScreenOff;
+        self.disarm_grading();
+        let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(0);
+        let _ = self.media_lib.player.enter_audio_only_mode();
+        let _ = self.youtube.player.enter_audio_only_mode();
+    }
+
+    pub fn wake_from_screen_off(&mut self) {
+        self.display_state = DisplayPowerState::Active;
+        self.last_input_at = Instant::now();
+        let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
+        if self.activity == Activity::Media {
+            let _ = self.media_lib.player.restore_video_at_audio_time();
+        } else if self.activity == Activity::YouTube {
+            let _ = self.youtube.player.restore_video_at_audio_time();
+        }
+        if self.activity == Activity::AnkiReview && self.revealed && self.overlay == Overlay::None {
+            self.pending_grade_arm = true;
+            self.grade_armed_frame = None;
+        }
+    }
+
+    pub fn link_current_card_to_slide(&mut self, rel_path: &str, page: u32) -> Result<String, String> {
+        let Some(card) = &self.current_card else {
+            return Err("No active card to link".into());
+        };
+        let label = format!("{} · p.{}", rel_path.rsplit('/').next().unwrap_or(rel_path), page);
+        self.source_links.set_link(
+            "default",
+            card.card_id.0,
+            0,
+            crate::source_links::SourceLink {
+                provider: crate::source_links::SourceProvider::Slides,
+                item_id: rel_path.to_string(),
+                anchor: page.to_string(),
+                content_fingerprint: String::new(),
+                label: label.clone(),
+            },
+        );
+        self.source_links.save(&self.col_dir.join("source_links.json"))?;
+        self.toast = Some(format!("Linked card to {label}"));
+        Ok(format!("Linked to {label}"))
+    }
+
+    pub fn open_linked_source_for_current_card(&mut self) -> Result<String, String> {
+        let Some(card) = &self.current_card else {
+            return Err("No active card".into());
+        };
+        let Some(link) = self.source_links.get_link("default", card.card_id.0, 0).cloned() else {
+            return Err("No source linked to this card yet".into());
+        };
+        self.jump_stack.push(crate::source_links::JumpReturnFrame {
+            col_gen: self.col_gen,
+            card_id: card.card_id.0,
+            was_revealed: self.revealed,
+            scroll_y: self.scroll_y,
+        });
+        self.disarm_grading();
+        let full_path = self.col_dir.join("Slides").join(&link.item_id);
+        let target_page: u32 = link.anchor.parse().unwrap_or(1).max(1);
+        self.slides.open_path(&full_path)?;
+        let _ = self.slides.jump_to_page(target_page);
+        self.transition_activity(Activity::Slides);
+        Ok(format!("Opened linked source {}", link.label))
+    }
+
     pub fn mark_frame_presented(&mut self) {
         self.frame_gen = self.frame_gen.wrapping_add(1);
         if self.revealed && self.activity == Activity::AnkiReview && self.overlay == Overlay::None {
@@ -810,6 +982,35 @@ impl StudyApp {
     }
 
     pub fn tick_periodic(&mut self) -> bool {
+        let mut _extra_dirty = false;
+        if self.media_lib.poll_player() {
+            _extra_dirty = true;
+        }
+        if self.youtube.player.is_active() {
+            let _ = self.youtube.player.poll_clock();
+            _extra_dirty = true;
+        }
+        if self.wifi_enabled && self.last_wifi_probe.elapsed() >= Duration::from_secs(10) {
+            self.last_wifi_probe = Instant::now();
+            let ws = std::sync::Arc::clone(&self.wifi_state);
+            std::thread::spawn(move || {
+                let st = crate::sys_tools::probe_live_wifi_state(true);
+                if let Ok(mut g) = ws.lock() {
+                    *g = st;
+                }
+            });
+        }
+        if self.display_timeout_mins > 0 && self.display_state != DisplayPowerState::ScreenOff {
+            let keep_awake = (self.activity == Activity::Media && self.media_lib.keep_screen_on_video && self.media_lib.player.snapshot.running && self.media_lib.player.snapshot.vid_enabled && !self.media_lib.player.snapshot.paused)
+                || (self.activity == Activity::YouTube && self.youtube.keep_screen_on_video && self.youtube.player.snapshot.running && self.youtube.player.snapshot.vid_enabled && !self.youtube.player.snapshot.paused);
+            if !keep_awake {
+                let timeout = Duration::from_secs((self.display_timeout_mins as u64) * 60);
+                if self.last_input_at.elapsed() >= timeout {
+                    self.enter_screen_off();
+                    _extra_dirty = true;
+                }
+            }
+        }
         let mut dirty = false;
         if self.poll_background_sync() {
             dirty = true;
@@ -1348,6 +1549,15 @@ impl StudyApp {
     }
 
     fn handle_action_core(&mut self, action: AppAction) -> Result<String, String> {
+        if self.display_state == DisplayPowerState::ScreenOff {
+            self.wake_from_screen_off();
+            return Ok("Woke display".into());
+        }
+        self.last_input_at = Instant::now();
+        if self.display_state == DisplayPowerState::Dim {
+            self.display_state = DisplayPowerState::Active;
+            let _ = ultrax_platform::power::SysfsPowerControl::system_default().set_backlight_pct(self.brightness_pct);
+        }
         match action {
             AppAction::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggle();
@@ -1368,12 +1578,36 @@ impl StudyApp {
                 self.slides.cycle_zoom()
             }
             AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::DeckSelect => {
-                if let Some(row) = self.deck_rows.get(self.selected_deck_idx) {
-                    let did = row.deck_id;
-                    self.open_deck_options_for(did, Activity::DeckSelect)
-                } else {
-                    Ok("No deck selected".into())
+                self.overlay = Overlay::DeckActions;
+                self.overlay_idx = 0;
+                Ok("Deck actions".into())
+            }
+            AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::YouTube => {
+                self.overlay = Overlay::YouTubeActions;
+                self.overlay_idx = 0;
+                Ok("YouTube actions".into())
+            }
+            AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::Media => {
+                self.media_lib.keep_screen_on_video = !self.media_lib.keep_screen_on_video;
+                let msg = format!(
+                    "Keep screen on while video plays: {}",
+                    if self.media_lib.keep_screen_on_video { "ON" } else { "OFF" }
+                );
+                self.toast = Some(msg.clone());
+                Ok(msg)
+            }
+            AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::Notebooks => {
+                if let Some(crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, selected_ids, submitted, last_correct, state, .. }) = self.notebooks_lib.active.as_mut() {
+                    if !*submitted {
+                        if let Some(item) = quiz.items.get(*item_idx) {
+                            let ok = state.submit_answer(item, selected_ids);
+                            *submitted = true;
+                            *last_correct = Some(ok);
+                            return Ok(if ok { "Correct!".into() } else { "Incorrect".into() });
+                        }
+                    }
                 }
+                Ok("Notebook action".into())
             }
             AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::Files => {
                 self.overlay = Overlay::FileActions;
@@ -1515,18 +1749,20 @@ impl StudyApp {
                         if let Some(frame) = self.jump_stack.pop() {
                             self.slides.open_doc = None;
                             self.transition_activity(Activity::AnkiReview);
-                            if frame.col_gen == self.col_gen {
+                            if frame.col_gen == self.col_gen && self.current_card.as_ref().map(|c| c.card_id.0) == Some(frame.card_id) {
                                 self.revealed = frame.was_revealed;
+                                self.presented_card_id = if frame.was_revealed { Some(ultrax_anki_adapter::CardId(frame.card_id)) } else { None };
                                 self.scroll_y = frame.scroll_y;
                                 self.pending_grade_arm = self.revealed;
                                 self.grade_armed_frame = None;
+                                self.rebuild_cached_doc();
                             }
                             return Ok("Returned to card from linked source".into());
                         }
                     }
                     if self.activity == Activity::Media && self.media_lib.active.is_some() {
                         self.media_lib.active = None;
-                        self.audio_player.stop();
+                        self.media_lib.player.stop();
                         return Ok("Closed media player".into());
                     }
                     if self.activity == Activity::Notebooks && self.notebooks_lib.active.is_some() {
@@ -1579,9 +1815,9 @@ impl StudyApp {
 
     fn handle_overlay_action(&mut self, action: AppAction) -> Result<String, String> {
         let count = match self.overlay {
-            Overlay::CardActions => 11,
+            Overlay::CardActions => 12,
             Overlay::FlagPicker => 8,
-            Overlay::QuickSwitcher => 7,
+            Overlay::QuickSwitcher => self.switcher_items().len().max(1),
             Overlay::QuickControls => 7,
             Overlay::ClockRecovery => 2,
             Overlay::PowerConfirm => 3,
@@ -1592,6 +1828,8 @@ impl StudyApp {
             Overlay::SyncConflict => 3,
             Overlay::ResetDeckConfirm => 2,
             Overlay::Help => 1,
+            Overlay::DeckActions => 3,
+            Overlay::YouTubeActions => 6,
             Overlay::SyncProgress | Overlay::None => 0,
         };
         if self.overlay == Overlay::Osk {
@@ -1605,7 +1843,7 @@ impl StudyApp {
                 AppAction::NavLeft => { osk.nav_left(); return Ok("OSK left".into()); }
                 AppAction::NavRight => { osk.nav_right(); return Ok("OSK right".into()); }
                 AppAction::Undo => { osk.backspace(); return Ok("Backspace".into()); }
-                AppAction::ToggleActions if self.overlay == Overlay::None || self.overlay == Overlay::CardActions => { osk.toggle_shift(); return Ok("Toggle shift".into()); }
+                AppAction::ToggleActions => { osk.toggle_shift(); return Ok("Toggle shift".into()); }
                 AppAction::Confirm | AppAction::Reveal => {
                     if let Some(crate::osk::OskResult::Submitted { purpose, value }) = osk.press_confirm() {
                         self.osk = None;
@@ -1687,6 +1925,18 @@ impl StudyApp {
                                             ui.dirty = true;
                                         }
                                         Ok("Updated steps".into())
+                                    }
+                                    Err(e) => {
+                                        self.toast = Some(e.clone());
+                                        Err(e)
+                                    }
+                                }
+                            }
+                            crate::osk::OskPurpose::YouTubeSearch => {
+                                match self.youtube.run_search(&value) {
+                                    Ok(n) => {
+                                        self.toast = Some(format!("Found {n} results"));
+                                        Ok(format!("Found {n} results"))
                                     }
                                     Err(e) => {
                                         self.toast = Some(e.clone());
@@ -1841,7 +2091,79 @@ impl StudyApp {
                                 Err("No active card".into())
                             }
                         }
+                        11 => {
+                            let has_link = self.current_card.as_ref().and_then(|c| self.source_links.get_link("default", c.card_id.0, 0)).is_some();
+                            if has_link {
+                                self.open_linked_source_for_current_card()
+                            } else if let Some(doc) = self.slides.open_doc.clone() {
+                                self.link_current_card_to_slide(&doc.rel_key, doc.current_page)
+                            } else {
+                                self.toast = Some("Open a PDF in Slides first, then Link".into());
+                                Ok("Open a PDF first".into())
+                            }
+                        }
                         _ => Ok("".into()),
+                    }
+                }
+                Overlay::DeckActions => {
+                    let idx = self.overlay_idx;
+                    self.overlay = Overlay::None;
+                    match idx {
+                        0 => self.trigger_anki_sync(),
+                        1 => {
+                            if let Some(row) = self.deck_rows.get(self.selected_deck_idx) {
+                                let did = row.deck_id;
+                                self.open_deck_options_for(did, Activity::DeckSelect)
+                            } else {
+                                Ok("No deck selected".into())
+                            }
+                        }
+                        2 => {
+                            if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
+                                self.backend.select_deck(row.deck_id)?;
+                                self.refresh_current_card()?;
+                                self.transition_activity(Activity::AnkiReview);
+                                Ok(format!("Studying '{}'", row.name))
+                            } else {
+                                Ok("No deck selected".into())
+                            }
+                        }
+                        _ => Ok("".into()),
+                    }
+                }
+                Overlay::YouTubeActions => {
+                    let idx = self.overlay_idx;
+                    self.overlay = Overlay::None;
+                    match idx {
+                        0 => self.youtube.play_selected(false, self.audio_output),
+                        1 => self.youtube.play_selected(true, self.audio_output),
+                        2 | 3 => {
+                            let audio_only = idx == 3;
+                            if let Some(item) = self.youtube.search_results.get(self.youtube.selected_idx).cloned() {
+                                let vdir = self.youtube.videos_dir.clone();
+                                let pid_slot = std::sync::Arc::clone(&self.youtube.active_download_pid);
+                                let title = item.title.clone();
+                                let url = item.url.clone();
+                                self.toast = Some(format!("Downloading {}...", if audio_only { "audio" } else { "video" }));
+                                std::thread::spawn(move || {
+                                    let _ = crate::youtube::YouTubeState::download_item_blocking(&vdir, &url, &title, audio_only, &pid_slot);
+                                });
+                                Ok("Download started".into())
+                            } else {
+                                Err("Select a YouTube search result first".into())
+                            }
+                        }
+                        4 => {
+                            self.youtube.keep_screen_on_video = !self.youtube.keep_screen_on_video;
+                            let msg = format!("Keep screen on while video plays: {}", if self.youtube.keep_screen_on_video { "ON" } else { "OFF" });
+                            self.toast = Some(msg.clone());
+                            Ok(msg)
+                        }
+                        _ => {
+                            self.youtube.player.stop();
+                            self.toast = Some("Stopped YouTube playback".into());
+                            Ok("Stopped playback".into())
+                        }
                     }
                 }
                 Overlay::CardInfo => {
@@ -1891,26 +2213,17 @@ impl StudyApp {
                     self.handle_screen_action(AppAction::Flag(flag_val))
                 }
                 Overlay::QuickSwitcher => {
-                    let idx = self.overlay_idx;
+                    let items = self.switcher_items();
+                    let next = items.get(self.overlay_idx).map(|(a, _)| *a).unwrap_or(Activity::Home);
                     self.overlay = Overlay::None;
-                    let next = match idx {
-                        0 => Activity::Home,
-                        1 => Activity::DeckSelect,
-                        2 => Activity::AnkiReview,
-                        3 => {
-                            self.slides.refresh_entries();
-                            Activity::Slides
-                        }
-                        4 => {
-                            self.files.refresh();
-                            Activity::Files
-                        }
-                        5 => Activity::Stats,
-                        _ => {
-                            self.settings_page = SettingsPage::Root;
-                            Activity::Settings
-                        }
-                    };
+                    if next == Activity::Slides { self.slides.refresh_entries(); }
+                    if next == Activity::Files { self.files.refresh(); }
+                    if next == Activity::Media { self.media_lib.refresh(); }
+                    if next == Activity::Notebooks { self.notebooks_lib.refresh(); }
+                    if next == Activity::Reader { self.reader_lib.refresh(); }
+                    if next == Activity::Inbox { self.inbox_ui.refresh(); }
+                    if next == Activity::YouTube { self.youtube.refresh_downloads(); }
+                    if next == Activity::Settings { self.settings_page = SettingsPage::Root; }
                     self.transition_activity(next);
                     Ok(format!("Switched to {}", self.activity.label()))
                 }
@@ -2276,7 +2589,14 @@ impl StudyApp {
                 }
                 Activity::Media => {
                     if self.media_lib.active.is_some() {
-                        let msg = self.media_lib.adjust_speed(-1);
+                        let msg = if self.media_lib.player.is_active() {
+                            match self.media_lib.player.step_playback_speed(-1) {
+                                Ok(sp) => format!("Speed {:.2}x", sp),
+                                Err(e) => e,
+                            }
+                        } else {
+                            "No active mpv playback".into()
+                        };
                         self.toast = Some(msg.clone());
                         Ok(msg)
                     } else {
@@ -2379,7 +2699,14 @@ impl StudyApp {
                 }
                 Activity::Media => {
                     if self.media_lib.active.is_some() {
-                        let msg = self.media_lib.adjust_speed(1);
+                        let msg = if self.media_lib.player.is_active() {
+                            match self.media_lib.player.step_playback_speed(1) {
+                                Ok(sp) => format!("Speed {:.2}x", sp),
+                                Err(e) => e,
+                            }
+                        } else {
+                            "No active mpv playback".into()
+                        };
                         self.toast = Some(msg.clone());
                         Ok(msg)
                     } else {
@@ -2528,23 +2855,42 @@ impl StudyApp {
                     }
                 }
                 Activity::Media => {
-                    if let Some(a) = self.media_lib.active.as_mut() {
-                        a.playing = !a.playing;
-                        if !a.playing {
-                            self.audio_player.stop();
-                        } else if a.entry.kind == "Audio" {
-                            if let (Some(par), Some(fnm)) = (a.entry.path.parent(), a.entry.path.file_name().and_then(|x| x.to_str())) { self.audio_player.play_files(par, vec![fnm.to_string()]); }
-                        }
-                        Ok(if a.playing { "Playing".into() } else { "Paused".into() })
-                    } else {
-                        let res = self.media_lib.open_selected();
-                        if let Ok(msg) = &res {
-                            if let Some(a) = &self.media_lib.active {
-                                if a.entry.kind == "Audio" {
-                                    if let (Some(par), Some(fnm)) = (a.entry.path.parent(), a.entry.path.file_name().and_then(|x| x.to_str())) { self.audio_player.play_files(par, vec![fnm.to_string()]); }
-                                }
+                    if self.media_lib.active.is_some() {
+                        match self.media_lib.player.toggle_pause() {
+                            Ok(paused) => Ok(if paused { "Paused".into() } else { "Playing".into() }),
+                            Err(e) => {
+                                self.toast = Some(e.clone());
+                                Err(e)
                             }
-                            self.toast = Some(msg.clone());
+                        }
+                    } else {
+                        let res = self.media_lib.open_selected(self.audio_output);
+                        match &res {
+                            Ok(msg) => self.toast = Some(msg.clone()),
+                            Err(e) => self.toast = Some(e.clone()),
+                        }
+                        res
+                    }
+                }
+                Activity::YouTube => {
+                    if self.youtube.tab == crate::youtube::YouTubeTab::Search && self.youtube.search_results.is_empty() {
+                        self.osk = Some(crate::osk::OskState::new(
+                            "Search YouTube",
+                            crate::osk::OskPurpose::YouTubeSearch,
+                            &self.youtube.search_query,
+                            false,
+                        ));
+                        self.overlay = Overlay::Osk;
+                        Ok("Search YouTube".into())
+                    } else if self.youtube.player.is_active() {
+                        match self.youtube.player.toggle_pause() {
+                            Ok(p) => Ok(if p { "YouTube paused".into() } else { "YouTube playing".into() }),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        let res = self.youtube.play_selected(false, self.audio_output);
+                        if let Err(e) = &res {
+                            self.toast = Some(e.clone());
                         }
                         res
                     }
@@ -2561,20 +2907,30 @@ impl StudyApp {
                                 Ok("Next flashcard".into())
                             }
                         }
-                        Some(crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, submitted, last_correct, state }) => {
+                        Some(crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, selected_ids, submitted, last_correct, state }) => {
                             if !*submitted {
                                 if let Some(item) = quiz.items.get(*item_idx) {
                                     if let Some(ch) = item.choices.get(*choice_idx) {
-                                        let ok = state.submit_answer(item, &[ch.id.clone()]);
-                                        *submitted = true;
-                                        *last_correct = Some(ok);
-                                        return Ok(if ok { "Correct!".into() } else { "Incorrect".into() });
+                                        if item.correct_ids.len() > 1 {
+                                            if let Some(pos) = selected_ids.iter().position(|x| x == &ch.id) {
+                                                selected_ids.remove(pos);
+                                            } else {
+                                                selected_ids.push(ch.id.clone());
+                                            }
+                                            return Ok("Toggled choice (press Y to submit)".into());
+                                        } else {
+                                            let ok = state.submit_answer(item, &[ch.id.clone()]);
+                                            *submitted = true;
+                                            *last_correct = Some(ok);
+                                            return Ok(if ok { "Correct!".into() } else { "Incorrect".into() });
+                                        }
                                     }
                                 }
                                 Ok("No choice".into())
                             } else {
                                 *item_idx = (*item_idx + 1) % quiz.items.len().max(1);
                                 *choice_idx = 0;
+                                selected_ids.clear();
                                 *submitted = false;
                                 *last_correct = None;
                                 Ok("Next quiz item".into())
@@ -2607,14 +2963,15 @@ impl StudyApp {
                 Activity::Inbox => {
                     if self.inbox_ui.selected_idx == 0 {
                         if self.inbox_ui.receive_session.is_some() {
-                            self.inbox_ui.receive_session = None;
-                            self.toast = Some("Receive session stopped".into());
+                            self.inbox_ui.stop_receive();
+                            self.toast = Some("Receive listener stopped".into());
                             Ok("Stopped receive".into())
                         } else {
                             let seed = self.effective_wall_secs().unsigned_abs() ^ (self.frame_gen.wrapping_mul(31));
-                            let msg = self.inbox_ui.start_receive(seed);
-                            self.toast = Some(msg.clone());
-                            Ok(msg)
+                            match self.inbox_ui.start_receive(seed) {
+                                Ok(msg) => { self.toast = Some(msg.clone()); Ok(msg) }
+                                Err(e) => { self.toast = Some(e.clone()); Err(e) }
+                            }
                         }
                     } else if let Some(item) = self.inbox_ui.staged.get(self.inbox_ui.selected_idx - 1).cloned() {
                         let res = crate::inbox::accept_staged_item(&self.col_dir, &item);
@@ -2940,6 +3297,13 @@ impl StudyApp {
                         if let Some(&id) = crate::registry::AppId::ALL.get(self.settings_sub_idx) {
                             match self.registry.toggle_app(id) {
                                 Ok(enabled) => {
+                                    if !enabled && id == crate::registry::AppId::YouTube {
+                                        self.youtube.shutdown_and_reap_all();
+                                    } else if !enabled && id == crate::registry::AppId::Media {
+                                        self.media_lib.player.stop();
+                                    } else if !enabled && id == crate::registry::AppId::Inbox {
+                                        self.inbox_ui.stop_receive();
+                                    }
                                     let max_tiles = self.registry.home_tiles().len();
                                     self.home_focus_idx = self.home_focus_idx.min(max_tiles);
                                     self.save_settings();
@@ -2992,8 +3356,9 @@ impl StudyApp {
                             Ok("Opened Diagnostics".into())
                         }
                         _ => {
-                            self.toast = Some("gnOSis · by oarasaiah · Slot A".into());
-                            Ok("Slot A active".into())
+                            let lbl = Self::read_live_ota_slot_label();
+                            self.toast = Some(format!("gnOSis · by oarasaiah · {lbl}"));
+                            Ok(lbl)
                         }
                     },
                 },
@@ -3160,7 +3525,7 @@ impl StudyApp {
             }
             AppAction::Undo => {
                 if self.activity == Activity::DeckSelect {
-                    return self.trigger_anki_sync();
+                    return Err("Use Y -> Sync now on Decks; X is Undo during review".into());
                 }
                 if self.activity != Activity::AnkiReview {
                     return Err("Undo is only available during card review".into());
@@ -4049,7 +4414,9 @@ impl StudyApp {
             let panel = DirtyRect { x: 48, y: 170, w: w.saturating_sub(96), h: h.saturating_sub(240) };
             self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_surface);
             self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
-            let hdr = format!("{} · {} · {:.2}x", a.entry.title, if a.playing { "Playing" } else { "Paused" }, a.speed);
+            let snap = self.media_lib.player.snapshot.clone();
+            let state_lbl = if !snap.running { "Stopped" } else if snap.paused { "Paused" } else { "Playing" };
+            let hdr = format!("{} · {} · {:02}:{:02}/{:02}:{:02} · {:.2}x", a.entry.title, state_lbl, (snap.time_pos_secs as u64)/60, (snap.time_pos_secs as u64)%60, (snap.duration_secs as u64)/60, (snap.duration_secs as u64)%60, snap.speed);
             let _ = self.tt.draw_text_single_line(
                 &mut self.fb, 68, 188, (panel.w.saturating_sub(40)) as f32, rw.px, rw.line_h, 600, TextAlign::Left,
                 &hdr, pal.text_primary, 180, 232,
@@ -4153,7 +4520,7 @@ Note: {ex}", c.back),
                     let hint = if revealed { "L1 Missed · R1 Got it · A Next · B Back" } else { "A Reveal Answer · B Back" };
                     let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, hint, pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
                 }
-                crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, submitted, last_correct, state } => {
+                crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, selected_ids, submitted, last_correct, state } => {
                     let hdr = format!("{} · Q{}/{} · Missed: {}", quiz.title, item_idx + 1, quiz.items.len(), state.missed_ids.len());
                     let _ = self.tt.draw_text_single_line(&mut self.fb, 68, 146, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &hdr, pal.focus_ring, 140, 182);
                     if let Some(item) = quiz.items.get(item_idx) {
@@ -4164,7 +4531,8 @@ Note: {ex}", c.back),
                             let focused = ci == choice_idx;
                             let r = DirtyRect { x: 68, y, w: panel.w.saturating_sub(40), h: 48 };
                             self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_canvas, pal);
-                            let _ = self.tt.draw_text_single_line(&mut self.fb, 84, (y + 12) as i32, (r.w.saturating_sub(32)) as f32, mt.px, mt.line_h, 500, TextAlign::Left, &ch.text, pal.text_primary, y as i32, (y + 48) as i32);
+                            let ch_lbl = if item.correct_ids.len() > 1 { format!("{} {}", if selected_ids.contains(&ch.id) { "[x]" } else { "[ ]" }, ch.text) } else { ch.text.clone() };
+                            let _ = self.tt.draw_text_single_line(&mut self.fb, 84, (y + 12) as i32, (r.w.saturating_sub(32)) as f32, mt.px, mt.line_h, 500, TextAlign::Left, &ch_lbl, pal.text_primary, y as i32, (y + 48) as i32);
                             y += 54;
                         }
                         if submitted {
@@ -4386,12 +4754,48 @@ Note: {ex}", c.back),
                     y += 78;
                 }
             }
+        } else if self.youtube.tab == crate::youtube::YouTubeTab::Search {
+            let q_hdr = if self.youtube.search_query.is_empty() {
+                "Press A to Search YouTube (yt-dlp + mpv)".to_string()
+            } else {
+                format!("Search: \"{}\" ({} results · Y for Actions)", self.youtube.search_query, self.youtube.search_results.len())
+            };
+            let _ = self.tt.draw_text_single_line(&mut self.fb, 48, y as i32, (w - 96) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &q_hdr, pal.focus_ring, y as i32, (y + 34) as i32);
+            y += 40;
+            let res: Vec<_> = self.youtube.search_results.iter().take(6).cloned().collect();
+            for (i, item) in res.iter().enumerate() {
+                let focused = i == self.youtube.selected_idx;
+                let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 64 };
+                self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 10) as i32, (rect.w.saturating_sub(140)) as f32, rw.px * 0.85, rw.line_h, 500, TextAlign::Left, &item.title, pal.text_primary, y as i32, (y + 38) as i32);
+                let sub = format!("{} · {:02}:{:02}", item.channel, item.duration_secs / 60, item.duration_secs % 60);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 36) as i32, (rect.w.saturating_sub(140)) as f32, mt.px * 0.9, mt.line_h, 400, TextAlign::Left, &sub, pal.text_secondary, (y + 32) as i32, (y + 62) as i32);
+                y += 70;
+            }
+        } else if self.youtube.tab == crate::youtube::YouTubeTab::Account {
+            let msg = "Signed out (local isolated mode).\nSearch, streaming, and offline Downloads work without signing in.\nNo API keys or browser cookies are shipped or required.";
+            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 260, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, msg, pal.text_secondary, 180, h as i32);
         } else {
-            let msg = format!(
-                "YouTube {} — online client (rustypipe + yt-dlp + mpv) ready for integration.\nSwitch to Downloads (L1/R1) for offline videos in /data/study/Videos.",
-                self.youtube.tab.label()
-            );
-            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 280, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, &msg, pal.text_secondary, 180, h as i32);
+            let msg = if self.youtube.player.snapshot.running {
+                let sp = &self.youtube.player.snapshot;
+                format!(
+                    "Now {}: {}\n{:02}:{:02} / {:02}:{:02} · {:.2}x · Keep screen on: {}\nA Pause/Resume · Y Actions · B Home",
+                    if sp.paused { "Paused" } else { "Playing" },
+                    self.youtube.player.title,
+                    (sp.time_pos_secs as u64) / 60, (sp.time_pos_secs as u64) % 60,
+                    (sp.duration_secs as u64) / 60, (sp.duration_secs as u64) % 60,
+                    sp.speed,
+                    if self.youtube.keep_screen_on_video { "ON" } else { "OFF" }
+                )
+            } else {
+                format!(
+                    "YouTube {} · Switch to Search (L1/R1) to query videos or Downloads for offline clips.\nmpv: {} · yt-dlp: {}",
+                    self.youtube.tab.label(),
+                    if crate::mpv_ipc::MpvController::is_available() { "installed" } else { "missing" },
+                    if crate::youtube::YouTubeState::ytdlp_available() { "installed" } else { "missing" }
+                )
+            };
+            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 260, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, &msg, pal.text_secondary, 180, h as i32);
         }
     }
 
@@ -4615,7 +5019,7 @@ Note: {ex}", c.back),
                 if self.nerds_mode {
                     rows.push(("stats", "Diagnostics & Hardware Monitor".into(), "PSS / CPU / mW >".into()));
                 }
-                rows.push(("download", "Software updates".into(), "Slot A (OTA dev)".into()));
+                rows.push(("download", "Software updates".into(), Self::read_live_ota_slot_label()));
             }
             SettingsPage::Apps => {
                 for id in crate::registry::AppId::ALL {
@@ -4685,6 +5089,30 @@ Note: {ex}", c.back),
         }
     }
 
+
+
+    fn render_simple_list_modal(&mut self, pal: &ThemePalette, title: &str, items: &[&str]) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        let bw = 520u32.min(w.saturating_sub(32));
+        let bh = (72 + (items.len() as u32) * 52).min(h.saturating_sub(32));
+        let bx = (w.saturating_sub(bw)) / 2;
+        let by = (h.saturating_sub(bh)) / 2;
+        let rect = DirtyRect { x: bx, y: by, w: bw, h: bh };
+        self.fb.fill_rounded_rect(rect, RADIUS_LG, pal.bg_elevated);
+        self.fb.stroke_rounded_rect_inset(rect, RADIUS_LG, 2.0, pal.focus_ring);
+        let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+        let _ = self.tt.draw_text_single_line(&mut self.fb, (bx + 20) as i32, (by + 16) as i32, (bw.saturating_sub(40)) as f32, lb.px, lb.line_h, 600, TextAlign::Left, title, pal.text_primary, by as i32, (by + 56) as i32);
+        let mut y = by + 58;
+        for (i, label) in items.iter().enumerate() {
+            let focused = i == self.overlay_idx;
+            let r = DirtyRect { x: bx + 16, y, w: bw.saturating_sub(32), h: 46 };
+            self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_surface, pal);
+            let _ = self.tt.draw_text_single_line(&mut self.fb, (bx + 32) as i32, (y + 11) as i32, (bw.saturating_sub(64)) as f32, mt.px, mt.line_h, 500, TextAlign::Left, label, pal.text_primary, y as i32, (y + 46) as i32);
+            y += 50;
+        }
+    }
 
     fn render_help_modal(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
@@ -5100,6 +5528,15 @@ Note: {ex}", c.back),
                 }
             }
             Overlay::Help => self.render_help_modal(pal),
+            Overlay::DeckActions => {
+                let items = ["Sync now", "Deck options", "Study this deck (including children)"];
+                self.render_simple_list_modal(pal, "Deck Actions", &items);
+            }
+            Overlay::YouTubeActions => {
+                let keep_lbl = if self.youtube.keep_screen_on_video { "Keep screen on: ON" } else { "Keep screen on: OFF" };
+                let items = ["Play Video (480p)", "Play Audio Only", "Download Video (480p)", "Download Audio Only", keep_lbl, "Stop Playback"];
+                self.render_simple_list_modal(pal, "YouTube Actions", &items);
+            }
             Overlay::None => {}
         }
     }

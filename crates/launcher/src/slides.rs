@@ -200,7 +200,42 @@ impl SlidesState {
         }
     }
 
-    pub fn open_selected(&mut self) -> Result<String, String> {
+        /// Opens a specific PDF path directly (used by linked card-to-source jumps — §07, UX2).
+    pub fn open_path(&mut self, path: &Path) -> Result<String, String> {
+        if !path.is_file() {
+            return Err(format!("Linked PDF not found: {}", path.display()));
+        }
+        let rel_key = path
+            .strip_prefix(&self.root_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+        let (page_count, aspect) = probe_pdf_info(path).unwrap_or((1, 16.0 / 9.0));
+        let last_pg = self
+            .last_pages
+            .get(&rel_key)
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, page_count.max(1));
+        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("PDF").to_string();
+        self.open_doc = Some(OpenPdfDoc {
+            title,
+            show_hud: true,
+            hud_deadline: Some(Instant::now() + Duration::from_millis(2600)),
+            path: path.to_path_buf(),
+            rel_key,
+            page_count: page_count.max(1),
+            current_page: last_pg,
+            aspect,
+            zoom: 1.0,
+            pan_x: 0,
+            pan_y: 0,
+            night_invert: false,
+        });
+        Ok(format!("Opened {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("PDF")))
+    }
+
+pub fn open_selected(&mut self) -> Result<String, String> {
         let Some(ent) = self.entries.get(self.selected_idx).cloned() else {
             return Err("No PDFs in /data/study/Slides".into());
         };

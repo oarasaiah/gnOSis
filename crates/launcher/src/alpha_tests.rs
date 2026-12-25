@@ -271,7 +271,7 @@ fn notebooks_reader_media_and_inbox_work_end_to_end_in_study_app() {
     assert_eq!(app.media_lib.entries.len(), 1);
     app.handle_action(AppAction::Confirm); // Open L01.srt
     let spd = app.handle_action(AppAction::NavRight);
-    assert!(spd.message.contains("1.25"), "expected 1.25x speed, got {}", spd.message);
+    assert!(spd.message.contains("No active mpv"), "SRT-only must not fake mpv playback, got: {}", spd.message);
     app.handle_action(AppAction::Back);
 
     // 4. Inbox Receive session + accept staged PDF into Slides/
@@ -284,6 +284,156 @@ fn notebooks_reader_media_and_inbox_work_end_to_end_in_study_app() {
     app.handle_action(AppAction::NavDown); // Select handout.pdf
     app.handle_action(AppAction::Confirm); // Accept into Slides/
     assert!(root.join("Slides/handout.pdf").exists());
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}
+
+#[test]
+fn step4_decks_x_does_not_sync_and_y_opens_deck_actions_with_sync_first() {
+    let dir = SafeDisposableDir::create_unique("step4_decks_xy").unwrap();
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(dir.path(), clock, 1024, 768).unwrap();
+    app.activity = Activity::DeckSelect;
+
+    // X (Undo) on DeckSelect MUST NOT trigger sync or open OSK
+    let u = app.handle_action(AppAction::Undo);
+    assert!(!u.ok);
+    assert_eq!(app.overlay, Overlay::None);
+
+    // Y (ToggleActions) on DeckSelect MUST open Overlay::DeckActions with Sync as row 0 (not DeckOptions directly!)
+    let y = app.handle_action(AppAction::ToggleActions);
+    assert!(y.ok);
+    assert_eq!(app.overlay, Overlay::DeckActions);
+    assert_eq!(app.overlay_idx, 0);
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}
+
+#[test]
+fn step4_osk_y_toggles_shift_and_modal_is_exclusive() {
+    let dir = SafeDisposableDir::create_unique("step4_osk_shift").unwrap();
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(dir.path(), clock, 1024, 768).unwrap();
+    app.osk = Some(crate::osk::OskState::new("Test", crate::osk::OskPurpose::YouTubeSearch, "", false));
+    app.overlay = Overlay::Osk;
+    assert!(!app.osk.as_ref().unwrap().shift);
+
+    // Y (ToggleActions) MUST toggle Shift inside OSK (was impossible guard in ea6856d!)
+    app.handle_action(AppAction::ToggleActions);
+    assert!(app.osk.as_ref().unwrap().shift, "Y must toggle OSK shift!");
+
+    // Global shortcuts like ToggleSwitcher must NOT leak out of OSK
+    app.handle_action(AppAction::ToggleSwitcher);
+    assert_eq!(app.overlay, Overlay::Osk);
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}
+
+#[test]
+fn step4_dynamic_quick_switcher_tracks_recent_enabled_tasks_and_hides_disabled() {
+    let dir = SafeDisposableDir::create_unique("step4_switcher").unwrap();
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(dir.path(), clock, 1024, 768).unwrap();
+    app.activity = Activity::Home;
+    app.home_focus_idx = 2; // Slides
+    app.handle_action(AppAction::Confirm);
+    assert_eq!(app.activity, Activity::Slides);
+
+    // Switch to Files via switcher/direct
+    app.activity = Activity::Home;
+    app.home_focus_idx = 7; // Files
+    app.handle_action(AppAction::Confirm);
+    assert_eq!(app.activity, Activity::Files);
+
+    // Disable Slides -> Switcher must NOT include disabled Slides
+    app.registry.disable_app(crate::registry::AppId::Slides).unwrap();
+    let items = app.switcher_items();
+    assert!(!items.iter().any(|(a, _)| *a == Activity::Slides), "Disabled Slides must not appear in Quick Switcher");
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}
+
+#[test]
+fn step4_linked_card_source_jump_and_return_requires_fresh_grade() {
+    let dir = SafeDisposableDir::create_unique("step4_src_jump").unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Slides")).unwrap();
+    // Minimal synthetic PDF header (Slides open_pdf_file works on existing file path)
+    std::fs::write(root.join("Slides/physio.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(root, clock, 1024, 768).unwrap();
+    app.backend.seed_synthetic_deck("Physio", 2).unwrap();
+    app.activity = Activity::AnkiReview;
+    let _ = app.refresh_current_card();
+    app.handle_action(AppAction::Reveal);
+    assert!(app.revealed);
+
+    // Link current card to physio.pdf p.1 and jump to it
+    app.link_current_card_to_slide("physio.pdf", 1).unwrap();
+    app.open_linked_source_for_current_card().unwrap();
+    assert_eq!(app.activity, Activity::Slides);
+    assert!(!app.jump_stack.is_empty());
+
+    // Return via Back (B): pops back to AnkiReview with revealed=true, but grading NOT armed until frame presented!
+    app.handle_action_deferred(AppAction::Back);
+    assert_eq!(app.activity, Activity::AnkiReview);
+    assert!(app.revealed);
+    let premature = app.handle_action_deferred(AppAction::Grade(StudyGrade::Good));
+    assert!(!premature.ok, "Premature grade before returned answer frame presented MUST be blocked");
+
+    // Present returned answer frame -> fresh grade succeeds!
+    app.render_frame();
+    app.mark_frame_presented();
+    let ok_grade = app.handle_action_deferred(AppAction::Grade(StudyGrade::Good));
+    assert!(ok_grade.ok, "Grade after returned answer presented must succeed: {}", ok_grade.message);
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}
+
+#[test]
+fn step4_screen_off_consumes_wake_press_without_grading_and_multiselect_quiz_submits() {
+    let dir = SafeDisposableDir::create_unique("step4_wake_quiz").unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Notebooks")).unwrap();
+    std::fs::write(
+        root.join("Notebooks/av_quiz.json"),
+        r#"{"schema_version":1,"title":"AV Valves","items":[{"item_id":"q1","prompt":"Select AV valves","choices":[{"id":"a","text":"Mitral"},{"id":"b","text":"Aortic"},{"id":"c","text":"Tricuspid"}],"correct_ids":["a","c"],"explanation":"Both AV valves"}]}"#,
+    )
+    .unwrap();
+
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(root, clock, 1024, 768).unwrap();
+    app.backend.seed_synthetic_deck("WakeDeck", 2).unwrap();
+    app.activity = Activity::AnkiReview;
+    let _ = app.refresh_current_card();
+    app.handle_action(AppAction::Reveal);
+
+    // Enter ScreenOff -> pressing Grade(Good) wakes screen ONLY and does NOT grade the card!
+    let card_before = app.current_card.as_ref().unwrap().card_id;
+    app.enter_screen_off();
+    assert_eq!(app.display_state, crate::app::DisplayPowerState::ScreenOff);
+    let wake_out = app.handle_action_deferred(AppAction::Grade(StudyGrade::Good));
+    assert!(wake_out.message.contains("Woke"));
+    assert_eq!(app.display_state, crate::app::DisplayPowerState::Active);
+    assert_eq!(app.current_card.as_ref().unwrap().card_id, card_before, "Wake press MUST NOT grade card!");
+
+    // Multi-select quiz: toggle choice 0 ('a'), move to choice 2 ('c'), toggle, press Y to submit -> Correct!
+    app.activity = Activity::Home;
+    app.home_focus_idx = 4; // Notebooks
+    app.handle_action(AppAction::Confirm);
+    app.handle_action(AppAction::Confirm); // Open av_quiz.json
+    app.handle_action(AppAction::Confirm); // Toggle 'a'
+    app.handle_action(AppAction::NavDown);
+    app.handle_action(AppAction::NavDown);
+    app.handle_action(AppAction::Confirm); // Toggle 'c'
+    let sub = app.handle_action(AppAction::ToggleActions); // Submit multi-select
+    assert!(sub.message.contains("Correct"), "Multi-select quiz should score Correct, got: {}", sub.message);
 
     let _ = app.close();
     dir.cleanup().unwrap();
