@@ -42,3 +42,9 @@ verification:
     rss_kib: 26684
     spk_ctl_gpio_103: "out lo"
     journal_errors: 0
+corrective_annotation: |
+  2026-12-25 Correction (recorded in EXP-000058): EXP-000057 overstated end-to-end completion.
+  Specifically, commit 649be73 / binary 3683b487 had invalid Home icon names, unwired Activity screens,
+  a Wi-Fi migration regression on startup reconnect, unwired Decks X/Y & OSK Shift guard, a stub
+  YouTube view, a non-listening ReceiveSession, and a hardcoded Slot A label. Those gaps were repaired
+  and verified on hardware in EXP-000058 (commits ea6856d, 405f2e5, b15261c).

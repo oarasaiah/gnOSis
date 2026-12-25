@@ -1,0 +1,50 @@
+id: EXP-000058
+title: "Functional Repair & On-Device R36 Ultra X Verification: Wi-Fi Migration, Real mpv/yt-dlp AV Pipeline, TCP Receive, Decks X/Y, OSK Shift, Dynamic Switcher & Source Jumps"
+date_utc: "2026-12-25T04:38:00Z"
+started_utc: "2026-12-25T04:13:00Z"
+agent: "antigravity"
+kind: "functional_repair_and_hardware_verification"
+gate: "G3"
+status: "completed"
+requirements:
+  - R03
+  - R04
+  - R06
+  - R08
+  - R14
+  - R15
+  - R18
+  - R19
+  - R22
+  - R23
+  - R24
+  - R25
+summary: |
+  Executed the gnOSis functional repair and on-device verification checklist:
+  1. Baseline verified: ea6856d / b0604953 preserved untouched in /opt/ultrax/slots/slot_a as recoverable fallback.
+  2. Wi-Fi upgrade regression fixed (405f2e5): idempotent validated migration (old-only, new-only, merge-on-both, 0600 readback check before retiring legacy, dual-path Forget All, live wlan0 status probe). Verified on live R36: automatic migration to /data/secrets/wifi_networks.conf (0600), automatic DHCP reconnect on wlan0, HTTP/2 200 over wlan0 independently of USB.
+  3. Real Media & YouTube hardware path delivered (b15261c): installed ARM64 mpv 0.35.1, ffmpeg 5.1.9, yt-dlp 2026.12.12 (SHA 64dc23fc...) on target (and added mpv/ffmpeg to build_sbc_image.sh); built supervised MpvController IPC service (crates/launcher/src/mpv_ipc.rs) driving real player clock, vid=no screen-off audio continuity, vid=auto restore, process-group reaping, and spk-ctl idle power-gating; replaced YouTube stub with real yt-dlp search/resolve/download + mpv streaming + clean disable cleanup. Verified on live R36 hardware: yt-dlp search + DASH video/audio download & merge, live mpv DRM 1024x768 + ALSA 48kHz playback (A-V 0.000), 75s @ 1.25x completed in 63.72s net playing wall (peak PSS 69,797 KiB = 68.2 MiB), pause frozen_delta 0.000s, screen-off vid=False fps=None with 2.50s audio advance over 2.0s wall, video restore vid=1, and offline audio replay.
+  4. Adjacent workflow gaps repaired & regression-tested (b15261c): Decks X no longer syncs; Decks Y opens DeckActions with Sync first; fixed impossible OSK Y Shift guard; replaced fixed Quick Switcher with dynamic enabled recent tasks; wired source_links.rs jump/return to real Slides::open_path preserving card-identity & fresh-grade guard; replaced ReceiveSession with real bound TcpListener HTTP server (403 bad code, 400 traversal, 200 stage, socket close on stop/TTL); replaced hardcoded Slot A with live /opt/ultrax/current readlink; wired multi-select Quiz toggling + Y submit and DisplayPowerState inactivity screen-off + wake-consume.
+verification:
+  commits:
+    - "ea6856d (icons + interactive module screens)"
+    - "405f2e5 (Wi-Fi migration & live wlan0 status)"
+    - "b15261c (mpv IPC, yt-dlp YouTube, TCP Receive, Decks X/Y, OSK Shift, Switcher, Source Jumps, Display Timeout)"
+  x86_64_workspace_tests: "87/87 PASS, 0 warnings"
+  desktop_preview_check: "PASS, 0 warnings"
+  arm64_bookworm_release:
+    sha256: "f4fc6431a67d5b754cd5e8748045c4268f73835445f7cb2702a083c626d4e0c5"
+    max_glibc_symbol: "GLIBC_2.35"
+  live_r36_ultra_x_hardware:
+    active_slot: "slots/slot_b"
+    fallback_slot_a_sha256: "b0604953b151ee86f459021d371cb0fd9f916fbe22b5c5c41d868613b6e02c41"
+    live_exe_sha256_match: true
+    launcher_pss_kib: 25584
+    launcher_rss_kib: 27104
+    spk_ctl_gpio_103: "out lo"
+    wifi_auto_migrated_0600: true
+    wifi_wlan0_https_200_independent_of_usb: true
+    mpv_75s_1_25x_net_wall_secs: 63.72
+    mpv_peak_pss_kib: 69797
+    mpv_screen_off_vid_false_audio_advance_2s: 2.50
+    lingering_av_processes: 0
