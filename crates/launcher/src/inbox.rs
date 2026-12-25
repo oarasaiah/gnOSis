@@ -16,6 +16,7 @@ pub enum InboxRoute {
     Media,
     Notebooks,
     Reader,
+    YouTubeCookies,
     InboxOnly,
 }
 
@@ -27,6 +28,7 @@ impl InboxRoute {
             InboxRoute::Media => "Media (Audio / Video / Transcript)",
             InboxRoute::Notebooks => "Notebooks (CSV / Quiz)",
             InboxRoute::Reader => "Reader (EPUB / Markdown / TXT)",
+            InboxRoute::YouTubeCookies => "YouTube Login (Private 0600)",
             InboxRoute::InboxOnly => "Inbox (Unclassified)",
         }
     }
@@ -38,6 +40,7 @@ impl InboxRoute {
             InboxRoute::Media => "Media",
             InboxRoute::Notebooks => "Notebooks",
             InboxRoute::Reader => "Books",
+            InboxRoute::YouTubeCookies => "Inbox",
             InboxRoute::InboxOnly => "Inbox",
         }
     }
@@ -69,6 +72,10 @@ pub fn validate_inbox_filename(raw: &str) -> Result<String, String> {
 }
 
 pub fn classify_inbox_route(file_name: &str) -> InboxRoute {
+    let lower = file_name.trim().to_ascii_lowercase();
+    if lower == "cookies.txt" || lower == "youtube_cookies.txt" || lower.ends_with("_cookies.txt") {
+        return InboxRoute::YouTubeCookies;
+    }
     let ext = Path::new(file_name)
         .extension()
         .and_then(|e| e.to_str())

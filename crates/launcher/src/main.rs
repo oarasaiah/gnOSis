@@ -359,6 +359,7 @@ fn run_handheld(
     }
 
     let mut running = true;
+    let mut was_fullscreen_video = false;
     while running {
         let poll_ms = if evdev.sticks().is_active() {
             33
@@ -435,7 +436,16 @@ fn run_handheld(
             dirty = true;
         }
 
-        if dirty && !app.is_fullscreen_video_active() {
+        let now_fullscreen_video = app.is_fullscreen_video_active();
+        if was_fullscreen_video && !now_fullscreen_video {
+            dirty = true;
+            let fw = app.fb.width();
+            let fh = app.fb.height();
+            app.fb.mark_dirty(ultrax_ui::DirtyRect { x: 0, y: 0, w: fw, h: fh });
+        }
+        was_fullscreen_video = now_fullscreen_video;
+
+        if dirty && !now_fullscreen_video {
             app.render_frame();
             presenter.present(&mut app.fb)?;
             app.mark_frame_presented();

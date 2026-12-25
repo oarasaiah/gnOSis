@@ -153,16 +153,19 @@ impl MediaLibraryState {
         if !self.player.is_active() {
             return false;
         }
-        let snap = self.player.poll_clock();
-        if let Some(a) = self.active.as_mut() {
-            if !a.manual_transcript_browse {
-                let pos_ms = (snap.time_pos_secs.max(0.0) * 1000.0) as u64;
-                if let Some(idx) = a.transcript.active_cue_at(pos_ms) {
-                    a.cue_idx = idx;
+        let changed = self.player.poll_clock_throttled(Duration::from_secs(1));
+        if changed {
+            let pos_secs = self.player.snapshot.time_pos_secs;
+            if let Some(a) = self.active.as_mut() {
+                if !a.manual_transcript_browse {
+                    let pos_ms = (pos_secs.max(0.0) * 1000.0) as u64;
+                    if let Some(idx) = a.transcript.active_cue_at(pos_ms) {
+                        a.cue_idx = idx;
+                    }
                 }
             }
         }
-        true
+        changed
     }
 }
 

@@ -786,7 +786,10 @@ impl StudyApp {
 
     pub fn apply_audio_output_setting(&self) {
         self.audio_player.set_output(self.audio_output);
-        if self.audio_player.is_playing() {
+        if self.audio_player.is_playing()
+            || self.youtube.player.snapshot.running
+            || self.media_lib.player.snapshot.running
+        {
             crate::sys_tools::set_audio_output(self.audio_output);
         } else {
             crate::sys_tools::set_audio_idle();
@@ -973,6 +976,9 @@ impl StudyApp {
             }).unwrap_or(false);
         self.volume_hud_until.is_some()
             || anki_timer_active
+            || self.youtube.active_job.is_some()
+            || self.youtube.active_download_rx.is_some()
+            || self.inbox_ui.receive_session.is_some()
             || self
                 .slides
                 .open_doc
@@ -982,13 +988,51 @@ impl StudyApp {
     }
 
     pub fn tick_periodic(&mut self) -> bool {
-        let mut _extra_dirty = false;
+        let mut dirty = false;
         if self.media_lib.poll_player() {
-            _extra_dirty = true;
+            dirty = true;
+        }
+        if let Some(msg) = self.youtube.poll_bg_jobs() {
+            self.toast = Some(msg);
+            dirty = true;
         }
         if self.youtube.player.is_active() {
-            let _ = self.youtube.player.poll_clock();
-            _extra_dirty = true;
+            if self.youtube.player.poll_clock_throttled(Duration::from_secs(1)) {
+                dirty = true;
+            }
+        } else if let Some(err) = self.youtube.player.snapshot.last_error.take() {
+            self.toast = Some(err);
+            dirty = true;
+        }
+        // Auto-import uploaded cookies.txt when Wi-Fi Receive is active from YouTube Account tab
+        if self.inbox_ui.receive_session.is_some() {
+            let prev_len = self.inbox_ui.staged.len();
+            self.inbox_ui.refresh();
+            if self.inbox_ui.staged.len() != prev_len {
+                dirty = true;
+                if self.activity == Activity::YouTube
+                    && self.youtube.tab == crate::youtube::YouTubeTab::Account
+                {
+                    if let Some(cookie_item) = self
+                        .inbox_ui
+                        .staged
+                        .iter()
+                        .find(|i| i.route == crate::inbox::InboxRoute::YouTubeCookies)
+                        .cloned()
+                    {
+                        match self.youtube.import_cookies_from_file(&cookie_item.staged_path) {
+                            Ok(cnt) => {
+                                self.inbox_ui.stop_receive();
+                                self.inbox_ui.refresh();
+                                self.toast = Some(format!("Signed in to YouTube ({cnt} cookies saved privately)"));
+                            }
+                            Err(e) => {
+                                self.toast = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if self.wifi_enabled && self.last_wifi_probe.elapsed() >= Duration::from_secs(10) {
             self.last_wifi_probe = Instant::now();
@@ -1007,11 +1051,10 @@ impl StudyApp {
                 let timeout = Duration::from_secs((self.display_timeout_mins as u64) * 60);
                 if self.last_input_at.elapsed() >= timeout {
                     self.enter_screen_off();
-                    _extra_dirty = true;
+                    dirty = true;
                 }
             }
         }
-        let mut dirty = false;
         if self.poll_background_sync() {
             dirty = true;
         }
@@ -1510,7 +1553,28 @@ impl StudyApp {
     pub fn handle_action_deferred(&mut self, action: AppAction) -> ActionOutcome {
         let t0 = Instant::now();
         self.toast = None;
+        let prev_overlay = self.overlay;
         let res = self.handle_action_core(action);
+        // Central DRM/fbdev overlay invariant: whenever ANY modal opens over fullscreen mpv DRM
+        // video, immediately release DRM master so the modal renders visibly on /dev/fb0;
+        // when closing back to None on the video screen, restore video at the live audio clock.
+        if prev_overlay == Overlay::None && self.overlay != Overlay::None {
+            let _ = self.youtube.player.release_display_for_overlay();
+            let _ = self.media_lib.player.release_display_for_overlay();
+        } else if prev_overlay != Overlay::None && self.overlay == Overlay::None {
+            if self.activity == Activity::YouTube
+                && self.youtube.player.is_active()
+                && !self.youtube.player.audio_only
+            {
+                let _ = self.youtube.player.restore_video_at_audio_time();
+            }
+            if self.activity == Activity::Media
+                && self.media_lib.player.is_active()
+                && !self.media_lib.player.audio_only
+            {
+                let _ = self.media_lib.player.restore_video_at_audio_time();
+            }
+        }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.last_action_us = elapsed_us;
         self.latencies_us.push(elapsed_us);
@@ -1765,6 +1829,24 @@ impl StudyApp {
                         self.media_lib.player.stop();
                         return Ok("Closed media player".into());
                     }
+                    if self.activity == Activity::YouTube {
+                        if self.youtube.cancel_active_job() {
+                            self.toast = Some("Cancelled YouTube request".into());
+                            return Ok("Cancelled YouTube request".into());
+                        }
+                        if self.youtube.player.is_active() {
+                            self.youtube.player.stop();
+                            self.toast = Some("Stopped YouTube playback".into());
+                            return Ok("Stopped YouTube playback".into());
+                        }
+                        if self.youtube.tab == crate::youtube::YouTubeTab::Search
+                            && !self.youtube.search_results.is_empty()
+                        {
+                            self.youtube.search_results.clear();
+                            self.youtube.selected_idx = 0;
+                            return Ok("Returned to YouTube search history".into());
+                        }
+                    }
                     if self.activity == Activity::Notebooks && self.notebooks_lib.active.is_some() {
                         self.notebooks_lib.active = None;
                         return Ok("Closed notebook".into());
@@ -1829,7 +1911,7 @@ impl StudyApp {
             Overlay::ResetDeckConfirm => 2,
             Overlay::Help => 1,
             Overlay::DeckActions => 3,
-            Overlay::YouTubeActions => 6,
+            Overlay::YouTubeActions => 8,
             Overlay::SyncProgress | Overlay::None => 0,
         };
         if self.overlay == Overlay::Osk {
@@ -1933,10 +2015,10 @@ impl StudyApp {
                                 }
                             }
                             crate::osk::OskPurpose::YouTubeSearch => {
-                                match self.youtube.run_search(&value) {
-                                    Ok(n) => {
-                                        self.toast = Some(format!("Found {n} results"));
-                                        Ok(format!("Found {n} results"))
+                                match self.youtube.start_search_async(&value) {
+                                    Ok(msg) => {
+                                        self.toast = Some(msg.clone());
+                                        Ok(msg)
                                     }
                                     Err(e) => {
                                         self.toast = Some(e.clone());
@@ -2135,31 +2217,52 @@ impl StudyApp {
                     let idx = self.overlay_idx;
                     self.overlay = Overlay::None;
                     match idx {
-                        0 => self.youtube.play_selected(false, self.audio_output),
-                        1 => self.youtube.play_selected(true, self.audio_output),
-                        2 | 3 => {
-                            let audio_only = idx == 3;
-                            if let Some(item) = self.youtube.search_results.get(self.youtube.selected_idx).cloned() {
-                                let vdir = self.youtube.videos_dir.clone();
-                                let pid_slot = std::sync::Arc::clone(&self.youtube.active_download_pid);
-                                let title = item.title.clone();
-                                let url = item.url.clone();
-                                self.toast = Some(format!("Downloading {}...", if audio_only { "audio" } else { "video" }));
-                                std::thread::spawn(move || {
-                                    let _ = crate::youtube::YouTubeState::download_item_blocking(&vdir, &url, &title, audio_only, &pid_slot);
-                                });
-                                Ok("Download started".into())
+                        0 => {
+                            let res = self.youtube.start_play_selected_async(false, self.audio_output);
+                            match &res {
+                                Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                            }
+                            res
+                        }
+                        1 => {
+                            let res = self.youtube.start_play_selected_async(true, self.audio_output);
+                            match &res {
+                                Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                            }
+                            res
+                        }
+                        2 => {
+                            if self.youtube.player.is_active() {
+                                let _ = self.youtube.player.enter_audio_only_mode();
+                                self.transition_activity(Activity::Home);
+                                self.toast = Some("YouTube audio continuing in background".into());
+                                Ok("Background audio".into())
                             } else {
-                                Err("Select a YouTube search result first".into())
+                                self.toast = Some("No active YouTube playback".into());
+                                Ok("No active playback".into())
                             }
                         }
-                        4 => {
+                        3 | 4 => {
+                            let res = self.youtube.start_download_selected_async(idx == 4);
+                            match &res {
+                                Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                            }
+                            res
+                        }
+                        5 => {
                             self.youtube.keep_screen_on_video = !self.youtube.keep_screen_on_video;
                             let msg = format!("Keep screen on while video plays: {}", if self.youtube.keep_screen_on_video { "ON" } else { "OFF" });
                             self.toast = Some(msg.clone());
                             Ok(msg)
                         }
+                        6 => {
+                            self.youtube.clear_search_history();
+                            self.youtube.clamp_selection();
+                            self.toast = Some("Cleared offline YouTube search history".into());
+                            Ok("Cleared search history".into())
+                        }
                         _ => {
+                            self.youtube.cancel_active_job();
                             self.youtube.player.stop();
                             self.toast = Some("Stopped YouTube playback".into());
                             Ok("Stopped playback".into())
@@ -2407,6 +2510,10 @@ impl StudyApp {
                     self.inbox_ui.selected_idx = self.inbox_ui.selected_idx.saturating_sub(1);
                     Ok("Inbox up".into())
                 }
+                Activity::YouTube => {
+                    self.youtube.nav_up();
+                    Ok("YouTube up".into())
+                }
                 Activity::DeckSelect => {
                     self.selected_deck_idx = self.selected_deck_idx.saturating_sub(1);
                     Ok("Deck focus up".into())
@@ -2515,6 +2622,10 @@ impl StudyApp {
                     self.inbox_ui.selected_idx = (self.inbox_ui.selected_idx + 1).min(max_idx);
                     Ok("Inbox down".into())
                 }
+                Activity::YouTube => {
+                    self.youtube.nav_down();
+                    Ok("YouTube down".into())
+                }
                 Activity::DeckSelect => {
                     let n = self.deck_rows.len().max(self.decks.len());
                     if n > 0 {
@@ -2603,6 +2714,20 @@ impl StudyApp {
                         self.media_lib.tab = self.media_lib.tab.prev();
                         self.media_lib.refresh();
                         Ok(format!("Media: {}", self.media_lib.tab.label()))
+                    }
+                }
+                Activity::YouTube => {
+                    if self.youtube.player.is_active() {
+                        let _ = self.youtube.player.seek_relative(-10.0);
+                        self.toast = Some("Seek -10s".into());
+                        Ok("Seek -10s".into())
+                    } else {
+                        self.youtube.tab = self.youtube.tab.prev();
+                        self.youtube.selected_idx = 0;
+                        if self.youtube.tab == crate::youtube::YouTubeTab::Downloads {
+                            self.youtube.refresh_downloads();
+                        }
+                        Ok(format!("YouTube: {}", self.youtube.tab.label()))
                     }
                 }
                 Activity::Reader => {
@@ -2713,6 +2838,20 @@ impl StudyApp {
                         self.media_lib.tab = self.media_lib.tab.next();
                         self.media_lib.refresh();
                         Ok(format!("Media: {}", self.media_lib.tab.label()))
+                    }
+                }
+                Activity::YouTube => {
+                    if self.youtube.player.is_active() {
+                        let _ = self.youtube.player.seek_relative(10.0);
+                        self.toast = Some("Seek +10s".into());
+                        Ok("Seek +10s".into())
+                    } else {
+                        self.youtube.tab = self.youtube.tab.next();
+                        self.youtube.selected_idx = 0;
+                        if self.youtube.tab == crate::youtube::YouTubeTab::Downloads {
+                            self.youtube.refresh_downloads();
+                        }
+                        Ok(format!("YouTube: {}", self.youtube.tab.label()))
                     }
                 }
                 Activity::Reader => {
@@ -2873,26 +3012,160 @@ impl StudyApp {
                     }
                 }
                 Activity::YouTube => {
-                    if self.youtube.tab == crate::youtube::YouTubeTab::Search && self.youtube.search_results.is_empty() {
-                        self.osk = Some(crate::osk::OskState::new(
-                            "Search YouTube",
-                            crate::osk::OskPurpose::YouTubeSearch,
-                            &self.youtube.search_query,
-                            false,
-                        ));
-                        self.overlay = Overlay::Osk;
-                        Ok("Search YouTube".into())
-                    } else if self.youtube.player.is_active() {
+                    if self.youtube.player.is_active() {
                         match self.youtube.player.toggle_pause() {
                             Ok(p) => Ok(if p { "YouTube paused".into() } else { "YouTube playing".into() }),
                             Err(e) => Err(e),
                         }
                     } else {
-                        let res = self.youtube.play_selected(false, self.audio_output);
-                        if let Err(e) = &res {
-                            self.toast = Some(e.clone());
+                        match self.youtube.tab {
+                            crate::youtube::YouTubeTab::Search => {
+                                if self.youtube.selected_idx == 0 {
+                                    self.osk = Some(crate::osk::OskState::new(
+                                        "Search YouTube",
+                                        crate::osk::OskPurpose::YouTubeSearch,
+                                        &self.youtube.search_query,
+                                        false,
+                                    ));
+                                    self.overlay = Overlay::Osk;
+                                    Ok("Search YouTube".into())
+                                } else if !self.youtube.search_results.is_empty() {
+                                    let res = self.youtube.start_play_selected_async(false, self.audio_output);
+                                    match &res {
+                                        Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                    }
+                                    res
+                                } else if let Some(q) = self.youtube.search_history.get(self.youtube.selected_idx - 1).cloned() {
+                                    let online = self.wifi_state.lock().map(|g| matches!(&*g, crate::sys_tools::WifiConnectionState::Online)).unwrap_or(false);
+                                    if online {
+                                        let res = self.youtube.start_search_async(&q);
+                                        match &res {
+                                            Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                        }
+                                        res
+                                    } else {
+                                        let matches = self.youtube.filter_downloads_for_query(&q);
+                                        if let Some(first) = matches.first() {
+                                            if let Some(pos) = self.youtube.downloads.iter().position(|d| d.path == first.path) {
+                                                self.youtube.tab = crate::youtube::YouTubeTab::Downloads;
+                                                self.youtube.selected_idx = pos;
+                                            }
+                                            let msg = format!("Offline: {} saved clip(s) match {q}", matches.len());
+                                            self.toast = Some(msg.clone());
+                                            Ok(msg)
+                                        } else {
+                                            let msg = format!("Offline — connect Wi-Fi to search {q}");
+                                            self.toast = Some(msg.clone());
+                                            Ok(msg)
+                                        }
+                                    }
+                                } else {
+                                    Ok("Select New Search".into())
+                                }
+                            }
+                            crate::youtube::YouTubeTab::Account => {
+                                match self.youtube.selected_idx {
+                                    0 => {
+                                        if self.inbox_ui.receive_session.is_some() {
+                                            self.inbox_ui.stop_receive();
+                                            self.toast = Some("Stopped cookie Wi-Fi receiver".into());
+                                            Ok("Stopped receive".into())
+                                        } else {
+                                            let seed = self.effective_wall_secs().unsigned_abs() ^ (self.frame_gen.wrapping_mul(31));
+                                            match self.inbox_ui.start_receive(seed) {
+                                                Ok(msg) => {
+                                                    self.toast = Some(msg.clone());
+                                                    Ok(msg)
+                                                }
+                                                Err(e) => {
+                                                    self.toast = Some(e.clone());
+                                                    Err(e)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    1 => {
+                                        self.inbox_ui.refresh();
+                                        if let Some(cookie_item) = self
+                                            .inbox_ui
+                                            .staged
+                                            .iter()
+                                            .find(|i| i.route == crate::inbox::InboxRoute::YouTubeCookies)
+                                            .cloned()
+                                        {
+                                            match self.youtube.import_cookies_from_file(&cookie_item.staged_path) {
+                                                Ok(cnt) => {
+                                                    self.inbox_ui.stop_receive();
+                                                    self.inbox_ui.refresh();
+                                                    let msg = format!("Signed in ({cnt} cookies saved privately)");
+                                                    self.toast = Some(msg.clone());
+                                                    Ok(msg)
+                                                }
+                                                Err(e) => {
+                                                    self.toast = Some(e.clone());
+                                                    Err(e)
+                                                }
+                                            }
+                                        } else if self.youtube.is_signed_in() {
+                                            self.youtube.tab = crate::youtube::YouTubeTab::Home;
+                                            self.youtube.selected_idx = 0;
+                                            let res = self.youtube.start_fetch_feed_async(crate::youtube::YouTubeTab::Home);
+                                            match &res {
+                                                Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                            }
+                                            res
+                                        } else {
+                                            let msg = "No cookies.txt staged yet — start Wi-Fi Receive above".into();
+                                            self.toast = Some(msg);
+                                            Ok("No cookies staged".into())
+                                        }
+                                    }
+                                    _ => {
+                                        if self.youtube.is_signed_in() {
+                                            match self.youtube.sign_out() {
+                                                Ok(()) => {
+                                                    self.toast = Some("Signed out — local YouTube cookies deleted".into());
+                                                    Ok("Signed out".into())
+                                                }
+                                                Err(e) => {
+                                                    self.toast = Some(e.clone());
+                                                    Err(e)
+                                                }
+                                            }
+                                        } else {
+                                            Ok("Already signed out".into())
+                                        }
+                                    }
+                                }
+                            }
+                            crate::youtube::YouTubeTab::Home | crate::youtube::YouTubeTab::Subscriptions => {
+                                let empty = if self.youtube.tab == crate::youtube::YouTubeTab::Home {
+                                    self.youtube.home_results.is_empty()
+                                } else {
+                                    self.youtube.subs_results.is_empty()
+                                };
+                                if empty {
+                                    let res = self.youtube.start_fetch_feed_async(self.youtube.tab);
+                                    match &res {
+                                        Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                    }
+                                    res
+                                } else {
+                                    let res = self.youtube.start_play_selected_async(false, self.audio_output);
+                                    match &res {
+                                        Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                    }
+                                    res
+                                }
+                            }
+                            crate::youtube::YouTubeTab::Downloads => {
+                                let res = self.youtube.start_play_selected_async(false, self.audio_output);
+                                match &res {
+                                    Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                }
+                                res
+                            }
                         }
-                        res
                     }
                 }
                 Activity::Notebooks => {
@@ -2974,6 +3247,20 @@ impl StudyApp {
                             }
                         }
                     } else if let Some(item) = self.inbox_ui.staged.get(self.inbox_ui.selected_idx - 1).cloned() {
+                        if item.route == crate::inbox::InboxRoute::YouTubeCookies {
+                            return match self.youtube.import_cookies_from_file(&item.staged_path) {
+                                Ok(cnt) => {
+                                    self.inbox_ui.refresh();
+                                    let msg = format!("YouTube signed in ({cnt} cookies stored privately 0600)");
+                                    self.toast = Some(msg.clone());
+                                    Ok(msg)
+                                }
+                                Err(e) => {
+                                    self.toast = Some(e.clone());
+                                    Err(e)
+                                }
+                            };
+                        }
                         let res = crate::inbox::accept_staged_item(&self.col_dir, &item);
                         match res {
                             Ok(dest) => {
@@ -3439,10 +3726,18 @@ impl StudyApp {
                 match g {
                     StudyGrade::Again => {
                         self.youtube.tab = self.youtube.tab.prev();
+                        self.youtube.selected_idx = 0;
+                        if self.youtube.tab == crate::youtube::YouTubeTab::Downloads {
+                            self.youtube.refresh_downloads();
+                        }
                         Ok(format!("YouTube: {}", self.youtube.tab.label()))
                     }
                     StudyGrade::Easy => {
                         self.youtube.tab = self.youtube.tab.next();
+                        self.youtube.selected_idx = 0;
+                        if self.youtube.tab == crate::youtube::YouTubeTab::Downloads {
+                            self.youtube.refresh_downloads();
+                        }
                         Ok(format!("YouTube: {}", self.youtube.tab.label()))
                     }
                     _ => Ok("Use L1 / R1 to switch tabs".into()),
@@ -4718,85 +5013,198 @@ Note: {ex}", c.back),
         let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
         let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
 
-        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, 52, (w - 96) as f32, hd.px * 0.9, hd.line_h, 600, TextAlign::Left, "YouTube", pal.text_primary, 0, 118);
+        let signed_in = self.youtube.is_signed_in();
+        let hdr = if signed_in { "YouTube · Signed in" } else { "YouTube" };
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, 52, (w - 96) as f32, hd.px * 0.9, hd.line_h, 600, TextAlign::Left, hdr, pal.text_primary, 0, 118);
 
         // 5-tab strip matching PHASE2.md
         let tab_w = (w.saturating_sub(96 + 40)) / 5;
         for (i, tab) in crate::youtube::YouTubeTab::ALL.iter().enumerate() {
-            let tx = 48 + (i as u32) * (tab_w + 10);
             let active = *tab == self.youtube.tab;
-            let rect = DirtyRect { x: tx, y: 124, w: tab_w, h: 48 };
-            self.draw_focus_box(rect, RADIUS_MD, active, pal.bg_surface, pal);
-            let _ = self.tt.draw_text_single_line(
-                &mut self.fb, tx as i32, 134, tab_w as f32, mt.px * 0.95, mt.line_h, 600, TextAlign::Center,
-                tab.label(), if active { pal.focus_ring } else { pal.text_secondary }, 124, 172,
-            );
+            let rect = DirtyRect { x: 48 + (i as u32) * (tab_w + 10), y: 120, w: tab_w, h: 42 };
+            self.fb.fill_rounded_rect(rect, RADIUS_MD, if active { pal.focus_ring } else { pal.bg_surface });
+            let col = if active { pal.bg_canvas } else { pal.text_primary };
+            let _ = self.tt.draw_text_single_line(&mut self.fb, rect.x as i32, (rect.y + 8) as i32, rect.w as f32, mt.px, mt.line_h, 600, TextAlign::Center, tab.label(), col, rect.y as i32, (rect.y + rect.h) as i32);
         }
 
-        let mut y = 196u32;
-        if self.youtube.tab == crate::youtube::YouTubeTab::Downloads {
-            if self.youtube.downloads.is_empty() {
-                let _ = self.tt.draw_text_styled(
-                    &mut self.fb, 48, 280, (w - 96) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Center,
-                    "No offline videos in /data/study/Videos yet.\nUse L1/R1 to switch tabs · Connect Wi-Fi for online YouTube.",
-                    pal.text_secondary, 180, h as i32,
-                );
-            } else {
-                let vids: Vec<_> = self.youtube.downloads.iter().take(6).cloned().collect();
-                for (i, vid) in vids.iter().enumerate() {
-                    let focused = i == self.youtube.selected_idx;
-                    let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 72 };
-                    self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
-                    self.fb.draw_icon(&mut self.icon_cache, "play", 68, (y + 24) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
-                    let _ = self.tt.draw_text_single_line(&mut self.fb, 108, (y + 20) as i32, (w - 280) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &vid.title, pal.text_primary, y as i32, (y + 72) as i32);
-                    let sz = crate::sys_tools::format_bytes(vid.size_bytes);
-                    let _ = self.tt.draw_text_single_line(&mut self.fb, (w - 180) as i32, (y + 22) as i32, 120.0, mt.px * 0.9, mt.line_h, 400, TextAlign::Right, &sz, pal.text_secondary, y as i32, (y + 72) as i32);
-                    y += 78;
+        let mut y = 178u32;
+
+        // Async loading banner (never blocks input — B cancels!)
+        if let Some(busy) = self.youtube.busy_status.clone() {
+            let banner = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 40 };
+            self.fb.fill_rounded_rect(banner, RADIUS_MD, pal.bg_elevated);
+            let txt = format!("{busy}   (B Cancel)");
+            let _ = self.tt.draw_text_single_line(&mut self.fb, 64, (y + 9) as i32, (banner.w.saturating_sub(32)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &txt, pal.focus_ring, y as i32, (y + 40) as i32);
+            y += 48;
+        } else if self.youtube.player.snapshot.running {
+            let sp = &self.youtube.player.snapshot;
+            let banner = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 44 };
+            self.fb.fill_rounded_rect(banner, RADIUS_MD, pal.bg_elevated);
+            let txt = format!(
+                "{}: {}  [{:02}:{:02}/{:02}:{:02}]  A Pause · B Stop · Y Actions",
+                if sp.paused { "Paused" } else { "Playing" },
+                self.youtube.player.title,
+                (sp.time_pos_secs as u64) / 60, (sp.time_pos_secs as u64) % 60,
+                (sp.duration_secs as u64) / 60, (sp.duration_secs as u64) % 60,
+            );
+            let _ = self.tt.draw_text_single_line(&mut self.fb, 64, (y + 11) as i32, (banner.w.saturating_sub(32)) as f32, mt.px * 0.92, mt.line_h, 600, TextAlign::Left, &txt, pal.focus_ring, y as i32, (y + 44) as i32);
+            y += 52;
+        }
+
+        match self.youtube.tab {
+            crate::youtube::YouTubeTab::Downloads => {
+                if self.youtube.downloads.is_empty() {
+                    let msg = "No offline videos in /data/study/Videos yet.\nSearch on the Search tab and press Y to Download Video or Audio.";
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 48, (y + 70) as i32, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, msg, pal.text_secondary, y as i32, h as i32);
+                } else {
+                    let max_rows = 6usize;
+                    let start = self.youtube.selected_idx.saturating_sub(max_rows - 1);
+                    let vids: Vec<_> = self.youtube.downloads.iter().skip(start).take(max_rows).cloned().collect();
+                    for (off, vid) in vids.iter().enumerate() {
+                        let idx = start + off;
+                        let focused = idx == self.youtube.selected_idx;
+                        let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 66 };
+                        self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                        self.fb.draw_icon(&mut self.icon_cache, "play", 68, (y + 21) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 108, (y + 18) as i32, (w - 280) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &vid.title, pal.text_primary, y as i32, (y + 66) as i32);
+                        let sz = crate::sys_tools::format_bytes(vid.size_bytes);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, (w - 180) as i32, (y + 20) as i32, 120.0, mt.px * 0.9, mt.line_h, 400, TextAlign::Right, &sz, pal.text_secondary, y as i32, (y + 66) as i32);
+                        y += 72;
+                    }
                 }
             }
-        } else if self.youtube.tab == crate::youtube::YouTubeTab::Search {
-            let q_hdr = if self.youtube.search_query.is_empty() {
-                "Press A to Search YouTube (yt-dlp + mpv)".to_string()
-            } else {
-                format!("Search: \"{}\" ({} results · Y for Actions)", self.youtube.search_query, self.youtube.search_results.len())
-            };
-            let _ = self.tt.draw_text_single_line(&mut self.fb, 48, y as i32, (w - 96) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &q_hdr, pal.focus_ring, y as i32, (y + 34) as i32);
-            y += 40;
-            let res: Vec<_> = self.youtube.search_results.iter().take(6).cloned().collect();
-            for (i, item) in res.iter().enumerate() {
-                let focused = i == self.youtube.selected_idx;
-                let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 64 };
-                self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
-                let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 10) as i32, (rect.w.saturating_sub(140)) as f32, rw.px * 0.85, rw.line_h, 500, TextAlign::Left, &item.title, pal.text_primary, y as i32, (y + 38) as i32);
-                let sub = format!("{} · {:02}:{:02}", item.channel, item.duration_secs / 60, item.duration_secs % 60);
-                let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 36) as i32, (rect.w.saturating_sub(140)) as f32, mt.px * 0.9, mt.line_h, 400, TextAlign::Left, &sub, pal.text_secondary, (y + 32) as i32, (y + 62) as i32);
-                y += 70;
+            crate::youtube::YouTubeTab::Search => {
+                // Row 0 is ALWAYS "New Search..."
+                let focused0 = self.youtube.selected_idx == 0;
+                let r0 = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 52 };
+                self.draw_focus_box(r0, RADIUS_MD, focused0, pal.bg_elevated, pal);
+                let new_lbl = if self.youtube.search_query.is_empty() {
+                    "New Search... (press A to type query)".to_string()
+                } else {
+                    format!("New Search... (last: '{}')", self.youtube.search_query)
+                };
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 13) as i32, (r0.w.saturating_sub(36)) as f32, rw.px * 0.88, rw.line_h, 600, TextAlign::Left, &new_lbl, pal.focus_ring, y as i32, (y + 52) as i32);
+                y += 60;
+
+                if !self.youtube.search_results.is_empty() {
+                    let max_rows = 5usize;
+                    let list_idx = self.youtube.selected_idx.saturating_sub(1);
+                    let start = list_idx.saturating_sub(max_rows - 1);
+                    let res: Vec<_> = self.youtube.search_results.iter().skip(start).take(max_rows).cloned().collect();
+                    for (off, item) in res.iter().enumerate() {
+                        let row_idx = 1 + start + off;
+                        let focused = row_idx == self.youtube.selected_idx;
+                        let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 64 };
+                        self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 10) as i32, (rect.w.saturating_sub(40)) as f32, rw.px * 0.85, rw.line_h, 500, TextAlign::Left, &item.title, pal.text_primary, y as i32, (y + 38) as i32);
+                        let sub = format!("{} · {:02}:{:02}", item.channel, item.duration_secs / 60, item.duration_secs % 60);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 36) as i32, (rect.w.saturating_sub(40)) as f32, mt.px * 0.9, mt.line_h, 400, TextAlign::Left, &sub, pal.text_secondary, (y + 32) as i32, (y + 62) as i32);
+                        y += 70;
+                    }
+                } else if !self.youtube.search_history.is_empty() {
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 48, y as i32, (w - 96) as f32, mt.px, mt.line_h, 600, TextAlign::Left, "Offline Search History (A Search / Filter Downloads · Y Clear)", pal.text_secondary, y as i32, (y + 28) as i32);
+                    y += 32;
+                    let max_rows = 5usize;
+                    let list_idx = self.youtube.selected_idx.saturating_sub(1);
+                    let start = list_idx.saturating_sub(max_rows - 1);
+                    let hist: Vec<_> = self.youtube.search_history.iter().skip(start).take(max_rows).cloned().collect();
+                    for (off, q) in hist.iter().enumerate() {
+                        let row_idx = 1 + start + off;
+                        let focused = row_idx == self.youtube.selected_idx;
+                        let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 52 };
+                        self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 13) as i32, (rect.w.saturating_sub(40)) as f32, rw.px * 0.88, rw.line_h, 500, TextAlign::Left, q, pal.text_primary, y as i32, (y + 52) as i32);
+                        y += 58;
+                    }
+                } else {
+                    let msg = "No search history yet.\nSelect New Search... above and press A to search YouTube.";
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 48, (y + 40) as i32, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, msg, pal.text_secondary, y as i32, h as i32);
+                }
             }
-        } else if self.youtube.tab == crate::youtube::YouTubeTab::Account {
-            let msg = "Signed out (local isolated mode).\nSearch, streaming, and offline Downloads work without signing in.\nNo API keys or browser cookies are shipped or required.";
-            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 260, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, msg, pal.text_secondary, 180, h as i32);
-        } else {
-            let msg = if self.youtube.player.snapshot.running {
-                let sp = &self.youtube.player.snapshot;
-                format!(
-                    "Now {}: {}\n{:02}:{:02} / {:02}:{:02} · {:.2}x · Keep screen on: {}\nA Pause/Resume · Y Actions · B Home",
-                    if sp.paused { "Paused" } else { "Playing" },
-                    self.youtube.player.title,
-                    (sp.time_pos_secs as u64) / 60, (sp.time_pos_secs as u64) % 60,
-                    (sp.duration_secs as u64) / 60, (sp.duration_secs as u64) % 60,
-                    sp.speed,
-                    if self.youtube.keep_screen_on_video { "ON" } else { "OFF" }
-                )
-            } else {
-                format!(
-                    "YouTube {} · Switch to Search (L1/R1) to query videos or Downloads for offline clips.\nmpv: {} · yt-dlp: {}",
-                    self.youtube.tab.label(),
-                    if crate::mpv_ipc::MpvController::is_available() { "installed" } else { "missing" },
-                    if crate::youtube::YouTubeState::ytdlp_available() { "installed" } else { "missing" }
-                )
-            };
-            let _ = self.tt.draw_text_styled(&mut self.fb, 48, 260, (w - 96) as f32, rw.px * 0.9, rw.line_h, 400, false, TextAlign::Center, &msg, pal.text_secondary, 180, h as i32);
+            crate::youtube::YouTubeTab::Home | crate::youtube::YouTubeTab::Subscriptions => {
+                let items = if self.youtube.tab == crate::youtube::YouTubeTab::Home {
+                    &self.youtube.home_results
+                } else {
+                    &self.youtube.subs_results
+                };
+                if items.is_empty() {
+                    let msg = if signed_in {
+                        format!(
+                            "YouTube {} (Signed in)\nPress A to load your personal {} feed over Wi-Fi.",
+                            self.youtube.tab.label(),
+                            self.youtube.tab.label()
+                        )
+                    } else {
+                        format!(
+                            "YouTube {} · Signed out\nGo to Account tab to import cookies.txt for personal Home & Subs.\nSearch & Downloads work without signing in. (mpv: {} · yt-dlp: {})",
+                            self.youtube.tab.label(),
+                            if crate::mpv_ipc::MpvController::is_available() { "ready" } else { "missing" },
+                            if crate::youtube::YouTubeState::ytdlp_available() { "ready" } else { "missing" }
+                        )
+                    };
+                    let _ = self.tt.draw_text_styled(&mut self.fb, 48, (y + 50) as i32, (w - 96) as f32, rw.px * 0.88, rw.line_h, 400, false, TextAlign::Center, &msg, pal.text_secondary, y as i32, h as i32);
+                } else {
+                    let max_rows = 6usize;
+                    let start = self.youtube.selected_idx.saturating_sub(max_rows - 1);
+                    let slice: Vec<_> = items.iter().skip(start).take(max_rows).cloned().collect();
+                    for (off, item) in slice.iter().enumerate() {
+                        let idx = start + off;
+                        let focused = idx == self.youtube.selected_idx;
+                        let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 64 };
+                        self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 10) as i32, (rect.w.saturating_sub(40)) as f32, rw.px * 0.85, rw.line_h, 500, TextAlign::Left, &item.title, pal.text_primary, y as i32, (y + 38) as i32);
+                        let sub = format!("{} · {:02}:{:02}", item.channel, item.duration_secs / 60, item.duration_secs % 60);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 36) as i32, (rect.w.saturating_sub(40)) as f32, mt.px * 0.9, mt.line_h, 400, TextAlign::Left, &sub, pal.text_secondary, (y + 32) as i32, (y + 62) as i32);
+                        y += 70;
+                    }
+                }
+            }
+            crate::youtube::YouTubeTab::Account => {
+                let status_txt = if signed_in {
+                    "Status: Signed in (private /data/secrets/youtube/cookies.txt · 0600)".to_string()
+                } else {
+                    "Status: Signed out · Import browser cookies.txt over Wi-Fi to sign in".to_string()
+                };
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 48, y as i32, (w - 96) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &status_txt, if signed_in { pal.focus_ring } else { pal.text_secondary }, y as i32, (y + 30) as i32);
+                y += 38;
+
+                let recv_lbl = if let Some(sess) = &self.inbox_ui.receive_session {
+                    format!("Stop Cookie Wi-Fi Receive  (Code {} · {})", sess.pairing_code, sess.bind_addr)
+                } else {
+                    "Start Wi-Fi Cookie Receive (Port 8787 · 2-min private upload)".to_string()
+                };
+                let row1_lbl = if signed_in {
+                    "Load Signed-In Home Feed Now".to_string()
+                } else {
+                    "Import Staged cookies.txt from Inbox".to_string()
+                };
+                let mut rows = vec![recv_lbl, row1_lbl];
+                if signed_in {
+                    rows.push("Sign Out (Delete Local Private Cookies)".to_string());
+                }
+                for (i, lbl) in rows.iter().enumerate() {
+                    let focused = i == self.youtube.selected_idx;
+                    let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 56 };
+                    self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                    let col = if i == 2 { pal.anki_learn } else { pal.text_primary };
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 15) as i32, (rect.w.saturating_sub(36)) as f32, rw.px * 0.88, rw.line_h, 500, TextAlign::Left, lbl, col, y as i32, (y + 56) as i32);
+                    y += 64;
+                }
+
+                let guide = if let Some(sess) = &self.inbox_ui.receive_session {
+                    format!(
+                        "From your computer terminal:\ncurl -X POST -H X-Gnosis-Pairing: {} -H X-Gnosis-Filename: cookies.txt \\\n  --data-binary @cookies.txt http://{}/upload\n(Auto-imports privately as 0600 and stops receiver automatically)",
+                        sess.pairing_code, sess.bind_addr
+                    )
+                } else {
+                    "How to sign in without a browser on the handheld:\n1. On a computer, sign in to YouTube in a Private/Incognito tab.\n2. Export cookies.txt (Netscape format), then close that tab (do NOT sign out).\n3. Press A above to start Wi-Fi Receive and upload cookies.txt privately.".to_string()
+                };
+                let _ = self.tt.draw_text_styled(&mut self.fb, 48, (y + 12) as i32, (w - 96) as f32, mt.px * 0.92, mt.line_h, 400, false, TextAlign::Left, &guide, pal.text_secondary, (y + 10) as i32, (h - 54) as i32);
+            }
         }
+
+        let hint = "A Open/Play · B Back/Stop · Y Actions · L1/R1 Tabs · D-Pad Navigate";
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(42)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, hint, pal.text_secondary, (h.saturating_sub(46)) as i32, h as i32);
     }
 
     fn render_settings(&mut self, pal: &ThemePalette) {
@@ -5534,7 +5942,16 @@ Note: {ex}", c.back),
             }
             Overlay::YouTubeActions => {
                 let keep_lbl = if self.youtube.keep_screen_on_video { "Keep screen on: ON" } else { "Keep screen on: OFF" };
-                let items = ["Play Video (480p)", "Play Audio Only", "Download Video (480p)", "Download Audio Only", keep_lbl, "Stop Playback"];
+                let items = [
+                    "Play Video (480p)",
+                    "Play Audio Only",
+                    "Continue in Background (Audio)",
+                    "Download Video (480p)",
+                    "Download Audio Only",
+                    keep_lbl,
+                    "Clear Search History",
+                    "Stop Playback",
+                ];
                 self.render_simple_list_modal(pal, "YouTube Actions", &items);
             }
             Overlay::None => {}
@@ -5725,6 +6142,65 @@ mod deck_tree_and_reset_ui_tests {
         assert_eq!(app.overlay, Overlay::None);
         let rows_after = app.backend.deck_tree_rows_at(now).unwrap();
         assert_eq!(rows_after.iter().find(|r| r.deck_id == did).unwrap().new_count, 3);
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_nav_offline_history_back_and_private_cookie_inbox_route() {
+        let dir = std::env::temp_dir().join(format!("gnosis_yt_app_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock = Box::new(DeterministicClock::new(1_760_000_000, 100));
+        let mut app = StudyApp::open(&dir, clock).unwrap();
+        // Use disposable cookies path so we never touch /data/secrets during tests
+        let priv_cookie = dir.join("private_secrets/youtube/cookies.txt");
+        app.youtube.cookies_path = priv_cookie.clone();
+        app.youtube.record_search_history("cardiology");
+        app.youtube.record_search_history("genetics");
+
+        app.transition_activity(Activity::YouTube);
+        assert_eq!(app.activity, Activity::YouTube);
+
+        // Cycle all 5 tabs and render every tab cleanly (must never hang spawning yt-dlp)
+        for _ in 0..5 {
+            assert!(app.handle_action(AppAction::NavRight).ok);
+        }
+
+        // Go to Search tab and test NavDown / NavUp over Row 0 ("New Search...") + offline history
+        app.youtube.tab = crate::youtube::YouTubeTab::Search;
+        app.youtube.selected_idx = 0;
+        assert!(app.handle_action(AppAction::NavDown).ok);
+        assert_eq!(app.youtube.selected_idx, 1);
+        assert!(app.handle_action(AppAction::NavDown).ok);
+        assert_eq!(app.youtube.selected_idx, 2);
+        assert!(app.handle_action(AppAction::NavUp).ok);
+        assert_eq!(app.youtube.selected_idx, 1);
+
+        // Populate search results, confirm Back steps back to offline history first (stays in YouTube)
+        app.youtube.search_results.push(crate::youtube::YouTubeSearchResult {
+            video_id: "jNQXAC9IVRw".into(),
+            title: "Me at the zoo".into(),
+            channel: "jawed".into(),
+            duration_secs: 19,
+            url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(),
+        });
+        assert!(app.handle_action(AppAction::Back).ok);
+        assert_eq!(app.activity, Activity::YouTube);
+        assert!(app.youtube.search_results.is_empty());
+
+        // Stage synthetic cookies.txt via Inbox -> MUST route to YouTubeCookies private 0600, NOT Books!
+        let synthetic = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tSYNTHETIC_TEST\n";
+        let staged = crate::inbox::stage_into_inbox(&dir, "cookies.txt", "127.0.0.1", synthetic, 64 * 1024).unwrap();
+        assert_eq!(staged.route, crate::inbox::InboxRoute::YouTubeCookies);
+        app.transition_activity(Activity::Inbox);
+        app.inbox_ui.refresh();
+        app.inbox_ui.selected_idx = 1;
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert!(app.youtube.is_signed_in());
+        assert!(priv_cookie.exists());
+        assert!(!dir.join("Books/cookies.txt").exists());
 
         let _ = app.close();
         let _ = std::fs::remove_dir_all(&dir);
