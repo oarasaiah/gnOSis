@@ -323,6 +323,7 @@ pub struct StudyApp {
     pub brightness_pct: u8,
     pub volume_pct: u8,
     pub wifi_enabled: bool,
+    pub wifi_state: std::sync::Arc<std::sync::Mutex<crate::sys_tools::WifiConnectionState>>,
     pub current_card: Option<PresentedCard>,
     pub presented_card_id: Option<CardId>,
     pub frame_gen: u64,
@@ -458,6 +459,7 @@ impl StudyApp {
             brightness_pct: init_brightness,
             volume_pct: init_volume,
             wifi_enabled: saved.wifi_enabled,
+            wifi_state: std::sync::Arc::new(std::sync::Mutex::new(if saved.wifi_enabled { crate::sys_tools::WifiConnectionState::Scanning } else { crate::sys_tools::WifiConnectionState::Off })),
             current_card,
             presented_card_id: None,
             frame_gen: 0,
@@ -545,8 +547,18 @@ impl StudyApp {
         }
         app.refresh_active_deck_options();
         if app.wifi_enabled {
-            std::thread::spawn(|| {
-                let _ = crate::sys_tools::reconnect_saved_wifi();
+            let ws = std::sync::Arc::clone(&app.wifi_state);
+            std::thread::spawn(move || {
+                if let Ok(mut g) = ws.lock() {
+                    *g = crate::sys_tools::WifiConnectionState::Joining { ssid: "saved network".into() };
+                }
+                let next = match crate::sys_tools::reconnect_saved_wifi() {
+                    Ok(_) => crate::sys_tools::probe_live_wifi_state(true),
+                    Err(e) => crate::sys_tools::WifiConnectionState::Failed(e),
+                };
+                if let Ok(mut g) = ws.lock() {
+                    *g = next;
+                }
             });
         }
         app.record_battery_snapshot();
@@ -3328,8 +3340,15 @@ impl StudyApp {
             &mut self.fb, right_x - 104, 16, 72.0, meta.px, meta.line_h, 400, false, TextAlign::Right,
             &batt_s, pal.text_secondary, 0, 56,
         );
-        let net_icon = if self.wifi_enabled { "wifi" } else { "plane" };
-        self.fb.draw_icon(&mut self.icon_cache, net_icon, right_x - 134, 16, 22, Some(pal.text_secondary));
+        let live_wifi = self.wifi_state.lock().map(|g| g.clone()).unwrap_or(crate::sys_tools::WifiConnectionState::Off);
+        let (net_icon, net_tint) = match live_wifi {
+            crate::sys_tools::WifiConnectionState::Off => ("plane", pal.text_muted),
+            crate::sys_tools::WifiConnectionState::Online => ("wifi", pal.status_ok),
+            crate::sys_tools::WifiConnectionState::LocalOnly | crate::sys_tools::WifiConnectionState::AddressAcquired => ("wifi", pal.status_warn),
+            crate::sys_tools::WifiConnectionState::Scanning | crate::sys_tools::WifiConnectionState::Joining { .. } => ("signal_1", pal.text_secondary),
+            crate::sys_tools::WifiConnectionState::SignInRequired { .. } | crate::sys_tools::WifiConnectionState::Failed(_) => ("wifi_lock", pal.anki_learn),
+        };
+        self.fb.draw_icon(&mut self.icon_cache, net_icon, right_x - 134, 16, 22, Some(net_tint));
     }
 
     fn draw_focus_box(&mut self, rect: DirtyRect, radius: f32, focused: bool, fill: [u8; 4], pal: &ThemePalette) {
@@ -4395,7 +4414,7 @@ Note: {ex}", c.back),
             let groups: &[&[(usize, &str, &str, String)]] = &[
                 &[
                     (0, "display", "Appearance & Display", format!("{} · {}", self.theme_mode.label(), self.brightness_pct)),
-                    (1, "wifi", "Wi-Fi & Network", if self.wifi_enabled { "Wi-Fi On".into() } else { "Offline".into() }),
+                    (1, "wifi", "Wi-Fi & Network", self.wifi_state.lock().map(|g| g.label()).unwrap_or_else(|_| "Offline".into())),
                     (2, "volume", "Audio", format!("{}%", self.volume_pct)),
                 ],
                 &[

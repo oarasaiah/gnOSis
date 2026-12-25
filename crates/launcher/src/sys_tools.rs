@@ -531,21 +531,40 @@ pub fn list_saved_wifi_ssids_from_str(raw: &str) -> Vec<String> {
     out
 }
 
+pub fn list_saved_wifi_ssids_paths(legacy: &Path, target: &Path) -> Vec<String> {
+    let _ = migrate_wifi_conf_paths(legacy, target);
+    if let Ok(raw) = std::fs::read_to_string(target) {
+        list_saved_wifi_ssids_from_str(&raw)
+    } else if let Ok(raw) = std::fs::read_to_string(legacy) {
+        // Fallback read if migration write failed so user networks stay visible/recoverable
+        list_saved_wifi_ssids_from_str(&raw)
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn list_saved_wifi_ssids() -> Vec<String> {
-    std::fs::read_to_string(WIFI_CONF_PATH)
-        .map(|raw| list_saved_wifi_ssids_from_str(&raw))
-        .unwrap_or_default()
+    list_saved_wifi_ssids_paths(Path::new(LEGACY_WIFI_CONF_PATH), Path::new(WIFI_CONF_PATH))
 }
 
 pub fn has_saved_wifi_network(ssid: &str) -> bool {
     list_saved_wifi_ssids().iter().any(|s| s == ssid)
 }
 
+pub fn forget_saved_wifi_networks_paths(legacy: &Path, target: &Path) -> Result<String, String> {
+    if target.exists() {
+        std::fs::remove_file(target).map_err(|e| format!("remove private wifi conf: {e}"))?;
+    }
+    if legacy.exists() {
+        std::fs::remove_file(legacy).map_err(|e| format!("remove legacy wifi conf: {e}"))?;
+    }
+    Ok("Forgot all saved Wi-Fi networks".into())
+}
+
 pub fn forget_saved_wifi_networks() -> Result<String, String> {
     stop_wpa_supplicant_wlan0();
-    let _ = std::fs::remove_file(WIFI_CONF_PATH);
     let _ = std::fs::remove_file("/etc/wpa_supplicant/wpa_supplicant-wlan0.conf");
-    Ok("Forgot all saved Wi-Fi networks".into())
+    forget_saved_wifi_networks_paths(Path::new(LEGACY_WIFI_CONF_PATH), Path::new(WIFI_CONF_PATH))
 }
 
 pub fn current_wifi_ssid() -> Option<String> {
@@ -594,12 +613,16 @@ pub fn scan_wifi_networks() -> Result<Vec<WifiNetwork>, String> {
 }
 
 fn start_wpa_and_wait_dhcp(target_ssid: Option<&str>) -> Result<String, String> {
+    start_wpa_with_conf(WIFI_CONF_PATH, target_ssid)
+}
+
+fn start_wpa_with_conf(conf_path: &str, target_ssid: Option<&str>) -> Result<String, String> {
     unblock_wifi_rfkill();
     let _ = Command::new("ip").args(["link", "set", "wlan0", "up"]).status();
     stop_wpa_supplicant_wlan0();
 
     let out = Command::new("wpa_supplicant")
-        .args(["-B", "-D", "nl80211,wext", "-i", "wlan0", "-c", WIFI_CONF_PATH])
+        .args(["-B", "-D", "nl80211,wext", "-i", "wlan0", "-c", conf_path])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -685,23 +708,165 @@ pub fn compute_wpa2_psk_hex(ssid: &str, passphrase: &str) -> String {
     hex::encode(out)
 }
 
-/// One-time safe migration of legacy `/data/study/wifi_networks.conf` into private `/data/secrets/`.
-pub fn migrate_legacy_wifi_conf() {
-    let legacy = Path::new(LEGACY_WIFI_CONF_PATH);
-    let target = Path::new(WIFI_CONF_PATH);
-    if legacy.exists() && !target.exists() {
-        if let Ok(raw) = std::fs::read(legacy) {
-            if ultrax_storage::write_atomic_durable_private(target, &raw).is_ok() {
-                let _ = std::fs::remove_file(legacy);
+fn extract_wpa_network_blocks(raw: &str) -> Vec<(String, String)> {
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_ssid = String::new();
+    let mut in_net = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("network={") {
+            in_net = true;
+            cur.clear();
+            cur_ssid.clear();
+            cur.push_str(line);
+            cur.push('\n');
+            continue;
+        }
+        if in_net {
+            cur.push_str(line);
+            cur.push('\n');
+            if let Some(rest) = t.strip_prefix("ssid=\"") {
+                if let Some(end) = rest.find('"') {
+                    cur_ssid = rest[..end].to_string();
+                }
+            }
+            if t == "}" {
+                in_net = false;
+                if !cur_ssid.is_empty() {
+                    blocks.push((cur_ssid.clone(), cur.clone()));
+                }
             }
         }
+    }
+    blocks
+}
+
+/// Idempotently migrates `legacy` Wi-Fi config to private `target` (`0600`).
+/// - If only `legacy` exists: writes validated `0600` copy to `target`, verifies bytes & permissions, then removes `legacy`.
+/// - If both exist: merges any SSID blocks present only in `legacy` into `target` (target wins on duplicate SSIDs), validates, then removes `legacy`.
+/// - On ANY write or validation error: leaves `legacy` completely intact and recoverable.
+pub fn migrate_wifi_conf_paths(legacy: &Path, target: &Path) -> Result<bool, String> {
+    if !legacy.exists() {
+        return Ok(false);
+    }
+    let legacy_raw = std::fs::read_to_string(legacy)
+        .map_err(|e| format!("read legacy wifi conf: {e}"))?;
+    let legacy_blocks = extract_wpa_network_blocks(&legacy_raw);
+    let legacy_ssids = list_saved_wifi_ssids_from_str(&legacy_raw);
+
+    let merged = if target.exists() {
+        let target_raw = std::fs::read_to_string(target)
+            .map_err(|e| format!("read target wifi conf: {e}"))?;
+        let mut final_blocks = extract_wpa_network_blocks(&target_raw);
+        let existing_ssids: Vec<String> = final_blocks.iter().map(|(s, _)| s.clone()).collect();
+        for (ssid, blk) in legacy_blocks {
+            if !existing_ssids.iter().any(|x| x == &ssid) {
+                final_blocks.push((ssid, blk));
+            }
+        }
+        let mut out = String::from(WPA_HEADER);
+        for (_, blk) in final_blocks {
+            out.push_str(blk.trim());
+            out.push_str("\n\n");
+        }
+        out
+    } else if legacy_raw.contains("ctrl_interface=") {
+        legacy_raw.clone()
+    } else {
+        let mut out = String::from(WPA_HEADER);
+        for (_, blk) in legacy_blocks {
+            out.push_str(blk.trim());
+            out.push_str("\n\n");
+        }
+        out
+    };
+
+    // Write privately from first byte (0700 dir, 0600 file)
+    ultrax_storage::write_atomic_durable_private(target, merged.as_bytes())
+        .map_err(|e| format!("write migrated private wifi conf: {e}"))?;
+
+    // Validate written target bytes, SSIDs, and 0600 permissions BEFORE retiring legacy!
+    let verify_raw = std::fs::read_to_string(target)
+        .map_err(|e| format!("verify migrated wifi conf readback: {e}"))?;
+    if verify_raw != merged {
+        return Err("migrated wifi conf readback mismatch; legacy retained".into());
+    }
+    let verify_ssids = list_saved_wifi_ssids_from_str(&verify_raw);
+    for ssid in &legacy_ssids {
+        if !verify_ssids.iter().any(|x| x == ssid) {
+            return Err(format!("migrated wifi conf missing SSID '{ssid}'; legacy retained"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(target)
+            .map_err(|e| format!("stat migrated wifi conf: {e}"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o600 {
+            return Err(format!("migrated wifi conf has unsafe mode {:o}; legacy retained", mode));
+        }
+    }
+
+    std::fs::remove_file(legacy)
+        .map_err(|e| format!("retire legacy wifi conf after valid migration: {e}"))?;
+    Ok(true)
+}
+
+pub fn migrate_legacy_wifi_conf() -> Result<bool, String> {
+    migrate_wifi_conf_paths(Path::new(LEGACY_WIFI_CONF_PATH), Path::new(WIFI_CONF_PATH))
+}
+
+/// Returns the current IPv4 address on `wlan0`, if any.
+pub fn wlan0_ipv4_addr() -> Option<String> {
+    let out = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ipv4_from_ip_addr(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Checks whether `wlan0` has a default route.
+pub fn wlan0_has_default_route() -> bool {
+    Command::new("ip")
+        .args(["-4", "route", "show", "default", "dev", "wlan0"])
+        .output()
+        .ok()
+        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Probes actual live `wlan0` association, IPv4, and route state (never relying solely on `wifi_enabled`).
+pub fn probe_live_wifi_state(wifi_enabled: bool) -> WifiConnectionState {
+    if !wifi_enabled {
+        return WifiConnectionState::Off;
+    }
+    let ssid = current_wifi_ssid();
+    let ip = wlan0_ipv4_addr();
+    match (ssid, ip) {
+        (Some(_), Some(_)) => {
+            if wlan0_has_default_route() {
+                WifiConnectionState::Online
+            } else {
+                WifiConnectionState::LocalOnly
+            }
+        }
+        (Some(s), None) => WifiConnectionState::Joining { ssid: s },
+        (None, Some(_)) => WifiConnectionState::AddressAcquired,
+        (None, None) => WifiConnectionState::Failed("Not connected".into()),
     }
 }
 
 /// Removes a single saved Wi-Fi network from the private wpa_supplicant config (§11).
 #[allow(dead_code)]
 pub fn forget_wifi_network(ssid: &str) -> Result<String, String> {
-    migrate_legacy_wifi_conf();
+    let _ = migrate_legacy_wifi_conf();
     let conf_path = Path::new(WIFI_CONF_PATH);
     let Ok(existing) = std::fs::read_to_string(conf_path) else {
         return Ok(format!("No saved network '{ssid}'"));
@@ -754,10 +919,19 @@ pub fn forget_all_wifi_networks() -> Result<String, String> {
 }
 
 pub fn reconnect_saved_wifi() -> Result<String, String> {
-    if !Path::new(WIFI_CONF_PATH).exists() {
+    let mig_err = migrate_legacy_wifi_conf().err();
+    let conf_path = if Path::new(WIFI_CONF_PATH).exists() {
+        WIFI_CONF_PATH
+    } else if Path::new(LEGACY_WIFI_CONF_PATH).exists() {
+        // Fallback to legacy path if migration failed (e.g., read-only target dir)
+        LEGACY_WIFI_CONF_PATH
+    } else {
+        if let Some(e) = mig_err {
+            return Err(format!("Wi-Fi migration failed: {e}"));
+        }
         return Err("No saved Wi-Fi networks".into());
-    }
-    start_wpa_and_wait_dhcp(None)
+    };
+    start_wpa_with_conf(conf_path, None)
 }
 
 pub fn connect_wifi_network(ssid: &str, passphrase: Option<&str>) -> Result<String, String> {
@@ -770,7 +944,7 @@ pub fn connect_wifi_network(ssid: &str, passphrase: Option<&str>) -> Result<Stri
     }
     let existing = std::fs::read_to_string(conf_path).unwrap_or_default();
 
-    migrate_legacy_wifi_conf();
+    let _ = migrate_legacy_wifi_conf();
     let existing = std::fs::read_to_string(conf_path).unwrap_or(existing);
 
     let updated = if let Some(pass) = passphrase {
@@ -954,4 +1128,76 @@ BSS aa:bb:cc:dd:ee:02(on wlan0)
         assert!((est.unwrap() - 7.0).abs() < 0.1);
         let _ = std::fs::remove_file(&p);
     }
+
+    #[test]
+    fn wifi_migration_matrix_old_new_both_neither_failed_write_repeat_and_forget() {
+        let dir = ultrax_storage::SafeDisposableDir::create_unique("wifi_mig_matrix").unwrap();
+        let root = dir.path();
+        let legacy_blk = "ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n\nnetwork={\n\tssid=\"HomeNet\"\n\tpsk=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n}\n";
+        let new_blk = "ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n\nnetwork={\n\tssid=\"CampusNet\"\n\tpsk=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n}\n";
+
+        // 1. Neither exists -> no-op
+        let leg1 = root.join("case1_old.conf");
+        let tgt1 = root.join("sec1/new.conf");
+        assert_eq!(migrate_wifi_conf_paths(&leg1, &tgt1).unwrap(), false);
+        assert!(list_saved_wifi_ssids_paths(&leg1, &tgt1).is_empty());
+
+        // 2. Old-only -> migrates to private 0600 target and retires legacy
+        let leg2 = root.join("case2_old.conf");
+        let tgt2 = root.join("sec2/new.conf");
+        std::fs::write(&leg2, legacy_blk).unwrap();
+        assert_eq!(migrate_wifi_conf_paths(&leg2, &tgt2).unwrap(), true);
+        assert!(!leg2.exists(), "legacy should be retired after verified migration");
+        assert!(tgt2.exists());
+        assert_eq!(list_saved_wifi_ssids_paths(&leg2, &tgt2), vec!["HomeNet"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tgt2).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Repeated launch is idempotent
+        assert_eq!(migrate_wifi_conf_paths(&leg2, &tgt2).unwrap(), false);
+        assert_eq!(list_saved_wifi_ssids_paths(&leg2, &tgt2), vec!["HomeNet"]);
+
+        // 3. New-only -> untouched
+        let leg3 = root.join("case3_old.conf");
+        let tgt3 = root.join("sec3/new.conf");
+        ultrax_storage::write_atomic_durable_private(&tgt3, new_blk.as_bytes()).unwrap();
+        assert_eq!(migrate_wifi_conf_paths(&leg3, &tgt3).unwrap(), false);
+        assert_eq!(list_saved_wifi_ssids_paths(&leg3, &tgt3), vec!["CampusNet"]);
+
+        // 4. Both exist -> merges unique SSIDs safely without losing either
+        let leg4 = root.join("case4_old.conf");
+        let tgt4 = root.join("sec4/new.conf");
+        std::fs::write(&leg4, legacy_blk).unwrap();
+        ultrax_storage::write_atomic_durable_private(&tgt4, new_blk.as_bytes()).unwrap();
+        assert_eq!(migrate_wifi_conf_paths(&leg4, &tgt4).unwrap(), true);
+        assert!(!leg4.exists());
+        let ssids4 = list_saved_wifi_ssids_paths(&leg4, &tgt4);
+        assert!(ssids4.contains(&"CampusNet".to_string()));
+        assert!(ssids4.contains(&"HomeNet".to_string()));
+
+        // 5. Failed write (target path is a directory) -> error AND legacy stays intact!
+        let leg5 = root.join("case5_old.conf");
+        let tgt5 = root.join("sec5_is_dir");
+        std::fs::write(&leg5, legacy_blk).unwrap();
+        std::fs::create_dir_all(&tgt5).unwrap();
+        assert!(migrate_wifi_conf_paths(&leg5, &tgt5).is_err());
+        assert!(leg5.exists(), "legacy MUST survive failed migration write");
+        assert_eq!(list_saved_wifi_ssids_paths(&leg5, &tgt5), vec!["HomeNet"]);
+
+        // 6. Explicit forget removes BOTH files and prevents resurrection on next launch
+        let leg6 = root.join("case6_old.conf");
+        let tgt6 = root.join("sec6/new.conf");
+        std::fs::write(&leg6, legacy_blk).unwrap();
+        ultrax_storage::write_atomic_durable_private(&tgt6, new_blk.as_bytes()).unwrap();
+        forget_saved_wifi_networks_paths(&leg6, &tgt6).unwrap();
+        assert!(!leg6.exists());
+        assert!(!tgt6.exists());
+        assert!(list_saved_wifi_ssids_paths(&leg6, &tgt6).is_empty());
+
+        dir.cleanup().unwrap();
+    }
+
 }
