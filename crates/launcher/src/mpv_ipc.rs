@@ -180,6 +180,7 @@ impl MpvController {
 
         let mut cmd = Command::new("mpv");
         cmd.arg("--no-config")
+            .arg("--ytdl=no")
             .arg("--idle=no")
             .arg("--no-terminal")
             .arg("--aid=auto")

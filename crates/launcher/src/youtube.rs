@@ -795,6 +795,7 @@ impl YouTubeState {
 
         let mut cmd = Command::new("yt-dlp");
         cmd.args([
+            "-4",
             "--ignore-config",
             "--no-warnings",
             "--no-playlist",
@@ -898,7 +899,8 @@ fn run_ytdlp_flat_list(
 ) -> Result<Vec<YouTubeSearchResult>, String> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args([
-        "--ignore-config",
+        "-4",
+            "--ignore-config",
         "--no-warnings",
         "--flat-playlist",
         "--dump-single-json",
@@ -940,7 +942,8 @@ pub fn resolve_stream_info(
     };
     let mut cmd = Command::new("yt-dlp");
     cmd.args([
-        "--ignore-config",
+        "-4",
+            "--ignore-config",
         "--no-warnings",
         "--no-playlist",
         "-f",
