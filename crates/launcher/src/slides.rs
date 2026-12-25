@@ -60,7 +60,7 @@ pub struct SlidesState {
     pub dir_cursor_stack: Vec<(usize, usize)>,
     pub open_doc: Option<OpenPdfDoc>,
     pub last_pages: HashMap<String, u32>,
-    pub page_cache: Arc<Mutex<BoundedByteCache<(u32, u32, Vec<u8>)>>>,
+    pub page_cache: Arc<Mutex<BoundedByteCache<Arc<(u32, u32, Vec<u8>)>>>>,
     prefetch_slot: Arc<(Mutex<Option<PrefetchReq>>, Condvar)>,
     pub last_error: Option<String>,
 }
@@ -68,7 +68,7 @@ pub struct SlidesState {
 impl SlidesState {
     pub fn new(root_dir: PathBuf, state_path: PathBuf) -> Self {
         let last_pages = load_last_pages(&state_path);
-        let page_cache = Arc::new(Mutex::new(BoundedByteCache::new(16 * 1024 * 1024)));
+        let page_cache: Arc<Mutex<BoundedByteCache<Arc<(u32, u32, Vec<u8>)>>>> = Arc::new(Mutex::new(BoundedByteCache::new(16 * 1024 * 1024)));
         let prefetch_slot: Arc<(Mutex<Option<PrefetchReq>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         {
@@ -110,7 +110,7 @@ impl SlidesState {
                         if let Ok((iw, ih, rgba)) = render_pdf_page_rgba(&req.path, page, req.box_w, req.box_h, req.aspect) {
                             let bytes = rgba.len();
                             if let Ok(mut c) = cache_bg.lock() {
-                                c.insert(key, bytes, (iw, ih, rgba));
+                                c.insert(key, bytes, Arc::new((iw, ih, rgba)));
                             }
                         }
                     }
@@ -298,21 +298,22 @@ impl SlidesState {
     /// Returns the cached base RGBA for the current page (1.0x when unzoomed, or a single crisp
     /// 2.0x high-res base when zoomed) so interactive joystick zoom/pan runs in RAM at ~30 FPS
     /// without re-invoking `pdftoppm` on every zoom step!
-    pub fn current_page_rgba(&mut self, fb_w: u32, fb_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    pub fn current_page_rgba(&mut self, fb_w: u32, fb_h: u32) -> Result<Arc<(u32, u32, Vec<u8>)>, String> {
         let Some(doc) = self.open_doc.as_ref() else {
             return Err("No slide open".into());
         };
         let render_scale = if doc.zoom > 1.02 { 2.0f32 } else { 1.0f32 };
         let max_w = ((fb_w as f32) * render_scale).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
         let max_h = ((fb_h as f32) * render_scale).round().clamp(64.0, MAX_PDF_DIM as f32) as u32;
-        let cache_key = format!("{}#p{}@{}x{}", doc.rel_key, doc.current_page, max_w, max_h);
-        if let Some(hit) = self.page_cache.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
+        let fp = pdf_fingerprint(&doc.path);
+        let cache_key = format!("{}#{}#p{}@{}x{}", doc.rel_key, fp, doc.current_page, max_w, max_h);
+        if let Some(hit) = self.page_cache.lock().ok().and_then(|mut c| c.get_promote(&cache_key).cloned()) {
             return Ok(hit);
         }
-        let rendered = render_pdf_page_rgba(&doc.path, doc.current_page, max_w, max_h, doc.aspect)?;
+        let rendered = Arc::new(render_pdf_page_rgba(&doc.path, doc.current_page, max_w, max_h, doc.aspect)?);
         let bytes = rendered.2.len();
         if let Ok(mut c) = self.page_cache.lock() {
-            c.insert(cache_key, bytes, rendered.clone());
+            c.insert(cache_key, bytes, Arc::clone(&rendered));
         }
         Ok(rendered)
     }
@@ -687,5 +688,20 @@ impl SlidesState {
         if std::fs::write(&tmp, s).is_ok() {
             let _ = std::fs::rename(&tmp, &self.state_path);
         }
+    }
+}
+
+fn pdf_fingerprint(path: &Path) -> String {
+    if let Ok(m) = std::fs::metadata(path) {
+        let sz = m.len();
+        let mt = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{sz}:{mt}")
+    } else {
+        "0:0".to_string()
     }
 }

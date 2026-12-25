@@ -39,6 +39,55 @@ pub fn write_atomic_durable(target: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically writes `data` to `target` with private owner-only permissions (`0600`) from the very
+/// first byte (creating parent directories with `0700` if needed), then fsync -> rename -> dir fsync.
+/// Used for credentials, Wi-Fi configs, and private session state (P0 05).
+pub fn write_atomic_durable_private(target: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid target filename"))?;
+    let tmp_path = parent.join(format!(".{file_name}.priv.tmp.{}", std::process::id()));
+
+    {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+
+    fs::rename(&tmp_path, target)?;
+    let dir = File::open(parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

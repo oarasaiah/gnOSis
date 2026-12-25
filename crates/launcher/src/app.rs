@@ -124,8 +124,10 @@ fn format_local_clock(unix_secs: i64, tz_offset_secs: i32) -> (String, String) {
     (time_24, full)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct PersistedSettings {
+    schema_version: u32,
     theme_mode: String,
     text_scale: String,
     motion_policy: String,
@@ -137,90 +139,53 @@ struct PersistedSettings {
     timezone_idx: usize,
     accent_color: String,
     anki_sync_user: String,
+    display_timeout_mins: u16,
+    keep_screen_on_video: bool,
+    registry_cfg: crate::registry::AppRegistryConfig,
 }
 
 impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
+            schema_version: 2,
             theme_mode: "light".into(),
             text_scale: "default".into(),
             motion_policy: "standard".into(),
             brightness_pct: 65,
-            volume_pct: 45,
+            volume_pct: 65,
             wifi_enabled: false,
             nerds_mode: false,
             audio_output: "speaker".into(),
             timezone_idx: 0,
             accent_color: "sage".into(),
             anki_sync_user: String::new(),
+            display_timeout_mins: 5,
+            keep_screen_on_video: false,
+            registry_cfg: crate::registry::AppRegistryConfig::default(),
         }
     }
 }
 
 impl PersistedSettings {
     fn load(path: &Path) -> Self {
-        let mut out = Self::default();
         let Ok(raw) = std::fs::read_to_string(path) else {
-            return out;
+            return Self::default();
         };
-        for line in raw.lines() {
-            let l = line.trim().trim_end_matches(',');
-            let Some((k, v)) = l.split_once(':') else { continue };
-            let key = k.trim().trim_matches('"');
-            let val = v.trim().trim_matches('"');
-            match key {
-                "theme_mode" => out.theme_mode = val.to_string(),
-                "text_scale" => out.text_scale = val.to_string(),
-                "motion_policy" => out.motion_policy = val.to_string(),
-                "brightness_pct" => {
-                    if let Ok(n) = val.parse::<u8>() {
-                        out.brightness_pct = n;
-                    }
-                }
-                "volume_pct" => {
-                    if let Ok(n) = val.parse::<u8>() {
-                        out.volume_pct = n;
-                    }
-                }
-                "wifi_enabled" => out.wifi_enabled = val == "true",
-                "nerds_mode" => out.nerds_mode = val == "true",
-                "audio_output" => out.audio_output = val.to_string(),
-                "timezone_idx" => if let Ok(n) = val.parse::<usize>() { out.timezone_idx = n; },
-                "accent_color" => out.accent_color = val.to_string(),
-                "anki_sync_user" => out.anki_sync_user = val.to_string(),
-                _ => {}
-            }
-        }
-        out
+        serde_json::from_str(&raw).unwrap_or_default()
     }
 
-    fn save_atomic(&self, path: &Path) {
-        let json = format!(
-            "{{\n  \"theme_mode\": \"{}\",\n  \"text_scale\": \"{}\",\n  \"motion_policy\": \"{}\",\n  \"brightness_pct\": {},\n  \"volume_pct\": {},\n  \"wifi_enabled\": {},\n  \"nerds_mode\": {},\n  \"audio_output\": \"{}\",\n  \"timezone_idx\": {},\n  \"accent_color\": \"{}\",\n  \"anki_sync_user\": \"{}\"\n}}\n",
-            self.theme_mode,
-            self.text_scale,
-            self.motion_policy,
-            self.brightness_pct,
-            self.volume_pct,
-            self.wifi_enabled,
-            self.nerds_mode,
-            self.audio_output,
-            self.timezone_idx,
-            self.accent_color,
-            self.anki_sync_user
-        );
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(mut f) = std::fs::File::create(&tmp) {
-            use std::io::Write;
-            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+    fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize settings: {e}"))?;
+        ultrax_storage::write_atomic_durable(path, json.as_bytes())
+            .map_err(|e| format!("save settings: {e}"))
     }
 
     fn to_theme_mode(&self) -> ThemeMode {
         match self.theme_mode.as_str() {
             "dark" => ThemeMode::Dark,
+            "pure_light" => ThemeMode::PureLight,
+            "true_black" => ThemeMode::TrueBlack,
             _ => ThemeMode::Light,
         }
     }
@@ -249,6 +214,7 @@ pub enum Overlay {
     FlagPicker,
     QuickSwitcher,
     QuickControls,
+    Help,
     ClockRecovery,
     PowerConfirm,
     Osk,
@@ -300,6 +266,7 @@ pub enum AppAction {
     ToggleActions,
     ToggleSwitcher,
     ToggleQuickControls,
+    ToggleHelp,
     ToggleTheme,
     CycleTextScale,
     CycleMotion,
@@ -357,6 +324,15 @@ pub struct StudyApp {
     pub wifi_enabled: bool,
     pub current_card: Option<PresentedCard>,
     pub presented_card_id: Option<CardId>,
+    pub frame_gen: u64,
+    pub col_gen: u64,
+    pub grade_armed_frame: Option<u64>,
+    pub pending_grade_arm: bool,
+    pub collection_available: bool,
+    pub collection_error: Option<String>,
+    pub registry: crate::registry::AppRegistry,
+    pub display_timeout_mins: u16,
+    pub keep_screen_on_video: bool,
     pub clock_recovery_unix: i64,
     pub manual_clock_anchor: Option<(i64, u64)>,
     pub cached_due: DueCounts,
@@ -476,6 +452,15 @@ impl StudyApp {
             wifi_enabled: saved.wifi_enabled,
             current_card,
             presented_card_id: None,
+            frame_gen: 0,
+            col_gen: 1,
+            grade_armed_frame: None,
+            pending_grade_arm: false,
+            collection_available: true,
+            collection_error: None,
+            registry: crate::registry::AppRegistry::from_config(saved.registry_cfg.clone()),
+            display_timeout_mins: saved.display_timeout_mins,
+            keep_screen_on_video: saved.keep_screen_on_video,
             clock_recovery_unix: 1_770_000_000,
             manual_clock_anchor: None,
             cached_due,
@@ -593,11 +578,13 @@ impl StudyApp {
         }
     }
 
-    pub fn save_settings(&self) {
+    pub fn save_settings(&mut self) {
         let ps = PersistedSettings {
             theme_mode: match self.theme_mode {
                 ThemeMode::Light => "light".into(),
                 ThemeMode::Dark => "dark".into(),
+                ThemeMode::PureLight => "pure_light".into(),
+                ThemeMode::TrueBlack => "true_black".into(),
             },
             text_scale: match self.text_scale {
                 TextScale::Small => "small".into(),
@@ -617,8 +604,14 @@ impl StudyApp {
             timezone_idx: self.timezone_idx,
             accent_color: self.accent_color.as_str().into(),
             anki_sync_user: self.anki_sync_user.clone(),
+            schema_version: 2,
+            display_timeout_mins: self.display_timeout_mins,
+            keep_screen_on_video: self.keep_screen_on_video,
+            registry_cfg: self.registry.config.clone(),
         };
-        ps.save_atomic(&self.settings_path);
+        if let Err(e) = ps.save_atomic(&self.settings_path) {
+            self.toast = Some(e);
+        }
     }
 
     fn toggle_wifi_checked(&mut self) -> Result<String, String> {
@@ -738,6 +731,34 @@ impl StudyApp {
             crate::sys_tools::set_audio_output(self.audio_output);
         } else {
             crate::sys_tools::set_audio_idle();
+        }
+    }
+
+
+    /// Called immediately AFTER `presenter.present(&mut app.fb)` succeeds (P0 03, §05).
+    /// Arms grading for a revealed card only once its answer pixels have actually been presented.
+    pub fn mark_frame_presented(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        if self.revealed && self.activity == Activity::AnkiReview && self.overlay == Overlay::None {
+            self.grade_armed_frame = Some(self.frame_gen);
+            self.pending_grade_arm = false;
+        }
+    }
+
+    /// Invalidates any armed grade token (called on overlay open, activity switch, sync, or wake).
+    pub fn disarm_grading(&mut self) {
+        self.grade_armed_frame = None;
+        self.pending_grade_arm = false;
+    }
+
+    /// Dynamic event-driven poll timeout in milliseconds (§06, P1 08).
+    pub fn next_wake_timeout_ms(&self, sticks_active: bool) -> i32 {
+        if sticks_active {
+            33
+        } else if self.has_active_hud_timer() {
+            250
+        } else {
+            5000
         }
     }
 
@@ -928,6 +949,7 @@ impl StudyApp {
         )?;
         self.backend = reopened;
         let _ = std::fs::remove_file(&dummy_ckpt);
+        self.col_gen = self.col_gen.wrapping_add(1);
         self.decks = self.backend.list_decks().unwrap_or_default();
         self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
         self.cached_stats = self.backend.student_stats(self.effective_wall_secs());
@@ -1067,7 +1089,9 @@ impl StudyApp {
                 if self.overlay == Overlay::SyncProgress {
                     self.overlay = Overlay::None;
                 }
-                self.toast = Some("Sync worker stopped unexpectedly".into());
+                self.collection_available = false;
+                self.collection_error = Some("Sync worker stopped unexpectedly — reopen required".into());
+                self.toast = Some("Sync worker stopped — review paused until collection reopens".into());
                 true
             }
         }
@@ -1102,33 +1126,48 @@ impl StudyApp {
         use ultrax_sync::{FullSyncDirection, SyncOutcome};
         let now = self.effective_wall_secs();
         match outcome {
-            SyncOutcome::UpToDate { .. } => {
+            SyncOutcome::UpToDate { media_status, .. } => {
                 self.sync_cfg.last_sync_unix = Some(now);
-                self.sync_cfg.last_sync_summary = "Up to date".into();
+                let msg = if media_status.is_ok() {
+                    "Up to date".to_string()
+                } else {
+                    format!("Collection up to date · {}", media_status.summary())
+                };
+                self.sync_cfg.last_sync_summary = msg.clone();
                 let _ = self.sync_cfg.save(&self.sync_cfg_path);
-                self.toast = Some("Already up to date".into());
-                Ok("Already up to date".into())
+                self.toast = Some(msg.clone());
+                Ok(msg)
             }
-            SyncOutcome::NormalSynced { new_endpoint, .. } => {
+            SyncOutcome::NormalSynced { new_endpoint, media_status, .. } => {
                 if let Some(ep) = new_endpoint {
                     self.sync_cfg.endpoint = Some(ep);
                 }
                 self.sync_cfg.last_sync_unix = Some(now);
-                self.sync_cfg.last_sync_summary = "Synced".into();
-                let _ = self.sync_cfg.save(&self.sync_cfg_path);
-                self.toast = Some("Synced collection & media".into());
-                Ok("Synced collection & media".into())
-            }
-            SyncOutcome::FullSynced { direction, .. } => {
-                self.sync_cfg.last_sync_unix = Some(now);
-                let msg = match direction {
-                    FullSyncDirection::Download => "Downloaded collection & media",
-                    FullSyncDirection::Upload => "Uploaded collection & media",
+                let msg = match media_status {
+                    ultrax_sync::MediaSyncStatus::Synced => "Synced collection & media".to_string(),
+                    ultrax_sync::MediaSyncStatus::Skipped => "Synced collection (media skipped)".to_string(),
+                    other => format!("Reviews synced · {}", other.summary()),
                 };
-                self.sync_cfg.last_sync_summary = msg.into();
+                self.sync_cfg.last_sync_summary = msg.clone();
                 let _ = self.sync_cfg.save(&self.sync_cfg_path);
-                self.toast = Some(msg.into());
-                Ok(msg.into())
+                self.toast = Some(msg.clone());
+                Ok(msg)
+            }
+            SyncOutcome::FullSynced { direction, media_status, .. } => {
+                self.sync_cfg.last_sync_unix = Some(now);
+                let verb = match direction {
+                    FullSyncDirection::Download => "Downloaded collection",
+                    FullSyncDirection::Upload => "Uploaded collection",
+                };
+                let msg = match media_status {
+                    ultrax_sync::MediaSyncStatus::Synced => format!("{verb} & media"),
+                    ultrax_sync::MediaSyncStatus::Skipped => format!("{verb} (media skipped)"),
+                    other => format!("{verb} · {}", other.summary()),
+                };
+                self.sync_cfg.last_sync_summary = msg.clone();
+                let _ = self.sync_cfg.save(&self.sync_cfg_path);
+                self.toast = Some(msg.clone());
+                Ok(msg)
             }
             SyncOutcome::ConflictNeedsChoice { server_message, new_endpoint, server_media_usn } => {
                 self.pending_sync_conflict = Some((server_message, new_endpoint, Some(server_media_usn)));
@@ -1277,6 +1316,7 @@ impl StudyApp {
     pub fn handle_action(&mut self, action: AppAction) -> ActionOutcome {
         let out = self.handle_action_deferred(action);
         self.render_frame();
+        self.mark_frame_presented();
         out
     }
 
@@ -1297,10 +1337,10 @@ impl StudyApp {
                 self.save_settings();
                 Ok(format!("Motion: {}", self.motion_policy.label()))
             }
-            AppAction::ToggleActions if self.activity == Activity::Slides && self.slides.open_doc.is_some() => {
+            AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::Slides && self.slides.open_doc.is_some() => {
                 self.slides.cycle_zoom()
             }
-            AppAction::ToggleActions if self.activity == Activity::DeckSelect => {
+            AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::DeckSelect => {
                 if let Some(row) = self.deck_rows.get(self.selected_deck_idx) {
                     let did = row.deck_id;
                     self.open_deck_options_for(did, Activity::DeckSelect)
@@ -1308,12 +1348,12 @@ impl StudyApp {
                     Ok("No deck selected".into())
                 }
             }
-            AppAction::ToggleActions if self.activity == Activity::Files => {
+            AppAction::ToggleActions if self.overlay == Overlay::None && self.activity == Activity::Files => {
                 self.overlay = Overlay::FileActions;
                 self.overlay_idx = 0;
                 Ok("Opened file actions".into())
             }
-            AppAction::ToggleActions => {
+            AppAction::ToggleActions if self.overlay == Overlay::None || self.overlay == Overlay::CardActions => {
                 if self.activity != Activity::AnkiReview {
                     Err("Card actions are only available while reviewing a card".into())
                 } else {
@@ -1326,7 +1366,7 @@ impl StudyApp {
                     Ok("Card actions".into())
                 }
             }
-            AppAction::ToggleSwitcher => {
+            AppAction::ToggleSwitcher if self.overlay == Overlay::None || self.overlay == Overlay::QuickSwitcher => {
                 self.overlay = if self.overlay == Overlay::QuickSwitcher {
                     Overlay::None
                 } else {
@@ -1335,7 +1375,8 @@ impl StudyApp {
                 };
                 Ok("Quick switcher".into())
             }
-            AppAction::ToggleQuickControls => {
+            AppAction::ToggleQuickControls if self.overlay == Overlay::None || self.overlay == Overlay::QuickControls => {
+                self.disarm_grading();
                 self.overlay = if self.overlay == Overlay::QuickControls {
                     Overlay::None
                 } else {
@@ -1343,6 +1384,16 @@ impl StudyApp {
                     Overlay::QuickControls
                 };
                 Ok("Quick controls".into())
+            }
+            AppAction::ToggleHelp if self.overlay == Overlay::None || self.overlay == Overlay::Help => {
+                self.disarm_grading();
+                self.overlay = if self.overlay == Overlay::Help {
+                    Overlay::None
+                } else {
+                    self.overlay_idx = 0;
+                    Overlay::Help
+                };
+                Ok("Controls help".into())
             }
             AppAction::AdjustBrightness(d) => {
                 self.brightness_pct = (self.brightness_pct as i32 + d).clamp(5, 100) as u8;
@@ -1487,6 +1538,7 @@ impl StudyApp {
             Overlay::CardInfo => 1,
             Overlay::SyncConflict => 3,
             Overlay::ResetDeckConfirm => 2,
+            Overlay::Help => 1,
             Overlay::SyncProgress | Overlay::None => 0,
         };
         if self.overlay == Overlay::Osk {
@@ -1500,7 +1552,7 @@ impl StudyApp {
                 AppAction::NavLeft => { osk.nav_left(); return Ok("OSK left".into()); }
                 AppAction::NavRight => { osk.nav_right(); return Ok("OSK right".into()); }
                 AppAction::Undo => { osk.backspace(); return Ok("Backspace".into()); }
-                AppAction::ToggleActions => { osk.toggle_shift(); return Ok("Toggle shift".into()); }
+                AppAction::ToggleActions if self.overlay == Overlay::None || self.overlay == Overlay::CardActions => { osk.toggle_shift(); return Ok("Toggle shift".into()); }
                 AppAction::Confirm | AppAction::Reveal => {
                     if let Some(crate::osk::OskResult::Submitted { purpose, value }) = osk.press_confirm() {
                         self.osk = None;
@@ -1909,9 +1961,14 @@ impl StudyApp {
                     self.backend.recover_clock_manual(ts, mono)?;
                     self.manual_clock_anchor = Some((ts, mono));
                     self.overlay = Overlay::None;
+                    if self.activity == Activity::AnkiReview && self.revealed {
+                        self.pending_grade_arm = true;
+                        self.grade_armed_frame = None;
+                    }
                     self.toast = Some("Offline clock recovered".into());
                     Ok(format!("Clock recovered to unix={ts}"))
                 }
+                Overlay::Help => { self.overlay = Overlay::None; Ok("Closed help".into()) }
                 Overlay::Osk | Overlay::None => Ok("".into()),
             },
             AppAction::Grade(_)
@@ -2610,8 +2667,9 @@ impl StudyApp {
             AppAction::Grade(g) if self.activity == Activity::DeckOptions && self.overlay == Overlay::None => {
                 if let Some(ui) = self.deck_options_ui.as_mut() {
                     let next = match g {
-                        StudyGrade::Again | StudyGrade::Hard => ui.tab.prev(),
-                        StudyGrade::Good | StudyGrade::Easy => ui.tab.next(),
+                        StudyGrade::Again => ui.tab.prev(),
+                        StudyGrade::Easy => ui.tab.next(),
+                        _ => return Ok("Use L1 / R1 to switch tabs".into()),
                     };
                     ui.switch_tab(next);
                     Ok(format!("Tab: {}", next.label()))
@@ -2629,23 +2687,32 @@ impl StudyApp {
             }
             AppAction::Grade(g) if self.activity == Activity::YouTube && self.overlay == Overlay::None => {
                 match g {
-                    StudyGrade::Again | StudyGrade::Hard => {
+                    StudyGrade::Again => {
                         self.youtube.tab = self.youtube.tab.prev();
                         Ok(format!("YouTube: {}", self.youtube.tab.label()))
                     }
-                    StudyGrade::Good | StudyGrade::Easy => {
+                    StudyGrade::Easy => {
                         self.youtube.tab = self.youtube.tab.next();
                         Ok(format!("YouTube: {}", self.youtube.tab.label()))
                     }
+                    _ => Ok("Use L1 / R1 to switch tabs".into()),
                 }
             }
             AppAction::Grade(g) => {
                 if self.activity != Activity::AnkiReview || self.overlay != Overlay::None {
                     return Err("Grading is only allowed while actively reviewing a card".into());
                 }
+                if !self.collection_available {
+                    return Err(self.collection_error.clone().unwrap_or_else(|| "Collection unavailable — reopen required".into()));
+                }
                 if !self.revealed {
                     return Err("Reveal answer before grading".into());
                 }
+                if self.grade_armed_frame.is_none() {
+                    return Err("Answer frame not yet presented — wait for display before grading".into());
+                }
+                self.grade_armed_frame = None;
+                self.pending_grade_arm = false;
                 let Some(card) = self.current_card.clone() else {
                     return Err("No active card to grade".into());
                 };
@@ -2849,6 +2916,8 @@ impl StudyApp {
             return Err("No active card to reveal".into());
         };
         self.revealed = true;
+        self.pending_grade_arm = true;
+        self.grade_armed_frame = None;
         self.presented_card_id = Some(card.card_id);
         self.scroll_y = 0;
         self.reveal_elapsed_ms = Some(self.review_start.elapsed().as_millis() as u32);
@@ -3008,37 +3077,44 @@ impl StudyApp {
         );
         self.fb.draw_brand_logo(&mut self.icon_cache, (w - 174) as i32, 170, 100, pal.accent_solid);
 
-        // Apps 4x2 grid
-        let _ = self.tt.draw_text_styled(
-            &mut self.fb, 48, 330, 300.0, lb.px, lb.line_h, 600, false, TextAlign::Left,
-            "Apps", pal.text_primary, 0, h as i32,
-        );
-        let gap = 16u32;
-        let tile_w = (w.saturating_sub(96 + gap * 3)) / 4;
-        let tile_h = 134u32;
-        for (i, (label, icon_name)) in HOME_APPS.iter().enumerate() {
-            let col = (i % 4) as u32;
-            let row = (i / 4) as u32;
-            let x = 48 + col * (tile_w + gap);
-            let y = 376 + row * (tile_h + gap);
+        // Responsive Apps grid via AppRegistry + compute_home_layout (P1 07, P1 10)
+        let tiles = self.registry.home_tiles();
+        let lay = crate::registry::compute_home_layout(w, h, tiles.len());
+        if !lay.compact {
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 330, 300.0, lb.px, lb.line_h, 600, false, TextAlign::Left,
+                "Apps", pal.text_primary, 0, h as i32,
+            );
+        }
+        for (i, app_id) in tiles.iter().enumerate() {
+            let Some(&rect) = lay.tile_rects.get(i) else { continue };
+            if rect.y >= h { continue; }
             let focused = self.home_focus_idx == i + 1;
-            let rect = DirtyRect { x, y, w: tile_w, h: tile_h };
             self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
             let ic_tint = if focused { pal.focus_ring } else { pal.text_secondary };
-            self.fb.draw_icon(
-                &mut self.icon_cache,
-                icon_name,
-                (x + (tile_w - 36) / 2) as i32,
-                (y + 26) as i32,
-                36,
-                Some(ic_tint),
-            );
-            let tile_lbl_px = (lb.px * 1.12).min(28.0);
-            let _ = self.tt.draw_text_single_line(
-                &mut self.fb, (x + 8) as i32, (y + 76) as i32, (tile_w.saturating_sub(16)) as f32,
-                tile_lbl_px, tile_lbl_px * 1.25, 600, TextAlign::Center,
-                label, pal.text_primary, (y + 68) as i32, (y + tile_h - 6) as i32,
-            );
+            if lay.compact {
+                let _ = self.tt.draw_text_single_line(
+                    &mut self.fb, (rect.x + 12) as i32, (rect.y + 10) as i32,
+                    (rect.w.saturating_sub(24)) as f32, mt.px, mt.line_h, 600, TextAlign::Left,
+                    app_id.label(), pal.text_primary, rect.y as i32, (rect.y + rect.h) as i32,
+                );
+            } else {
+                self.fb.draw_icon(
+                    &mut self.icon_cache,
+                    app_id.icon(),
+                    (rect.x + (rect.w.saturating_sub(36)) / 2) as i32,
+                    (rect.y + 26) as i32,
+                    36,
+                    Some(ic_tint),
+                );
+                let tile_lbl_px = (lb.px * 1.12).min(28.0);
+                let _ = self.tt.draw_text_single_line(
+                    &mut self.fb, (rect.x + 8) as i32, (rect.y + 76) as i32,
+                    (rect.w.saturating_sub(16)) as f32,
+                    tile_lbl_px, tile_lbl_px * 1.25, 600, TextAlign::Center,
+                    app_id.label(), pal.text_primary, (rect.y + 68) as i32, (rect.y + rect.h.saturating_sub(6)) as i32,
+                );
+            }
         }
     }
 
@@ -3361,7 +3437,8 @@ impl StudyApp {
             let bg = if doc.night_invert { [18, 20, 19, 255] } else { pal.bg_canvas };
             self.fb.fill_rect(DirtyRect::full(w, h), bg);
             match self.slides.current_page_rgba(w, h) {
-                Ok((iw, ih, rgba)) => {
+                Ok(page_arc) => {
+                    let (iw, ih, rgba) = (page_arc.0, page_arc.1, &page_arc.2);
                     let eff_w = ((w as f32) * doc.zoom).round().max(1.0);
                     let eff_h = ((h as f32) * doc.zoom).round().max(1.0);
                     // Aspect-preserving target display box at current zoom
@@ -3874,6 +3951,51 @@ impl StudyApp {
         }
     }
 
+
+    fn render_help_modal(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        let bw = 620u32.min(w.saturating_sub(32));
+        let bh = 420u32.min(h.saturating_sub(32));
+        let bx = (w.saturating_sub(bw)) / 2;
+        let by = (h.saturating_sub(bh)) / 2;
+        let box_rect = DirtyRect { x: bx, y: by, w: bw, h: bh };
+        self.fb.fill_rounded_rect(box_rect, RADIUS_LG, pal.bg_elevated);
+        self.fb.stroke_rounded_rect_inset(box_rect, RADIUS_LG, 2.0, pal.focus_ring);
+        let lb = TypeMetrics::for_role(TypeRole::Label, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, (bx + 24) as i32, (by + 20) as i32, (bw.saturating_sub(48)) as f32,
+            lb.px, lb.line_h, 600, false, TextAlign::Left,
+            "Controls Help (Current Layout)", pal.text_primary, 0, h as i32,
+        );
+        let lines = [
+            "A (Right)  · Confirm / Open / Reveal",
+            "B (Bottom) · Back / Cancel",
+            "X (Top)    · Undo last reversible action",
+            "Y (Left)   · Actions menu / Shift (OSK)",
+            "SELECT     · Quick Controls",
+            "START      · Quick Switcher",
+            "FN         · Controls Help",
+            "L1/L2/R2/R1· Again / Hard / Good / Easy (or Slides jump)",
+            "R3         · Reset Zoom · Left Stick: Pan · Right Stick: Zoom",
+        ];
+        let mut y = by + 64;
+        for line in lines {
+            if y + 32 > by + bh.saturating_sub(36) { break; }
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, (bx + 24) as i32, y as i32, (bw.saturating_sub(48)) as f32,
+                mt.px, mt.line_h, 400, TextAlign::Left, line, pal.text_secondary, y as i32, (y + 32) as i32,
+            );
+            y += 32;
+        }
+        let _ = self.tt.draw_text_single_line(
+            &mut self.fb, (bx + 24) as i32, (by + bh - 34) as i32, (bw.saturating_sub(48)) as f32,
+            mt.px, mt.line_h, 600, TextAlign::Center, "B or FN to close", pal.focus_ring,
+            (by + bh - 38) as i32, (by + bh) as i32,
+        );
+    }
+
     fn render_overlay(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         let h = self.fb.height();
@@ -4243,6 +4365,7 @@ impl StudyApp {
                     ry += 66;
                 }
             }
+            Overlay::Help => self.render_help_modal(pal),
             Overlay::None => {}
         }
     }

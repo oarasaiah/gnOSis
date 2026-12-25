@@ -1665,3 +1665,69 @@ mod design_system_tests {
         assert_eq!(&fb.pixels()[cc_off..cc_off + 4], &bg, "circle stroke must not fill interior");
     }
 }
+
+/// Tracks dirty screen rectangles for partial presentation with automatic full-frame fallback (§06, P1 08).
+#[derive(Debug, Default, Clone)]
+pub struct DirtyRegionTracker {
+    regions: Vec<DirtyRect>,
+    full_dirty: bool,
+}
+
+impl DirtyRegionTracker {
+    pub fn new() -> Self {
+        Self {
+            regions: Vec::new(),
+            full_dirty: true,
+        }
+    }
+
+    pub fn mark_full(&mut self) {
+        self.full_dirty = true;
+        self.regions.clear();
+    }
+
+    pub fn mark_rect(&mut self, rect: DirtyRect) {
+        if self.full_dirty || rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        self.regions.push(rect);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.full_dirty || !self.regions.is_empty()
+    }
+
+    /// Consumes the pending dirty state, returning a single unioned `DirtyRect` or full frame
+    /// if the union exceeds 50% of screen area.
+    pub fn take_damage(&mut self, fb_w: u32, fb_h: u32) -> Option<DirtyRect> {
+        if !self.is_dirty() {
+            return None;
+        }
+        let full = DirtyRect { x: 0, y: 0, w: fb_w, h: fb_h };
+        if self.full_dirty || self.regions.is_empty() {
+            self.full_dirty = false;
+            self.regions.clear();
+            return Some(full);
+        }
+        let mut min_x = fb_w;
+        let mut min_y = fb_h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for r in self.regions.drain(..) {
+            min_x = min_x.min(r.x.min(fb_w));
+            min_y = min_y.min(r.y.min(fb_h));
+            max_x = max_x.max(r.x.saturating_add(r.w).min(fb_w));
+            max_y = max_y.max(r.y.saturating_add(r.h).min(fb_h));
+        }
+        if max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        if (w as u64) * (h as u64) * 2 >= (fb_w as u64) * (fb_h as u64) {
+            Some(full)
+        } else {
+            Some(DirtyRect { x: min_x, y: min_y, w, h })
+        }
+    }
+}

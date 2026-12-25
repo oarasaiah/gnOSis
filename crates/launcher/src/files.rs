@@ -122,11 +122,17 @@ impl FilesState {
                         || name.ends_with(".log")
                         || name.ends_with(".jsonl")
                         || name.ends_with(".ckpt")
-                        || name.ends_with(".json"))
+                        || name.ends_with(".json")
+                        || name.ends_with(".conf")
+                        || name == "secrets")
                 {
                     continue;
                 }
                 if !self.is_within_root(&path) {
+                    continue;
+                }
+                let sym_meta = std::fs::symlink_metadata(&path).ok();
+                if sym_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
                     continue;
                 }
                 let meta = ent.metadata().ok();
@@ -301,7 +307,11 @@ impl FilesState {
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if src.is_dir() {
+    let sm = std::fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if sm.file_type().is_symlink() {
+        return Err(format!("Refusing symlink during copy: {}", src.display()));
+    }
+    if sm.is_dir() {
         std::fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
         for ent in std::fs::read_dir(src).map_err(|e| format!("readdir: {e}"))? {
             let ent = ent.map_err(|e| format!("entry: {e}"))?;

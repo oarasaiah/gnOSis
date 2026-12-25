@@ -30,3 +30,10 @@
 | **T18** | OTA update manifest signature verification, private NAS distribution, atomic install, interrupted download/power-loss recovery, rollback preserving user data, and offline recovery. |
 | **T19** | Offline clock protection (simulated RTC loss, backward jump, DST/timezone, manual/NTP recovery) and abrupt power-loss durability verification on disposable collections. |
 | **T20** | Extended automated reliability suite (`>=10,000` synthetic reviews, leak/growth soak, large/media-heavy fixtures, SD I/O fault injection, post-optimization regression). |
+
+## 2026-12-24 Scope Addendum (Volunteer Alpha Plan — Q1–Q12)
+- **Authority**: Owner Alpha Engineering & Interaction Plan (`2026-12-24`, Revision 2, §01, §21). Preserves historical G0 requirements above verbatim.
+- **R22 / T18 (Superseded Distribution)**: Signed public GitHub Releases (`oarasaiah/gnOSis`) supersede private NAS distribution. Boot-confirmed slot activation, quarantine of failed candidates, and offline signed recovery remain mandatory.
+- **R15 / T17 (Split Core vs Optional Tailscale)**: Core Wi-Fi, connectivity, and power-profile qualification remain mandatory (`T17 core`). Tailscale peer transfers across LANs are an optional, default-off module (`T17 optional`) with zero idle daemon and no update dependency.
+- **Control Language (Q2–Q3)**: Default R36 Ultra X mapping uses right `A` (`0x131`) = Confirm, bottom `B` (`0x130`) = Back, top `X` (`0x133`) = Undo, left `Y` (`0x134`) = Actions, `Select` = Quick Controls, `Start` = Switcher, `Fn` = Help. A future Xbox-style preset is reserved without applying it.
+- **Standalone & Modularity (Q1, Q8–Q12)**: No normal workflow may require a phone. Optional modules stay quiet and unloaded when disabled. First friends' alpha prioritizes single-screen task switching, linked card-to-source jumps, and background audio; split-view is deferred pending physical panel legibility trials.

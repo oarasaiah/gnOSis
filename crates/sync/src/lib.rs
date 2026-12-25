@@ -70,10 +70,31 @@ impl SyncAccountConfig {
         out
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create sync config dir: {e}"))?;
+    /// Normalized origin string used to bind session credentials (P0 05).
+    pub fn normalized_origin(endpoint: Option<&str>) -> String {
+        endpoint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_ascii_lowercase())
+            .unwrap_or_else(|| "https://sync.ankiweb.net".to_string())
+    }
+
+    /// Changes the sync endpoint while enforcing strict origin isolation (P0 05):
+    /// if the origin changes, clears the saved `hkey` so credentials are never sent cross-origin.
+    /// Returns `true` if saved credentials were cleared due to origin change.
+    pub fn set_endpoint_with_origin_guard(&mut self, new_endpoint: Option<String>) -> bool {
+        let old_origin = Self::normalized_origin(self.endpoint.as_deref());
+        let new_origin = Self::normalized_origin(new_endpoint.as_deref());
+        self.endpoint = new_endpoint.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if old_origin != new_origin && !self.hkey.is_empty() {
+            self.hkey.clear();
+            self.last_sync_summary = "Sign in required for new endpoint".to_string();
+            return true;
         }
+        false
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
         let ep = self.endpoint.as_deref().unwrap_or("");
         let ts = self.last_sync_unix.unwrap_or(0);
         let body = format!(
@@ -84,15 +105,8 @@ impl SyncAccountConfig {
             ts,
             escape_json_str(&self.last_sync_summary),
         );
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &body).map_err(|e| format!("write sync config: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, path).map_err(|e| format!("rename sync config: {e}"))?;
-        Ok(())
+        ultrax_storage::write_atomic_durable_private(path, body.as_bytes())
+            .map_err(|e| format!("write private sync config: {e}"))
     }
 
     pub fn clear(path: &Path) {
@@ -121,21 +135,46 @@ pub enum FullSyncDirection {
     Upload,
 }
 
+/// Independent media synchronization outcome (P0 04, §08):
+/// never collapses errors or cancellations into a silent boolean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaSyncStatus {
+    Synced,
+    Skipped,
+    Cancelled,
+    Failed(String),
+}
+
+impl MediaSyncStatus {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, MediaSyncStatus::Synced | MediaSyncStatus::Skipped)
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            MediaSyncStatus::Synced => "Media synced".to_string(),
+            MediaSyncStatus::Skipped => "Media skipped".to_string(),
+            MediaSyncStatus::Cancelled => "Media sync cancelled — retry media".to_string(),
+            MediaSyncStatus::Failed(e) => format!("Media failed: {e}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOutcome {
     UpToDate {
         server_message: String,
-        media_synced: bool,
+        media_status: MediaSyncStatus,
     },
     NormalSynced {
         new_endpoint: Option<String>,
         server_message: String,
-        media_synced: bool,
+        media_status: MediaSyncStatus,
     },
     FullSynced {
         direction: FullSyncDirection,
         server_message: String,
-        media_synced: bool,
+        media_status: MediaSyncStatus,
     },
     /// Diverged collections: caller MUST ask the user explicitly to Download or Upload.
     ConflictNeedsChoice {
@@ -289,26 +328,34 @@ pub fn sync_with_saved_auth_progress(
     let req = ChangesRequired::try_from(resp.required).unwrap_or(ChangesRequired::NoChanges);
     let out = match req {
         ChangesRequired::NoChanges => {
-            let media_ok = if sync_media {
-                run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
+            let media_status = if !sync_media {
+                MediaSyncStatus::Skipped
             } else {
-                false
+                match run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress) {
+                    Ok(true) => MediaSyncStatus::Synced,
+                    Ok(false) => MediaSyncStatus::Cancelled,
+                    Err(e) => MediaSyncStatus::Failed(e),
+                }
             };
             Ok(SyncOutcome::UpToDate {
                 server_message: resp.server_message,
-                media_synced: media_ok,
+                media_status,
             })
         }
         ChangesRequired::NormalSync => {
-            let media_ok = if sync_media {
-                run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
+            let media_status = if !sync_media {
+                MediaSyncStatus::Skipped
             } else {
-                false
+                match run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress) {
+                    Ok(true) => MediaSyncStatus::Synced,
+                    Ok(false) => MediaSyncStatus::Cancelled,
+                    Err(e) => MediaSyncStatus::Failed(e),
+                }
             };
             Ok(SyncOutcome::NormalSynced {
                 new_endpoint: resp.new_endpoint,
                 server_message: resp.server_message,
-                media_synced: media_ok,
+                media_status,
             })
         }
         ChangesRequired::FullDownload => {
@@ -322,15 +369,19 @@ pub fn sync_with_saved_auth_progress(
                 .map_err(|e| format!("Full download failed: {e:?}"));
             match r {
                 Ok(()) => {
-                    let media_ok = if sync_media {
-                        run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
+                    let media_status = if !sync_media {
+                        MediaSyncStatus::Skipped
                     } else {
-                        false
+                        match run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress) {
+                            Ok(true) => MediaSyncStatus::Synced,
+                            Ok(false) => MediaSyncStatus::Cancelled,
+                            Err(e) => MediaSyncStatus::Failed(e),
+                        }
                     };
                     Ok(SyncOutcome::FullSynced {
                         direction: FullSyncDirection::Download,
                         server_message: resp.server_message,
-                        media_synced: media_ok,
+                        media_status,
                     })
                 }
                 Err(e) => Err(e),
@@ -347,15 +398,19 @@ pub fn sync_with_saved_auth_progress(
                 .map_err(|e| format!("Full upload failed: {e:?}"));
             match r {
                 Ok(()) => {
-                    let media_ok = if sync_media {
-                        run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress).unwrap_or(false)
+                    let media_status = if !sync_media {
+                        MediaSyncStatus::Skipped
                     } else {
-                        false
+                        match run_media_sync_blocking(&b, effective_auth, 600, cancel, &on_progress) {
+                            Ok(true) => MediaSyncStatus::Synced,
+                            Ok(false) => MediaSyncStatus::Cancelled,
+                            Err(e) => MediaSyncStatus::Failed(e),
+                        }
                     };
                     Ok(SyncOutcome::FullSynced {
                         direction: FullSyncDirection::Upload,
                         server_message: resp.server_message,
-                        media_synced: media_ok,
+                        media_status,
                     })
                 }
                 Err(e) => Err(e),
@@ -417,15 +472,19 @@ pub fn resolve_full_sync_progress(
         .map_err(|e| format!("Full sync ({direction:?}) failed: {e:?}"));
     let out = match res {
         Ok(()) => {
-            let media_ok = if sync_media {
-                run_media_sync_blocking(&b, auth, 600, cancel, &on_progress).unwrap_or(false)
+            let media_status = if !sync_media {
+                MediaSyncStatus::Skipped
             } else {
-                false
+                match run_media_sync_blocking(&b, auth, 600, cancel, &on_progress) {
+                    Ok(true) => MediaSyncStatus::Synced,
+                    Ok(false) => MediaSyncStatus::Cancelled,
+                    Err(e) => MediaSyncStatus::Failed(e),
+                }
             };
             Ok(SyncOutcome::FullSynced {
                 direction,
                 server_message: String::new(),
-                media_synced: media_ok,
+                media_status,
             })
         }
         Err(e) => Err(e),
@@ -723,5 +782,25 @@ mod tests {
         SyncAccountConfig::clear(&p);
         assert!(!SyncAccountConfig::load(&p).is_signed_in());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_change_clears_hkey_for_origin_isolation() {
+        let mut cfg = SyncAccountConfig {
+            username: "student@example.com".into(),
+            hkey: "sentinel_hkey_123".into(),
+            endpoint: None,
+            last_sync_unix: Some(1_770_000_000),
+            last_sync_summary: "Synced".into(),
+        };
+        assert!(cfg.is_signed_in());
+        let cleared = cfg.set_endpoint_with_origin_guard(Some("http://10.66.0.2:8080/".into()));
+        assert!(cleared);
+        assert!(!cfg.is_signed_in());
+        assert!(cfg.hkey.is_empty());
+        cfg.hkey = "local_hkey_456".into();
+        let cleared_same = cfg.set_endpoint_with_origin_guard(Some("http://10.66.0.2:8080".into()));
+        assert!(!cleared_same);
+        assert!(cfg.is_signed_in());
     }
 }

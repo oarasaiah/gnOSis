@@ -404,7 +404,8 @@ pub fn parse_iw_scan_output(raw: &str, connected_ssid: Option<&str>) -> Vec<Wifi
     out
 }
 
-const WIFI_CONF_PATH: &str = "/data/study/wifi_networks.conf";
+const WIFI_CONF_PATH: &str = "/data/secrets/wifi_networks.conf";
+const LEGACY_WIFI_CONF_PATH: &str = "/data/study/wifi_networks.conf";
 const WPA_HEADER: &str = "ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n\n";
 
 pub fn unblock_wifi_rfkill() {
@@ -638,6 +639,120 @@ fn start_wpa_and_wait_dhcp(target_ssid: Option<&str>) -> Result<String, String> 
     }
 }
 
+
+/// Explicit Wi-Fi connection state machine (§11).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WifiConnectionState {
+    Off,
+    Scanning,
+    Joining { ssid: String },
+    AddressAcquired,
+    LocalOnly,
+    SignInRequired { portal_url: Option<String> },
+    Online,
+    Failed(String),
+}
+
+#[allow(dead_code)]
+impl WifiConnectionState {
+    pub fn label(&self) -> String {
+        match self {
+            WifiConnectionState::Off => "Off".into(),
+            WifiConnectionState::Scanning => "Scanning...".into(),
+            WifiConnectionState::Joining { ssid } => format!("Joining {ssid}..."),
+            WifiConnectionState::AddressAcquired => "Address acquired".into(),
+            WifiConnectionState::LocalOnly => "Local only (no internet)".into(),
+            WifiConnectionState::SignInRequired { .. } => "Sign-in required (captive portal)".into(),
+            WifiConnectionState::Online => "Online".into(),
+            WifiConnectionState::Failed(e) => format!("Failed: {e}"),
+        }
+    }
+}
+
+/// Computes standard IEEE 802.11i WPA2-PSK (PBKDF2-HMAC-SHA1, 4096 iterations, 32 bytes hex)
+/// entirely in-process so passphrases never enter command-line arguments (P0 05).
+pub fn compute_wpa2_psk_hex(ssid: &str, passphrase: &str) -> String {
+    use std::num::NonZeroU32;
+    let mut out = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA1,
+        NonZeroU32::new(4096).unwrap(),
+        ssid.as_bytes(),
+        passphrase.as_bytes(),
+        &mut out,
+    );
+    hex::encode(out)
+}
+
+/// One-time safe migration of legacy `/data/study/wifi_networks.conf` into private `/data/secrets/`.
+pub fn migrate_legacy_wifi_conf() {
+    let legacy = Path::new(LEGACY_WIFI_CONF_PATH);
+    let target = Path::new(WIFI_CONF_PATH);
+    if legacy.exists() && !target.exists() {
+        if let Ok(raw) = std::fs::read(legacy) {
+            if ultrax_storage::write_atomic_durable_private(target, &raw).is_ok() {
+                let _ = std::fs::remove_file(legacy);
+            }
+        }
+    }
+}
+
+/// Removes a single saved Wi-Fi network from the private wpa_supplicant config (§11).
+#[allow(dead_code)]
+pub fn forget_wifi_network(ssid: &str) -> Result<String, String> {
+    migrate_legacy_wifi_conf();
+    let conf_path = Path::new(WIFI_CONF_PATH);
+    let Ok(existing) = std::fs::read_to_string(conf_path) else {
+        return Ok(format!("No saved network '{ssid}'"));
+    };
+    let mut kept = Vec::new();
+    let mut in_blk = false;
+    let mut cur_blk = String::new();
+    let mut removed = false;
+    let needle = format!("ssid=\"{ssid}\"");
+    for line in existing.lines() {
+        let t = line.trim();
+        if t.starts_with("network={") {
+            in_blk = true;
+            cur_blk.clear();
+            cur_blk.push_str(line);
+            cur_blk.push('\n');
+            continue;
+        }
+        if in_blk {
+            cur_blk.push_str(line);
+            cur_blk.push('\n');
+            if t == "}" {
+                in_blk = false;
+                if cur_blk.contains(&needle) {
+                    removed = true;
+                } else {
+                    kept.push(cur_blk.clone());
+                }
+            }
+        } else {
+            kept.push(format!("{line}\n"));
+        }
+    }
+    let updated: String = kept.concat();
+    ultrax_storage::write_atomic_durable_private(conf_path, updated.as_bytes())
+        .map_err(|e| format!("write private wifi conf: {e}"))?;
+    if removed {
+        Ok(format!("Forgot Wi-Fi '{ssid}'"))
+    } else {
+        Ok(format!("'{ssid}' was not saved"))
+    }
+}
+
+/// Removes all saved Wi-Fi networks (§11).
+#[allow(dead_code)]
+pub fn forget_all_wifi_networks() -> Result<String, String> {
+    let _ = std::fs::remove_file(WIFI_CONF_PATH);
+    let _ = std::fs::remove_file(LEGACY_WIFI_CONF_PATH);
+    Ok("Forgot all saved Wi-Fi networks".into())
+}
+
 pub fn reconnect_saved_wifi() -> Result<String, String> {
     if !Path::new(WIFI_CONF_PATH).exists() {
         return Err("No saved Wi-Fi networks".into());
@@ -655,42 +770,27 @@ pub fn connect_wifi_network(ssid: &str, passphrase: Option<&str>) -> Result<Stri
     }
     let existing = std::fs::read_to_string(conf_path).unwrap_or_default();
 
+    migrate_legacy_wifi_conf();
+    let existing = std::fs::read_to_string(conf_path).unwrap_or(existing);
+
     let updated = if let Some(pass) = passphrase {
         if pass.len() < 8 || pass.len() > 63 {
             return Err("WPA passphrase must be 8–63 characters".into());
         }
-        let out = Command::new("wpa_passphrase")
-            .arg(ssid)
-            .arg(pass)
-            .output()
-            .map_err(|e| format!("wpa_passphrase failed: {e}"))?;
-        if !out.status.success() {
-            return Err("wpa_passphrase rejected credentials".into());
-        }
-        let mut blk = String::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if !line.trim_start().starts_with("#psk=") {
-                blk.push_str(line);
-                blk.push('\n');
-            }
-        }
+        // Compute WPA2-PSK in pure Rust via PBKDF2-HMAC-SHA1 (4096 iterations) so the
+        // passphrase NEVER appears in process argv or /proc/<pid>/cmdline (P0 05).
+        let psk_hex = compute_wpa2_psk_hex(ssid, pass);
+        let blk = format!("network={{\n\tssid=\"{ssid}\"\n\tpsk={psk_hex}\n}}\n");
         upsert_wpa_network_block(&existing, ssid, &blk)
     } else if has_saved_wifi_network(ssid) {
-        // Reconnect using already-saved credentials without overwriting
         existing
     } else {
         let blk = format!("network={{\n\tssid=\"{ssid}\"\n\tkey_mgmt=NONE\n}}\n");
         upsert_wpa_network_block(&existing, ssid, &blk)
     };
 
-    let tmp = conf_path.with_extension("conf.tmp");
-    std::fs::write(&tmp, &updated).map_err(|e| format!("write wifi conf: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, conf_path).map_err(|e| format!("rename wifi conf: {e}"))?;
+    ultrax_storage::write_atomic_durable_private(conf_path, updated.as_bytes())
+        .map_err(|e| format!("write private wifi conf: {e}"))?;
 
     start_wpa_and_wait_dhcp(Some(ssid))
 }

@@ -5,6 +5,8 @@
 pub enum ThemeMode {
     Light,
     Dark,
+    PureLight,
+    TrueBlack,
 }
 
 impl ThemeMode {
@@ -12,13 +14,17 @@ impl ThemeMode {
         match self {
             ThemeMode::Light => "Warm Paper",
             ThemeMode::Dark => "Charcoal",
+            ThemeMode::PureLight => "Off-White",
+            ThemeMode::TrueBlack => "True Black",
         }
     }
 
     pub fn toggle(self) -> Self {
         match self {
             ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Dark => ThemeMode::PureLight,
+            ThemeMode::PureLight => ThemeMode::TrueBlack,
+            ThemeMode::TrueBlack => ThemeMode::Light,
         }
     }
 }
@@ -256,8 +262,32 @@ impl ThemePalette {
         let mut p = match mode {
             ThemeMode::Light => Self::light(),
             ThemeMode::Dark => Self::dark(),
+            ThemeMode::PureLight => {
+                let mut b = Self::light();
+                b.mode = ThemeMode::PureLight;
+                b.bg_canvas = [0xF7, 0xF7, 0xF7, 0xFF];
+                b.bg_surface = [0xFF, 0xFF, 0xFF, 0xFF];
+                b.bg_elevated = [0xEE, 0xEE, 0xEE, 0xFF];
+                b.bg_card = [0xFF, 0xFF, 0xFF, 0xFF];
+                b.text_primary = [0x11, 0x11, 0x11, 0xFF];
+                b
+            }
+            ThemeMode::TrueBlack => {
+                let mut b = Self::dark();
+                b.mode = ThemeMode::TrueBlack;
+                b.bg_canvas = [0x00, 0x00, 0x00, 0xFF];
+                b.bg_surface = [0x0D, 0x0D, 0x0D, 0xFF];
+                b.bg_elevated = [0x18, 0x18, 0x18, 0xFF];
+                b.bg_card = [0x08, 0x08, 0x08, 0xFF];
+                b.text_primary = [0xF2, 0xF2, 0xF2, 0xFF];
+                b
+            }
         };
-        let (ring, fill, solid, wash) = match (mode, accent) {
+        let accent_mode = match mode {
+            ThemeMode::Light | ThemeMode::PureLight => ThemeMode::Light,
+            ThemeMode::Dark | ThemeMode::TrueBlack => ThemeMode::Dark,
+        };
+        let (ring, fill, solid, wash) = match (accent_mode, accent) {
             (_, AccentColor::Sage) => return p,
             (ThemeMode::Light, AccentColor::Ocean) => (
                 hex_rgba(0x1E, 0x56, 0x8F, 0xFF),
@@ -331,6 +361,7 @@ impl ThemePalette {
                 hex_rgba(0xD8, 0xDD, 0xD8, 0xFF),
                 hex_rgba(0x3E, 0x43, 0x3E, 0xFF),
             ),
+            _ => unreachable!(),
         };
         p.focus_ring = ring;
         p.focus_fill = fill;

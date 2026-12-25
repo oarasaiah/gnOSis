@@ -3,6 +3,7 @@ mod app;
 mod deck_options;
 mod slides;
 mod osk;
+mod registry;
 mod files;
 mod sys_tools;
 mod youtube;
@@ -330,7 +331,7 @@ fn run_handheld(
     if app.motion_policy != ultrax_ui::theme::MotionPolicy::Off {
         for (pct, msg) in [(0.65f32, "Loading study library..."), (1.0f32, "Ready")] {
             let _ = app::show_animated_boot_splash(&col_dir, &mut presenter, pct, msg);
-            std::thread::sleep(std::time::Duration::from_millis(220));
+            // §06: no artificial splash delay once ready
         }
     }
     let _ = app.handle_action(app::AppAction::SwitchActivity(app::Activity::Home));
@@ -391,7 +392,8 @@ fn run_handheld(
                 StudyAction::Back => Some(app::AppAction::Back),
                 StudyAction::ToggleActions => Some(app::AppAction::ToggleActions),
                 StudyAction::ToggleSwitcher => Some(app::AppAction::ToggleSwitcher),
-                StudyAction::ToggleQuickControls | StudyAction::Help => Some(app::AppAction::ToggleQuickControls),
+                StudyAction::ToggleQuickControls => Some(app::AppAction::ToggleQuickControls),
+                StudyAction::Help => Some(app::AppAction::ToggleHelp),
                 StudyAction::ToggleTheme => Some(app::AppAction::ToggleTheme),
                 StudyAction::VolumeUp => Some(app::AppAction::AdjustVolume(5)),
                 StudyAction::VolumeDown => Some(app::AppAction::AdjustVolume(-5)),
@@ -428,6 +430,7 @@ fn run_handheld(
         if dirty {
             app.render_frame();
             presenter.present(&mut app.fb)?;
+            app.mark_frame_presented();
             if let Some(l) = &mut logger {
                 let _ = l.record(&ultrax_telemetry::sample_system_telemetry());
             }
