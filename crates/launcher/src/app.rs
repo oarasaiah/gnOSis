@@ -752,6 +752,7 @@ impl StudyApp {
     }
 
     /// Dynamic event-driven poll timeout in milliseconds (§06, P1 08).
+    #[allow(dead_code)]
     pub fn next_wake_timeout_ms(&self, sticks_active: bool) -> i32 {
         if sticks_active {
             33
@@ -1971,6 +1972,10 @@ impl StudyApp {
                 Overlay::Help => { self.overlay = Overlay::None; Ok("Closed help".into()) }
                 Overlay::Osk | Overlay::None => Ok("".into()),
             },
+            AppAction::ToggleSwitcher
+            | AppAction::ToggleQuickControls
+            | AppAction::ToggleActions
+            | AppAction::ToggleHelp => Ok("Modal active".into()),
             AppAction::Grade(_)
             | AppAction::Undo
             | AppAction::Flag(_)
