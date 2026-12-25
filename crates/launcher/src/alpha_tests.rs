@@ -155,3 +155,136 @@ fn coverage_grid_renders_home_and_help_across_all_9_resolutions_without_panic() 
     }
     dir.cleanup().unwrap();
 }
+
+#[test]
+fn home_every_tile_opens_its_real_interactive_module_and_all_icons_exist() {
+    let dir = SafeDisposableDir::create_unique("home_e2e_tiles").unwrap();
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(dir.path(), clock, 1024, 768).unwrap();
+
+    // Every AppId icon must exist in ultrax_ui::icons
+    for id in crate::registry::AppId::ALL {
+        assert!(
+            ultrax_ui::icons::icon_svg(id.icon()).is_some(),
+            "Missing icon '{}' for {:?}",
+            id.icon(),
+            id
+        );
+    }
+
+    let expected = [
+        Activity::DeckSelect,
+        Activity::Slides,
+        Activity::Media,
+        Activity::Notebooks,
+        Activity::Reader,
+        Activity::Inbox,
+        Activity::Files,
+        Activity::Settings,
+    ];
+    for (i, want_act) in expected.iter().enumerate() {
+        app.activity = Activity::Home;
+        app.home_focus_idx = i + 1;
+        app.toast = None;
+        let out = app.handle_action(AppAction::Confirm);
+        assert!(out.ok, "Tile {} failed: {}", i + 1, out.message);
+        assert_eq!(app.activity, *want_act, "Tile {} routed to wrong activity", i + 1);
+        assert!(
+            !app.toast.as_deref().unwrap_or("").contains("planned"),
+            "Tile {} showed planned stub toast!",
+            i + 1
+        );
+        app.render_frame();
+    }
+
+    // Toggle YouTube ON via Settings -> Apps, then verify it appears on Home!
+    app.activity = Activity::Settings;
+    app.settings_page = crate::app::SettingsPage::Apps;
+    app.settings_sub_idx = 7; // AppId::YouTube
+    app.handle_action(AppAction::Confirm);
+    assert!(app.registry.is_enabled(crate::registry::AppId::YouTube));
+    assert!(app.registry.home_tiles().contains(&crate::registry::AppId::YouTube));
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}
+
+#[test]
+fn notebooks_reader_media_and_inbox_work_end_to_end_in_study_app() {
+    let dir = SafeDisposableDir::create_unique("modules_e2e").unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Notebooks")).unwrap();
+    std::fs::create_dir_all(root.join("Notes")).unwrap();
+    std::fs::create_dir_all(root.join("Lectures")).unwrap();
+
+    // Seed real NotebookLM CSV, Quiz JSON, Markdown note, CSV table, and SRT lecture transcript
+    std::fs::write(
+        root.join("Notebooks/biochem.csv"),
+        "Front,Back,Explanation\nGlycolysis location,Cytosol,Occurs anaerobically\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Notes/schedule.csv"),
+        "Day,Topic\nMon,Genetics\nTue,Physiology\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Lectures/L01.srt"),
+        "1\n00:00:01,000 --> 00:00:04,000\nWelcome to Genetics.\n",
+    )
+    .unwrap();
+    let _ = crate::inbox::stage_into_inbox(root, "handout.pdf", "laptop", b"%PDF-1.4", 4096).unwrap();
+
+    let clock = Box::new(DeterministicClock::new(1_770_000_000, 100));
+    let mut app = StudyApp::open_with_size(root, clock, 1024, 768).unwrap();
+
+    // 1. Notebooks CSV interactive flashcard reveal & grade
+    app.activity = Activity::Home;
+    app.home_focus_idx = 4; // Notebooks
+    app.handle_action(AppAction::Confirm);
+    assert_eq!(app.activity, Activity::Notebooks);
+    assert_eq!(app.notebooks_lib.entries.len(), 1);
+    app.handle_action(AppAction::Confirm); // Open biochem.csv
+    assert!(app.notebooks_lib.active.is_some());
+    app.handle_action(AppAction::Confirm); // Reveal
+    app.handle_action(AppAction::Grade(StudyGrade::Easy)); // Got it
+    app.handle_action(AppAction::Back); // Close deck
+    assert!(app.notebooks_lib.active.is_none());
+
+    // 2. Reader CSV table viewer
+    app.activity = Activity::Home;
+    app.home_focus_idx = 5; // Reader
+    app.handle_action(AppAction::Confirm);
+    assert_eq!(app.activity, Activity::Reader);
+    assert_eq!(app.reader_lib.entries.len(), 1);
+    app.handle_action(AppAction::Confirm); // Open schedule.csv
+    assert!(app.reader_lib.active.is_some());
+    app.handle_action(AppAction::NavRight);
+    app.handle_action(AppAction::Confirm); // Expand cell
+    app.handle_action(AppAction::Back);
+
+    // 3. Media transcript viewer & 1.25x speed step
+    app.activity = Activity::Home;
+    app.home_focus_idx = 3; // Media
+    app.handle_action(AppAction::Confirm);
+    assert_eq!(app.activity, Activity::Media);
+    assert_eq!(app.media_lib.entries.len(), 1);
+    app.handle_action(AppAction::Confirm); // Open L01.srt
+    let spd = app.handle_action(AppAction::NavRight);
+    assert!(spd.message.contains("1.25"), "expected 1.25x speed, got {}", spd.message);
+    app.handle_action(AppAction::Back);
+
+    // 4. Inbox Receive session + accept staged PDF into Slides/
+    app.activity = Activity::Home;
+    app.home_focus_idx = 6; // Inbox
+    app.handle_action(AppAction::Confirm);
+    assert_eq!(app.activity, Activity::Inbox);
+    app.handle_action(AppAction::Confirm); // Start Receive session
+    assert!(app.inbox_ui.receive_session.is_some());
+    app.handle_action(AppAction::NavDown); // Select handout.pdf
+    app.handle_action(AppAction::Confirm); // Accept into Slides/
+    assert!(root.join("Slides/handout.pdf").exists());
+
+    let _ = app.close();
+    dir.cleanup().unwrap();
+}

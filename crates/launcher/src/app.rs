@@ -29,6 +29,10 @@ pub enum Activity {
     DeckSelect,
     DeckOptions,
     Slides,
+    Media,
+    Notebooks,
+    Reader,
+    Inbox,
     Files,
     YouTube,
     Stats,
@@ -44,6 +48,10 @@ impl Activity {
             Activity::DeckSelect => "Decks",
             Activity::DeckOptions => "Deck Options",
             Activity::Slides => "Slides",
+            Activity::Media => "Media",
+            Activity::Notebooks => "Notebooks",
+            Activity::Reader => "Reader",
+            Activity::Inbox => "Inbox",
             Activity::Files => "Files",
             Activity::YouTube => "YouTube",
             Activity::Stats => "Study stats",
@@ -64,6 +72,7 @@ pub enum SettingsPage {
     Storage,
     Battery,
     Clock,
+    Apps,
     System,
 }
 
@@ -79,6 +88,7 @@ impl SettingsPage {
             SettingsPage::Storage => "Storage",
             SettingsPage::Battery => "Battery & Power",
             SettingsPage::Clock => "Date, Time & Timezone",
+            SettingsPage::Apps => "Apps & Modules",
             SettingsPage::System => "System & Updates",
         }
     }
@@ -286,16 +296,7 @@ pub struct ActionOutcome {
     pub revealed: bool,
 }
 
-const HOME_APPS: &[(&str, &str)] = &[
-    ("Anki", "decks"),
-    ("Slides", "file"),
-    ("Lectures", "audio"),
-    ("NotebookLM", "book"),
-    ("YouTube", "play"),
-    ("Quizlet", "card"),
-    ("Files", "download"),
-    ("Settings", "settings"),
-];
+// Home tiles are driven dynamically by `AppRegistry` (crates/launcher/src/registry.rs).
 
 const FLAG_NAMES: &[&str] = &[
     "Red", "Orange", "Green", "Blue", "Pink", "Turquoise", "Purple",
@@ -331,6 +332,13 @@ pub struct StudyApp {
     pub collection_available: bool,
     pub collection_error: Option<String>,
     pub registry: crate::registry::AppRegistry,
+    pub media_lib: crate::study_modules_ui::MediaLibraryState,
+    pub notebooks_lib: crate::study_modules_ui::NotebooksLibraryState,
+    pub reader_lib: crate::study_modules_ui::ReaderLibraryState,
+    pub inbox_ui: crate::study_modules_ui::InboxUiState,
+    #[allow(dead_code)]
+    pub source_links: crate::source_links::SourceLinkIndex,
+    pub jump_stack: crate::source_links::JumpReturnStack,
     pub display_timeout_mins: u16,
     pub keep_screen_on_video: bool,
     pub clock_recovery_unix: i64,
@@ -459,6 +467,12 @@ impl StudyApp {
             collection_available: true,
             collection_error: None,
             registry: crate::registry::AppRegistry::from_config(saved.registry_cfg.clone()),
+            media_lib: crate::study_modules_ui::MediaLibraryState::new(col_dir.to_path_buf()),
+            notebooks_lib: crate::study_modules_ui::NotebooksLibraryState::new(col_dir.join("Notebooks")),
+            reader_lib: crate::study_modules_ui::ReaderLibraryState::new(col_dir.to_path_buf()),
+            inbox_ui: crate::study_modules_ui::InboxUiState::new(col_dir.to_path_buf()),
+            source_links: crate::source_links::SourceLinkIndex::load(&col_dir.join("source_links.json")),
+            jump_stack: crate::source_links::JumpReturnStack::default(),
             display_timeout_mins: saved.display_timeout_mins,
             keep_screen_on_video: saved.keep_screen_on_video,
             clock_recovery_unix: 1_770_000_000,
@@ -1485,6 +1499,32 @@ impl StudyApp {
                     };
                     Ok("Closed overlay".into())
                 } else {
+                    if self.activity == Activity::Slides && self.slides.open_doc.is_some() && !self.jump_stack.is_empty() {
+                        if let Some(frame) = self.jump_stack.pop() {
+                            self.slides.open_doc = None;
+                            self.transition_activity(Activity::AnkiReview);
+                            if frame.col_gen == self.col_gen {
+                                self.revealed = frame.was_revealed;
+                                self.scroll_y = frame.scroll_y;
+                                self.pending_grade_arm = self.revealed;
+                                self.grade_armed_frame = None;
+                            }
+                            return Ok("Returned to card from linked source".into());
+                        }
+                    }
+                    if self.activity == Activity::Media && self.media_lib.active.is_some() {
+                        self.media_lib.active = None;
+                        self.audio_player.stop();
+                        return Ok("Closed media player".into());
+                    }
+                    if self.activity == Activity::Notebooks && self.notebooks_lib.active.is_some() {
+                        self.notebooks_lib.active = None;
+                        return Ok("Closed notebook".into());
+                    }
+                    if self.activity == Activity::Reader && self.reader_lib.active.is_some() {
+                        self.reader_lib.active = None;
+                        return Ok("Closed document".into());
+                    }
                     if self.activity == Activity::Slides && self.slides.go_back_browser() {
                         Ok("Slides back".into())
                     } else if self.activity == Activity::Files && self.files.go_up() {
@@ -1508,7 +1548,7 @@ impl StudyApp {
                             Activity::AnkiReview => Activity::DeckSelect,
                             Activity::DeckOptions => self.deck_options_return,
                             Activity::DeckSelect | Activity::Slides | Activity::Files | Activity::Stats | Activity::Settings => Activity::Home,
-                            Activity::Home | Activity::YouTube => Activity::Home,
+                            Activity::Home | Activity::YouTube | Activity::Media | Activity::Notebooks | Activity::Reader | Activity::Inbox => Activity::Home,
                         };
                         self.transition_activity(next);
                         Ok(format!("View: {}", self.activity.label()))
@@ -1995,12 +2035,52 @@ impl StudyApp {
         match action {
             AppAction::NavUp => match self.activity {
                 Activity::Home => {
-                    if self.home_focus_idx >= 5 {
-                        self.home_focus_idx -= 4;
+                    let tiles = self.registry.home_tiles();
+                    let cols = crate::registry::compute_home_layout(self.fb.width(), self.fb.height(), tiles.len()).cols;
+                    if self.home_focus_idx > cols {
+                        self.home_focus_idx -= cols;
                     } else if self.home_focus_idx >= 1 {
                         self.home_focus_idx = 0;
                     }
                     Ok("Home focus up".into())
+                }
+                Activity::Media => {
+                    if let Some(a) = self.media_lib.active.as_mut() {
+                        a.cue_idx = a.cue_idx.saturating_sub(1);
+                    } else {
+                        self.media_lib.selected_idx = self.media_lib.selected_idx.saturating_sub(1);
+                    }
+                    Ok("Media up".into())
+                }
+                Activity::Notebooks => {
+                    match self.notebooks_lib.active.as_mut() {
+                        Some(crate::study_modules_ui::ActiveNotebook::Quiz { choice_idx, .. }) => {
+                            *choice_idx = choice_idx.saturating_sub(1);
+                        }
+                        None => {
+                            self.notebooks_lib.selected_idx = self.notebooks_lib.selected_idx.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                    Ok("Notebooks up".into())
+                }
+                Activity::Reader => {
+                    match self.reader_lib.active.as_mut() {
+                        Some(crate::study_modules_ui::ActiveReaderDoc::Text { scroll_line, .. }) => {
+                            *scroll_line = scroll_line.saturating_sub(3);
+                        }
+                        Some(crate::study_modules_ui::ActiveReaderDoc::Table { row_idx, .. }) => {
+                            *row_idx = row_idx.saturating_sub(1);
+                        }
+                        None => {
+                            self.reader_lib.selected_idx = self.reader_lib.selected_idx.saturating_sub(1);
+                        }
+                    }
+                    Ok("Reader up".into())
+                }
+                Activity::Inbox => {
+                    self.inbox_ui.selected_idx = self.inbox_ui.selected_idx.saturating_sub(1);
+                    Ok("Inbox up".into())
                 }
                 Activity::DeckSelect => {
                     self.selected_deck_idx = self.selected_deck_idx.saturating_sub(1);
@@ -2047,12 +2127,68 @@ impl StudyApp {
             },
             AppAction::NavDown => match self.activity {
                 Activity::Home => {
-                    if self.home_focus_idx == 0 {
+                    let tiles = self.registry.home_tiles();
+                    let cols = crate::registry::compute_home_layout(self.fb.width(), self.fb.height(), tiles.len()).cols;
+                    if self.home_focus_idx == 0 && !tiles.is_empty() {
                         self.home_focus_idx = 1;
-                    } else if self.home_focus_idx <= 4 {
-                        self.home_focus_idx += 4;
+                    } else if self.home_focus_idx >= 1 && self.home_focus_idx + cols <= tiles.len() {
+                        self.home_focus_idx += cols;
+                    } else if self.home_focus_idx >= 1 && self.home_focus_idx < tiles.len() {
+                        self.home_focus_idx = tiles.len();
                     }
                     Ok("Home focus down".into())
+                }
+                Activity::Media => {
+                    if let Some(a) = self.media_lib.active.as_mut() {
+                        if !a.transcript.cues.is_empty() {
+                            a.cue_idx = (a.cue_idx + 1).min(a.transcript.cues.len() - 1);
+                        }
+                    } else if !self.media_lib.entries.is_empty() {
+                        self.media_lib.selected_idx = (self.media_lib.selected_idx + 1).min(self.media_lib.entries.len() - 1);
+                    }
+                    Ok("Media down".into())
+                }
+                Activity::Notebooks => {
+                    match self.notebooks_lib.active.as_mut() {
+                        Some(crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, .. }) => {
+                            if let Some(item) = quiz.items.get(*item_idx) {
+                                if !item.choices.is_empty() {
+                                    *choice_idx = (*choice_idx + 1).min(item.choices.len() - 1);
+                                }
+                            }
+                        }
+                        None => {
+                            if !self.notebooks_lib.entries.is_empty() {
+                                self.notebooks_lib.selected_idx = (self.notebooks_lib.selected_idx + 1).min(self.notebooks_lib.entries.len() - 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok("Notebooks down".into())
+                }
+                Activity::Reader => {
+                    match self.reader_lib.active.as_mut() {
+                        Some(crate::study_modules_ui::ActiveReaderDoc::Text { lines, scroll_line, .. }) => {
+                            let max_l = lines.len().saturating_sub(1);
+                            *scroll_line = (*scroll_line + 3).min(max_l);
+                        }
+                        Some(crate::study_modules_ui::ActiveReaderDoc::Table { doc, row_idx, .. }) => {
+                            if !doc.rows.is_empty() {
+                                *row_idx = (*row_idx + 1).min(doc.rows.len() - 1);
+                            }
+                        }
+                        None => {
+                            if !self.reader_lib.entries.is_empty() {
+                                self.reader_lib.selected_idx = (self.reader_lib.selected_idx + 1).min(self.reader_lib.entries.len() - 1);
+                            }
+                        }
+                    }
+                    Ok("Reader down".into())
+                }
+                Activity::Inbox => {
+                    let max_idx = self.inbox_ui.staged.len(); // row 0 = Start/Stop Receive, rows 1..=len = staged items
+                    self.inbox_ui.selected_idx = (self.inbox_ui.selected_idx + 1).min(max_idx);
+                    Ok("Inbox down".into())
                 }
                 Activity::DeckSelect => {
                     let n = self.deck_rows.len().max(self.decks.len());
@@ -2076,7 +2212,7 @@ impl StudyApp {
                 }
                 Activity::Settings => {
                     if self.settings_page == SettingsPage::Root {
-                        self.settings_idx = (self.settings_idx + 1).min(6);
+                        self.settings_idx = (self.settings_idx + 1).min(7);
                     } else {
                         let max_idx = match self.settings_page {
                             SettingsPage::Display => 4,
@@ -2087,7 +2223,8 @@ impl StudyApp {
                             SettingsPage::Storage => 1,
                             SettingsPage::Battery => 1,
                             SettingsPage::System => if self.nerds_mode { 4 } else { 3 },
-                            SettingsPage::Root => 6,
+                            SettingsPage::Root => 7,
+                            SettingsPage::Apps => crate::registry::AppId::ALL.len().saturating_sub(1),
                             SettingsPage::Clock => 2,
                         };
                         self.settings_sub_idx = (self.settings_sub_idx + 1).min(max_idx);
@@ -2118,10 +2255,29 @@ impl StudyApp {
             },
             AppAction::NavLeft => match self.activity {
                 Activity::Home => {
-                    if self.home_focus_idx > 1 && self.home_focus_idx != 5 {
+                    let tiles = self.registry.home_tiles();
+                    let cols = crate::registry::compute_home_layout(self.fb.width(), self.fb.height(), tiles.len()).cols;
+                    if self.home_focus_idx >= 1 && ((self.home_focus_idx - 1) % cols) > 0 {
                         self.home_focus_idx -= 1;
                     }
                     Ok("Home left".into())
+                }
+                Activity::Media => {
+                    if self.media_lib.active.is_some() {
+                        let msg = self.media_lib.adjust_speed(-1);
+                        self.toast = Some(msg.clone());
+                        Ok(msg)
+                    } else {
+                        self.media_lib.tab = self.media_lib.tab.prev();
+                        self.media_lib.refresh();
+                        Ok(format!("Media: {}", self.media_lib.tab.label()))
+                    }
+                }
+                Activity::Reader => {
+                    if let Some(crate::study_modules_ui::ActiveReaderDoc::Table { col_idx, .. }) = self.reader_lib.active.as_mut() {
+                        *col_idx = col_idx.saturating_sub(1);
+                    }
+                    Ok("Reader left".into())
                 }
                 Activity::DeckSelect => {
                     if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
@@ -2199,10 +2355,34 @@ impl StudyApp {
             },
             AppAction::NavRight => match self.activity {
                 Activity::Home => {
-                    if (1..4).contains(&self.home_focus_idx) || (5..8).contains(&self.home_focus_idx) {
+                    let tiles = self.registry.home_tiles();
+                    let cols = crate::registry::compute_home_layout(self.fb.width(), self.fb.height(), tiles.len()).cols;
+                    if self.home_focus_idx >= 1
+                        && ((self.home_focus_idx - 1) % cols) + 1 < cols
+                        && self.home_focus_idx < tiles.len()
+                    {
                         self.home_focus_idx += 1;
                     }
                     Ok("Home right".into())
+                }
+                Activity::Media => {
+                    if self.media_lib.active.is_some() {
+                        let msg = self.media_lib.adjust_speed(1);
+                        self.toast = Some(msg.clone());
+                        Ok(msg)
+                    } else {
+                        self.media_lib.tab = self.media_lib.tab.next();
+                        self.media_lib.refresh();
+                        Ok(format!("Media: {}", self.media_lib.tab.label()))
+                    }
+                }
+                Activity::Reader => {
+                    if let Some(crate::study_modules_ui::ActiveReaderDoc::Table { doc, col_idx, .. }) = self.reader_lib.active.as_mut() {
+                        if !doc.headers.is_empty() {
+                            *col_idx = (*col_idx + 1).min(doc.headers.len() - 1);
+                        }
+                    }
+                    Ok("Reader right".into())
                 }
                 Activity::DeckSelect => {
                     if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
@@ -2272,8 +2452,8 @@ impl StudyApp {
                 _ => Ok("Right".into()),
             },
             AppAction::Confirm => match self.activity {
-                Activity::Home => match self.home_focus_idx {
-                    0 => {
+                Activity::Home => {
+                    if self.home_focus_idx == 0 {
                         if self.current_card.is_some() {
                             self.transition_activity(Activity::AnkiReview);
                             Ok("Continued in Anki".into())
@@ -2282,39 +2462,166 @@ impl StudyApp {
                             self.transition_activity(Activity::DeckSelect);
                             Ok("Opened Decks".into())
                         }
+                    } else {
+                        let tiles = self.registry.home_tiles();
+                        match tiles.get(self.home_focus_idx - 1).copied() {
+                            Some(crate::registry::AppId::Anki) => {
+                                self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
+                                self.transition_activity(Activity::DeckSelect);
+                                Ok("Opened Anki Decks".into())
+                            }
+                            Some(crate::registry::AppId::Slides) => {
+                                self.slides_return_activity = Activity::Slides;
+                                self.slides.refresh_entries();
+                                self.transition_activity(Activity::Slides);
+                                Ok("Opened Slides".into())
+                            }
+                            Some(crate::registry::AppId::Media) => {
+                                self.media_lib.refresh();
+                                self.transition_activity(Activity::Media);
+                                Ok("Opened Media".into())
+                            }
+                            Some(crate::registry::AppId::Notebooks) => {
+                                self.notebooks_lib.refresh();
+                                self.transition_activity(Activity::Notebooks);
+                                Ok("Opened Notebooks".into())
+                            }
+                            Some(crate::registry::AppId::Reader) => {
+                                self.reader_lib.refresh();
+                                self.transition_activity(Activity::Reader);
+                                Ok("Opened Reader".into())
+                            }
+                            Some(crate::registry::AppId::Inbox) => {
+                                self.inbox_ui.refresh();
+                                self.transition_activity(Activity::Inbox);
+                                Ok("Opened Inbox".into())
+                            }
+                            Some(crate::registry::AppId::Files) => {
+                                self.files.refresh();
+                                self.transition_activity(Activity::Files);
+                                Ok("Opened Files".into())
+                            }
+                            Some(crate::registry::AppId::YouTube) => {
+                                self.youtube.refresh_downloads();
+                                self.transition_activity(Activity::YouTube);
+                                Ok("Opened YouTube".into())
+                            }
+                            Some(crate::registry::AppId::Settings) => {
+                                self.settings_page = SettingsPage::Root;
+                                self.transition_activity(Activity::Settings);
+                                Ok("Opened Settings".into())
+                            }
+                            None => Ok("No app selected".into()),
+                        }
                     }
-                    1 => {
-                        self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
-                        self.transition_activity(Activity::DeckSelect);
-                        Ok("Opened Anki Decks".into())
+                }
+                Activity::Media => {
+                    if let Some(a) = self.media_lib.active.as_mut() {
+                        a.playing = !a.playing;
+                        if !a.playing {
+                            self.audio_player.stop();
+                        } else if a.entry.kind == "Audio" {
+                            if let (Some(par), Some(fnm)) = (a.entry.path.parent(), a.entry.path.file_name().and_then(|x| x.to_str())) { self.audio_player.play_files(par, vec![fnm.to_string()]); }
+                        }
+                        Ok(if a.playing { "Playing".into() } else { "Paused".into() })
+                    } else {
+                        let res = self.media_lib.open_selected();
+                        if let Ok(msg) = &res {
+                            if let Some(a) = &self.media_lib.active {
+                                if a.entry.kind == "Audio" {
+                                    if let (Some(par), Some(fnm)) = (a.entry.path.parent(), a.entry.path.file_name().and_then(|x| x.to_str())) { self.audio_player.play_files(par, vec![fnm.to_string()]); }
+                                }
+                            }
+                            self.toast = Some(msg.clone());
+                        }
+                        res
                     }
-                    2 => {
-                        self.slides_return_activity = Activity::Slides;
-                        self.slides.refresh_entries();
-                        self.transition_activity(Activity::Slides);
-                        Ok("Opened Slides".into())
+                }
+                Activity::Notebooks => {
+                    match self.notebooks_lib.active.as_mut() {
+                        Some(crate::study_modules_ui::ActiveNotebook::Flashcards { revealed, idx, cards, .. }) => {
+                            if !*revealed {
+                                *revealed = true;
+                                Ok("Revealed flashcard".into())
+                            } else {
+                                *idx = (*idx + 1) % cards.len().max(1);
+                                *revealed = false;
+                                Ok("Next flashcard".into())
+                            }
+                        }
+                        Some(crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, submitted, last_correct, state }) => {
+                            if !*submitted {
+                                if let Some(item) = quiz.items.get(*item_idx) {
+                                    if let Some(ch) = item.choices.get(*choice_idx) {
+                                        let ok = state.submit_answer(item, &[ch.id.clone()]);
+                                        *submitted = true;
+                                        *last_correct = Some(ok);
+                                        return Ok(if ok { "Correct!".into() } else { "Incorrect".into() });
+                                    }
+                                }
+                                Ok("No choice".into())
+                            } else {
+                                *item_idx = (*item_idx + 1) % quiz.items.len().max(1);
+                                *choice_idx = 0;
+                                *submitted = false;
+                                *last_correct = None;
+                                Ok("Next quiz item".into())
+                            }
+                        }
+                        None => {
+                            let res = self.notebooks_lib.open_selected();
+                            if let Err(e) = &res {
+                                self.toast = Some(e.clone());
+                            }
+                            res
+                        }
                     }
-                    5 => {
-                        self.youtube.refresh_downloads();
-                        self.transition_activity(Activity::YouTube);
-                        Ok("Opened YouTube".into())
+                }
+                Activity::Reader => {
+                    if let Some(crate::study_modules_ui::ActiveReaderDoc::Table { doc, row_idx, col_idx, .. }) = &self.reader_lib.active {
+                        let val = doc.rows.get(*row_idx).and_then(|r| r.get(*col_idx)).cloned().unwrap_or_default();
+                        self.toast = Some(val.clone());
+                        Ok(val)
+                    } else if self.reader_lib.active.is_some() {
+                        Ok("Reading".into())
+                    } else {
+                        let res = self.reader_lib.open_selected();
+                        if let Err(e) = &res {
+                            self.toast = Some(e.clone());
+                        }
+                        res
                     }
-                    7 => {
-                        self.files.refresh();
-                        self.transition_activity(Activity::Files);
-                        Ok("Opened Files".into())
+                }
+                Activity::Inbox => {
+                    if self.inbox_ui.selected_idx == 0 {
+                        if self.inbox_ui.receive_session.is_some() {
+                            self.inbox_ui.receive_session = None;
+                            self.toast = Some("Receive session stopped".into());
+                            Ok("Stopped receive".into())
+                        } else {
+                            let seed = self.effective_wall_secs().unsigned_abs() ^ (self.frame_gen.wrapping_mul(31));
+                            let msg = self.inbox_ui.start_receive(seed);
+                            self.toast = Some(msg.clone());
+                            Ok(msg)
+                        }
+                    } else if let Some(item) = self.inbox_ui.staged.get(self.inbox_ui.selected_idx - 1).cloned() {
+                        let res = crate::inbox::accept_staged_item(&self.col_dir, &item);
+                        match res {
+                            Ok(dest) => {
+                                self.inbox_ui.refresh();
+                                let msg = format!("Imported to {}", dest.file_name().and_then(|s| s.to_str()).unwrap_or("library"));
+                                self.toast = Some(msg.clone());
+                                Ok(msg)
+                            }
+                            Err(e) => {
+                                self.toast = Some(e.clone());
+                                Err(e)
+                            }
+                        }
+                    } else {
+                        Ok("Inbox empty".into())
                     }
-                    8 => {
-                        self.settings_page = SettingsPage::Root;
-                        self.transition_activity(Activity::Settings);
-                        Ok("Opened Settings".into())
-                    }
-                    idx => {
-                        let name = HOME_APPS.get(idx - 1).map(|(n, _)| *n).unwrap_or("App");
-                        self.toast = Some(format!("{name} — planned module"));
-                        Ok(format!("{name} planned"))
-                    }
-                },
+                }
                 Activity::DeckSelect => {
                     if let Some(row) = self.deck_rows.get(self.selected_deck_idx).cloned() {
                         if row.has_children {
@@ -2407,6 +2714,7 @@ impl StudyApp {
                                 self.record_battery_snapshot();
                                 SettingsPage::Battery
                             }
+                            6 => SettingsPage::Apps,
                             _ => SettingsPage::System,
                         };
                         Ok(format!("Opened {}", self.settings_page.title()))
@@ -2616,6 +2924,26 @@ impl StudyApp {
                         }
                     },
                     SettingsPage::Battery => Ok("Battery telemetry records automatically".into()),
+                    SettingsPage::Apps => {
+                        if let Some(&id) = crate::registry::AppId::ALL.get(self.settings_sub_idx) {
+                            match self.registry.toggle_app(id) {
+                                Ok(enabled) => {
+                                    let max_tiles = self.registry.home_tiles().len();
+                                    self.home_focus_idx = self.home_focus_idx.min(max_tiles);
+                                    self.save_settings();
+                                    let msg = format!("{}: {}", id.label(), if enabled { "Enabled" } else { "Disabled" });
+                                    self.toast = Some(msg.clone());
+                                    Ok(msg)
+                                }
+                                Err(e) => {
+                                    self.toast = Some(e.clone());
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            Ok("No app selected".into())
+                        }
+                    }
                     SettingsPage::Clock => match self.settings_sub_idx {
                         1 => {
                             self.timezone_idx = (self.timezone_idx + 1) % TIMEZONES.len();
@@ -2689,6 +3017,46 @@ impl StudyApp {
                     StudyGrade::Good => self.slides.jump_two_thirds(),
                     StudyGrade::Easy => self.slides.jump_last(),
                 }
+            }
+            AppAction::Grade(g) if self.activity == Activity::Media && self.overlay == Overlay::None => {
+                match g {
+                    StudyGrade::Again => {
+                        self.media_lib.tab = self.media_lib.tab.prev();
+                        self.media_lib.refresh();
+                        Ok(format!("Media: {}", self.media_lib.tab.label()))
+                    }
+                    StudyGrade::Easy => {
+                        self.media_lib.tab = self.media_lib.tab.next();
+                        self.media_lib.refresh();
+                        Ok(format!("Media: {}", self.media_lib.tab.label()))
+                    }
+                    _ => Ok("Use L1 / R1 to switch tabs".into()),
+                }
+            }
+            AppAction::Grade(g) if self.activity == Activity::Notebooks && self.overlay == Overlay::None => {
+                if let Some(crate::study_modules_ui::ActiveNotebook::Flashcards { cards, idx, revealed, got_it, missed, .. }) = self.notebooks_lib.active.as_mut() {
+                    if *revealed {
+                        match g {
+                            StudyGrade::Again => { *missed += 1; }
+                            StudyGrade::Easy | StudyGrade::Good => { *got_it += 1; }
+                            _ => return Ok("Use L1 (Missed) or R1 (Got it)".into()),
+                        }
+                        *idx = (*idx + 1) % cards.len().max(1);
+                        *revealed = false;
+                        return Ok("Graded notebook card".into());
+                    }
+                }
+                Ok("Reveal card first".into())
+            }
+            AppAction::Grade(g) if self.activity == Activity::Reader && self.overlay == Overlay::None => {
+                if let Some(crate::study_modules_ui::ActiveReaderDoc::Text { lines, scroll_line, .. }) = self.reader_lib.active.as_mut() {
+                    match g {
+                        StudyGrade::Again => *scroll_line = scroll_line.saturating_sub(14),
+                        StudyGrade::Easy => *scroll_line = (*scroll_line + 14).min(lines.len().saturating_sub(1)),
+                        _ => {}
+                    }
+                }
+                Ok("Reader page".into())
             }
             AppAction::Grade(g) if self.activity == Activity::YouTube && self.overlay == Overlay::None => {
                 match g {
@@ -2988,6 +3356,10 @@ impl StudyApp {
                 }
             }
             Activity::Slides => self.render_slides(&pal),
+            Activity::Media => self.render_media(&pal),
+            Activity::Notebooks => self.render_notebooks(&pal),
+            Activity::Reader => self.render_reader(&pal),
+            Activity::Inbox => self.render_inbox(&pal),
             Activity::Files => self.render_files(&pal),
             Activity::YouTube => self.render_youtube(&pal),
             Activity::AnkiReview => self.render_anki_review(&pal),
@@ -3626,6 +3998,331 @@ impl StudyApp {
     }
 
 
+
+    fn render_media(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 52, (w.saturating_sub(96)) as f32, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Left,
+            "Media & Lectures", pal.text_primary, 0, 118,
+        );
+
+        // 4 Tabs
+        let tabs = crate::study_modules_ui::MediaTab::ALL;
+        let tab_w = (w.saturating_sub(96) / 4).max(80);
+        for (i, t) in tabs.iter().enumerate() {
+            let active = *t == self.media_lib.tab;
+            let rect = DirtyRect { x: 48 + (i as u32) * tab_w, y: 112, w: tab_w.saturating_sub(8), h: 42 };
+            self.draw_focus_box(rect, RADIUS_MD, active, pal.bg_surface, pal);
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, (rect.x + 8) as i32, (rect.y + 10) as i32, (rect.w.saturating_sub(16)) as f32,
+                mt.px, mt.line_h, if active { 600 } else { 400 }, TextAlign::Center,
+                t.label(), if active { pal.focus_ring } else { pal.text_secondary }, rect.y as i32, (rect.y + rect.h) as i32,
+            );
+        }
+
+        if let Some(a) = self.media_lib.active.clone() {
+            let panel = DirtyRect { x: 48, y: 170, w: w.saturating_sub(96), h: h.saturating_sub(240) };
+            self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_surface);
+            self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+            let hdr = format!("{} · {} · {:.2}x", a.entry.title, if a.playing { "Playing" } else { "Paused" }, a.speed);
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, 68, 188, (panel.w.saturating_sub(40)) as f32, rw.px, rw.line_h, 600, TextAlign::Left,
+                &hdr, pal.text_primary, 180, 232,
+            );
+            if a.transcript.cues.is_empty() {
+                let _ = self.tt.draw_text_styled(
+                    &mut self.fb, 68, 250, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 400, false, TextAlign::Left,
+                    "No .srt / .vtt / .json transcript alongside this file. Place a matching filename.srt or .json to view synchronized captions.",
+                    pal.text_secondary, 240, (h.saturating_sub(80)) as i32,
+                );
+            } else {
+                let start = a.cue_idx.saturating_sub(2);
+                let mut y = 242u32;
+                for (ci, cue) in a.transcript.cues.iter().enumerate().skip(start).take(7) {
+                    if y + 48 > h.saturating_sub(74) { break; }
+                    let focused = ci == a.cue_idx;
+                    let r = DirtyRect { x: 64, y, w: panel.w.saturating_sub(32), h: 46 };
+                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_canvas, pal);
+                    let secs = cue.start_ms / 1000;
+                    let line = format!("{:02}:{:02}  {}", secs / 60, secs % 60, cue.text);
+                    let _ = self.tt.draw_text_single_line(
+                        &mut self.fb, 78, (y + 11) as i32, (r.w.saturating_sub(28)) as f32,
+                        mt.px, mt.line_h, if focused { 600 } else { 400 }, TextAlign::Left,
+                        &line, pal.text_primary, y as i32, (y + 46) as i32,
+                    );
+                    y += 50;
+                }
+            }
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32,
+                mt.px, mt.line_h, 400, TextAlign::Center,
+                "A Play/Pause · Left/Right Speed (1.25x step) · Up/Down Cues · B Back",
+                pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32,
+            );
+            return;
+        }
+
+        if self.media_lib.entries.is_empty() {
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 210, (w.saturating_sub(96)) as f32, rw.px, rw.line_h, 400, false, TextAlign::Left,
+                "No media found yet. Place audio, video, or .srt/.json transcripts in /data/study/Lectures or /data/study/Media (or send via Inbox -> Receive).",
+                pal.text_secondary, 190, (h.saturating_sub(80)) as i32,
+            );
+        } else {
+            let mut y = 172u32;
+            let entries = self.media_lib.entries.clone();
+            for (i, ent) in entries.iter().enumerate().take(8) {
+                if y + 60 > h.saturating_sub(64) { break; }
+                let focused = i == self.media_lib.selected_idx;
+                let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 58 };
+                self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                let ic = if ent.kind == "Video" { "play" } else if ent.kind == "Transcript" { "captions" } else { "audio" };
+                self.fb.draw_icon(&mut self.icon_cache, ic, 66, (y + 17) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                let meta = format!("{}{}", ent.kind, if ent.transcript_path.is_some() { " + CC" } else { "" });
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 104, (y + 16) as i32, (rect.w.saturating_sub(210)) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &ent.title, pal.text_primary, y as i32, (y + 58) as i32);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (w.saturating_sub(180)) as i32, (y + 18) as i32, 120.0, mt.px, mt.line_h, 400, TextAlign::Right, &meta, pal.text_secondary, y as i32, (y + 58) as i32);
+                y += 64;
+            }
+        }
+        let _ = self.tt.draw_text_single_line(
+            &mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32,
+            mt.px, mt.line_h, 400, TextAlign::Center,
+            "L1/R1 Switch Tab · A Open · B Home · FN Help",
+            pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32,
+        );
+    }
+
+    fn render_notebooks(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 52, (w.saturating_sub(96)) as f32, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Left,
+            "Notebooks & Quizzes", pal.text_primary, 0, 118,
+        );
+
+        if let Some(active) = self.notebooks_lib.active.clone() {
+            let panel = DirtyRect { x: 48, y: 126, w: w.saturating_sub(96), h: h.saturating_sub(196) };
+            self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_surface);
+            self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+            match active {
+                crate::study_modules_ui::ActiveNotebook::Flashcards { title, cards, idx, revealed, got_it, missed } => {
+                    let hdr = format!("{title} · Card {}/{} · Got it: {got_it} · Missed: {missed}", idx + 1, cards.len());
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 68, 146, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &hdr, pal.focus_ring, 140, 182);
+                    if let Some(c) = cards.get(idx) {
+                        let _ = self.tt.draw_text_styled(&mut self.fb, 68, 196, (panel.w.saturating_sub(40)) as f32, rw.px, rw.line_h, 600, false, TextAlign::Left, &c.front, pal.text_primary, 190, 340);
+                        if revealed {
+                            let ans = match &c.explanation {
+                                Some(ex) => format!("{}
+
+Note: {ex}", c.back),
+                                None => c.back.clone(),
+                            };
+                            let _ = self.tt.draw_text_styled(&mut self.fb, 68, 356, (panel.w.saturating_sub(40)) as f32, rw.px * 0.92, rw.line_h, 400, false, TextAlign::Left, &ans, pal.text_secondary, 348, (h.saturating_sub(80)) as i32);
+                        }
+                    }
+                    let hint = if revealed { "L1 Missed · R1 Got it · A Next · B Back" } else { "A Reveal Answer · B Back" };
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, hint, pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+                }
+                crate::study_modules_ui::ActiveNotebook::Quiz { quiz, item_idx, choice_idx, submitted, last_correct, state } => {
+                    let hdr = format!("{} · Q{}/{} · Missed: {}", quiz.title, item_idx + 1, quiz.items.len(), state.missed_ids.len());
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 68, 146, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &hdr, pal.focus_ring, 140, 182);
+                    if let Some(item) = quiz.items.get(item_idx) {
+                        let _ = self.tt.draw_text_styled(&mut self.fb, 68, 190, (panel.w.saturating_sub(40)) as f32, rw.px, rw.line_h, 600, false, TextAlign::Left, &item.prompt, pal.text_primary, 186, 290);
+                        let mut y = 296u32;
+                        for (ci, ch) in item.choices.iter().enumerate() {
+                            if y + 50 > h.saturating_sub(110) { break; }
+                            let focused = ci == choice_idx;
+                            let r = DirtyRect { x: 68, y, w: panel.w.saturating_sub(40), h: 48 };
+                            self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_canvas, pal);
+                            let _ = self.tt.draw_text_single_line(&mut self.fb, 84, (y + 12) as i32, (r.w.saturating_sub(32)) as f32, mt.px, mt.line_h, 500, TextAlign::Left, &ch.text, pal.text_primary, y as i32, (y + 48) as i32);
+                            y += 54;
+                        }
+                        if submitted {
+                            let res_txt = format!(
+                                "{}  {}",
+                                if last_correct == Some(true) { "Correct!" } else { "Incorrect." },
+                                item.explanation.as_deref().unwrap_or("")
+                            );
+                            let col = if last_correct == Some(true) { pal.status_ok } else { pal.anki_learn };
+                            let _ = self.tt.draw_text_single_line(&mut self.fb, 68, (h.saturating_sub(106)) as i32, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &res_txt, col, (h.saturating_sub(112)) as i32, (h.saturating_sub(72)) as i32);
+                        }
+                    }
+                    let hint = if submitted { "A Next Question · B Back" } else { "Up/Down Choose · A Submit · B Back" };
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, hint, pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+                }
+            }
+            return;
+        }
+
+        if self.notebooks_lib.entries.is_empty() {
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 160, (w.saturating_sub(96)) as f32, rw.px, rw.line_h, 400, false, TextAlign::Left,
+                "No offline notebooks yet. Export NotebookLM or Quizlet flashcards as .csv/.tsv or quizzes as .json into /data/study/Notebooks (or send via Inbox -> Receive).",
+                pal.text_secondary, 150, (h.saturating_sub(80)) as i32,
+            );
+        } else {
+            let mut y = 136u32;
+            let entries = self.notebooks_lib.entries.clone();
+            for (i, ent) in entries.iter().enumerate().take(8) {
+                if y + 60 > h.saturating_sub(64) { break; }
+                let focused = i == self.notebooks_lib.selected_idx;
+                let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 58 };
+                self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                let ic = if ent.kind == "Quiz" { "check" } else { "book" };
+                self.fb.draw_icon(&mut self.icon_cache, ic, 66, (y + 17) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 104, (y + 16) as i32, (rect.w.saturating_sub(200)) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &ent.title, pal.text_primary, y as i32, (y + 58) as i32);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (w.saturating_sub(180)) as i32, (y + 18) as i32, 120.0, mt.px, mt.line_h, 400, TextAlign::Right, ent.kind, pal.text_secondary, y as i32, (y + 58) as i32);
+                y += 64;
+            }
+        }
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, "A Open · B Home · FN Help", pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+    }
+
+    fn render_reader(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 52, (w.saturating_sub(96)) as f32, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Left,
+            "Reader & Tables", pal.text_primary, 0, 118,
+        );
+
+        if let Some(active) = self.reader_lib.active.clone() {
+            let panel = DirtyRect { x: 48, y: 126, w: w.saturating_sub(96), h: h.saturating_sub(196) };
+            self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_surface);
+            self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
+            match active {
+                crate::study_modules_ui::ActiveReaderDoc::Text { title, lines, scroll_line } => {
+                    let hdr = format!("{title} · Line {}/{}", scroll_line + 1, lines.len().max(1));
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 68, 144, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &hdr, pal.focus_ring, 138, 178);
+                    let mut y = 186u32;
+                    for line in lines.iter().skip(scroll_line).take(16) {
+                        if y + 30 > h.saturating_sub(78) { break; }
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, 68, y as i32, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 400, TextAlign::Left, line, pal.text_primary, y as i32, (y + 30) as i32);
+                        y += 30;
+                    }
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, "Up/Down Scroll · L1/R1 Page · B Back", pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+                }
+                crate::study_modules_ui::ActiveReaderDoc::Table { title, doc, row_idx, col_idx } => {
+                    let hdr = format!("{title} · Row {}/{} Col {}/{}", row_idx + 1, doc.rows.len().max(1), col_idx + 1, doc.headers.len().max(1));
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 68, 144, (panel.w.saturating_sub(40)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, &hdr, pal.focus_ring, 138, 178);
+                    let cols_vis = doc.headers.len().clamp(1, 4);
+                    let col_w = (panel.w.saturating_sub(40) / cols_vis as u32).max(80);
+                    for (ci, htxt) in doc.headers.iter().take(cols_vis).enumerate() {
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, (68 + (ci as u32) * col_w) as i32, 188, (col_w.saturating_sub(8)) as f32, mt.px, mt.line_h, 600, TextAlign::Left, htxt, pal.text_primary, 184, 218);
+                    }
+                    let start_r = row_idx.saturating_sub(3);
+                    let mut y = 226u32;
+                    for (ri, row) in doc.rows.iter().enumerate().skip(start_r).take(9) {
+                        if y + 36 > h.saturating_sub(80) { break; }
+                        for (ci, cell) in row.iter().take(cols_vis).enumerate() {
+                            let focused = ri == row_idx && ci == col_idx;
+                            let r = DirtyRect { x: 64 + (ci as u32) * col_w, y, w: col_w.saturating_sub(6), h: 34 };
+                            if focused {
+                                self.draw_focus_box(r, RADIUS_MD, true, pal.bg_canvas, pal);
+                            }
+                            let _ = self.tt.draw_text_single_line(&mut self.fb, (r.x + 6) as i32, (y + 6) as i32, (r.w.saturating_sub(12)) as f32, mt.px, mt.line_h, 400, TextAlign::Left, cell, pal.text_primary, y as i32, (y + 34) as i32);
+                        }
+                        y += 38;
+                    }
+                    let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, "D-Pad Move Cell · A Expand Cell · B Back", pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+                }
+            }
+            return;
+        }
+
+        if self.reader_lib.entries.is_empty() {
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 160, (w.saturating_sub(96)) as f32, rw.px, rw.line_h, 400, false, TextAlign::Left,
+                "No documents yet. Place .md, .txt, .csv, or .tsv files in /data/study/Books or /data/study/Notes (or send via Inbox -> Receive).",
+                pal.text_secondary, 150, (h.saturating_sub(80)) as i32,
+            );
+        } else {
+            let mut y = 136u32;
+            let entries = self.reader_lib.entries.clone();
+            for (i, ent) in entries.iter().enumerate().take(8) {
+                if y + 60 > h.saturating_sub(64) { break; }
+                let focused = i == self.reader_lib.selected_idx;
+                let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 58 };
+                self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_surface, pal);
+                let ic = if ent.kind == "Table" { "grid" } else { "bookmark" };
+                self.fb.draw_icon(&mut self.icon_cache, ic, 66, (y + 17) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 104, (y + 16) as i32, (rect.w.saturating_sub(200)) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &ent.title, pal.text_primary, y as i32, (y + 58) as i32);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (w.saturating_sub(180)) as i32, (y + 18) as i32, 120.0, mt.px, mt.line_h, 400, TextAlign::Right, ent.kind, pal.text_secondary, y as i32, (y + 58) as i32);
+                y += 64;
+            }
+        }
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, "A Open · B Home · FN Help", pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+    }
+
+    fn render_inbox(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        self.draw_top_status_strip(pal);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, self.text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, self.text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, self.text_scale);
+
+        let _ = self.tt.draw_text_styled(
+            &mut self.fb, 48, 52, (w.saturating_sub(96)) as f32, hd.px * 0.9, hd.line_h, 600, false, TextAlign::Left,
+            "Inbox & Receive", pal.text_primary, 0, 118,
+        );
+
+        // Row 0: Receive Session control
+        let rx_rect = DirtyRect { x: 48, y: 128, w: w.saturating_sub(96), h: 74 };
+        self.draw_focus_box(rx_rect, RADIUS_MD, self.inbox_ui.selected_idx == 0, pal.bg_surface, pal);
+        self.fb.draw_icon(&mut self.icon_cache, "download", 66, 153, 24, Some(pal.focus_ring));
+        let (rx_title, rx_sub) = if let Some(sess) = &self.inbox_ui.receive_session {
+            (
+                format!("Receive Active · Pairing Code: {}", sess.pairing_code),
+                format!("Send to {} (A to Stop · auto-closes in 2m)", sess.bind_addr),
+            )
+        } else {
+            (
+                "Start Local Receive Session (2 min)".to_string(),
+                "Generate a 6-digit pairing code to receive files into Inbox".to_string(),
+            )
+        };
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 104, 138, (rx_rect.w.saturating_sub(70)) as f32, rw.px * 0.9, rw.line_h, 600, TextAlign::Left, &rx_title, pal.text_primary, 132, 168);
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 104, 168, (rx_rect.w.saturating_sub(70)) as f32, mt.px, mt.line_h, 400, TextAlign::Left, &rx_sub, pal.text_secondary, 164, 198);
+
+        if self.inbox_ui.staged.is_empty() {
+            let _ = self.tt.draw_text_styled(
+                &mut self.fb, 48, 224, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, false, TextAlign::Left,
+                "No pending imports in Inbox. Files placed in /data/study/Inbox or received over Wi-Fi/USB appear here for review before importing.",
+                pal.text_secondary, 220, (h.saturating_sub(80)) as i32,
+            );
+        } else {
+            let mut y = 216u32;
+            let staged = self.inbox_ui.staged.clone();
+            for (i, item) in staged.iter().enumerate().take(7) {
+                if y + 58 > h.saturating_sub(64) { break; }
+                let focused = self.inbox_ui.selected_idx == i + 1;
+                let r = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 56 };
+                self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_surface, pal);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, 66, (y + 14) as i32, (r.w.saturating_sub(260)) as f32, rw.px * 0.88, rw.line_h, 500, TextAlign::Left, &item.file_name, pal.text_primary, y as i32, (y + 56) as i32);
+                let _ = self.tt.draw_text_single_line(&mut self.fb, (w.saturating_sub(240)) as i32, (y + 16) as i32, 180.0, mt.px, mt.line_h, 400, TextAlign::Right, item.route.label(), pal.focus_ring, y as i32, (y + 56) as i32);
+                y += 62;
+            }
+        }
+        let _ = self.tt.draw_text_single_line(&mut self.fb, 48, (h.saturating_sub(44)) as i32, (w.saturating_sub(96)) as f32, mt.px, mt.line_h, 400, TextAlign::Center, "A Accept / Toggle Receive · B Home · FN Help", pal.text_secondary, (h.saturating_sub(50)) as i32, h as i32);
+    }
+
     fn render_youtube(&mut self, pal: &ThemePalette) {
         let w = self.fb.width();
         let h = self.fb.height();
@@ -3663,7 +4360,7 @@ impl StudyApp {
                     let focused = i == self.youtube.selected_idx;
                     let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 72 };
                     self.draw_focus_box(rect, RADIUS_MD, focused, pal.bg_canvas, pal);
-                    self.fb.draw_icon(&mut self.icon_cache, "youtube", 68, (y + 24) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    self.fb.draw_icon(&mut self.icon_cache, "play", 68, (y + 24) as i32, 24, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
                     let _ = self.tt.draw_text_single_line(&mut self.fb, 108, (y + 20) as i32, (w - 280) as f32, rw.px * 0.9, rw.line_h, 500, TextAlign::Left, &vid.title, pal.text_primary, y as i32, (y + 72) as i32);
                     let sz = crate::sys_tools::format_bytes(vid.size_bytes);
                     let _ = self.tt.draw_text_single_line(&mut self.fb, (w - 180) as i32, (y + 22) as i32, 120.0, mt.px * 0.9, mt.line_h, 400, TextAlign::Right, &sz, pal.text_secondary, y as i32, (y + 72) as i32);
@@ -3707,7 +4404,8 @@ impl StudyApp {
                     (5, "battery", "Battery & Power", self.last_telemetry.battery_capacity_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "Health >".into())),
                 ],
                 &[
-                    (6, "settings", "System & Updates", if self.nerds_mode { "Nerds ON >".into() } else { "gnOSis >".into() }),
+                    (6, "grid", "Apps & Modules", format!("{} enabled >", self.registry.home_tiles().len())),
+                    (7, "settings", "System & Updates", if self.nerds_mode { "Nerds ON >".into() } else { "gnOSis >".into() }),
                 ],
             ];
             let mut gy = 132u32;
@@ -3899,6 +4597,18 @@ impl StudyApp {
                     rows.push(("stats", "Diagnostics & Hardware Monitor".into(), "PSS / CPU / mW >".into()));
                 }
                 rows.push(("download", "Software updates".into(), "Slot A (OTA dev)".into()));
+            }
+            SettingsPage::Apps => {
+                for id in crate::registry::AppId::ALL {
+                    let st = if id.is_system_core() {
+                        "Core (Always On)".to_string()
+                    } else if self.registry.is_enabled(id) {
+                        "Enabled".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    };
+                    rows.push((id.icon(), id.label().to_string(), st));
+                }
             }
             SettingsPage::Root => {}
         }

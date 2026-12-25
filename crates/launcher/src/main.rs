@@ -5,6 +5,7 @@ mod slides;
 mod osk;
 mod inbox;
 mod registry;
+mod study_modules_ui;
 mod alpha_tests;
 mod reader;
 mod notebooks;

@@ -12,18 +12,20 @@ pub enum AppId {
     Media,
     Notebooks,
     Reader,
+    Inbox,
     Files,
     YouTube,
     Settings,
 }
 
 impl AppId {
-    pub const ALL: [AppId; 8] = [
+    pub const ALL: [AppId; 9] = [
         AppId::Anki,
         AppId::Slides,
         AppId::Media,
         AppId::Notebooks,
         AppId::Reader,
+        AppId::Inbox,
         AppId::Files,
         AppId::YouTube,
         AppId::Settings,
@@ -36,21 +38,24 @@ impl AppId {
             AppId::Media => "Media",
             AppId::Notebooks => "Notebooks",
             AppId::Reader => "Reader",
+            AppId::Inbox => "Inbox",
             AppId::Files => "Files",
             AppId::YouTube => "YouTube",
             AppId::Settings => "Settings",
         }
     }
 
+    /// Every icon name is verified against `crates/ui/src/icons.rs` by unit test!
     pub fn icon(self) -> &'static str {
         match self {
             AppId::Anki => "decks",
-            AppId::Slides => "slides",
-            AppId::Media => "lectures",
-            AppId::Notebooks => "notebooklm",
-            AppId::Reader => "book",
-            AppId::Files => "files",
-            AppId::YouTube => "youtube",
+            AppId::Slides => "file",
+            AppId::Media => "audio",
+            AppId::Notebooks => "book",
+            AppId::Reader => "bookmark",
+            AppId::Inbox => "download",
+            AppId::Files => "folder",
+            AppId::YouTube => "play",
             AppId::Settings => "settings",
         }
     }
@@ -90,8 +95,8 @@ pub struct AppRegistryConfig {
 
 impl Default for AppRegistryConfig {
     fn default() -> Self {
-        // Only register usable, qualified routes on Home by default (P1 10, §07).
-        // YouTube is optional and disabled by default until explicitly enabled in Settings -> Apps.
+        // 8 usable, functional tiles on Home (clean 4x2 grid on 1024x768).
+        // YouTube is optional and disabled by default until enabled in Settings -> Apps.
         Self {
             pinned_order: vec![
                 AppId::Anki,
@@ -99,6 +104,7 @@ impl Default for AppRegistryConfig {
                 AppId::Media,
                 AppId::Notebooks,
                 AppId::Reader,
+                AppId::Inbox,
                 AppId::Files,
                 AppId::Settings,
             ],
@@ -114,7 +120,15 @@ pub struct AppRegistry {
 }
 
 impl AppRegistry {
-    pub fn from_config(cfg: AppRegistryConfig) -> Self {
+    pub fn from_config(mut cfg: AppRegistryConfig) -> Self {
+        // Auto-upgrade saved configs that don't yet include Inbox (unless disabled)
+        if !cfg.pinned_order.contains(&AppId::Inbox) && !cfg.disabled_apps.contains(&AppId::Inbox) {
+            if let Some(pos) = cfg.pinned_order.iter().position(|x| *x == AppId::Files) {
+                cfg.pinned_order.insert(pos, AppId::Inbox);
+            } else {
+                cfg.pinned_order.push(AppId::Inbox);
+            }
+        }
         let mut manifests = Vec::new();
         for id in AppId::ALL {
             let disabled = !id.is_system_core() && cfg.disabled_apps.contains(&id);
@@ -129,6 +143,7 @@ impl AppRegistry {
                     AppId::Media => 60,
                     AppId::Notebooks => 20,
                     AppId::Reader => 25,
+                    AppId::Inbox => 8,
                     AppId::Files => 10,
                     AppId::YouTube => 90,
                     AppId::Settings => 10,
@@ -162,7 +177,6 @@ impl AppRegistry {
                 out.push(*id);
             }
         }
-        // Always ensure Settings and Files remain reachable if Home would be empty (§07)
         if out.is_empty() {
             out.push(AppId::Files);
             out.push(AppId::Settings);
@@ -193,7 +207,6 @@ impl AppRegistry {
             m.pinned = true;
         }
         if !self.config.pinned_order.contains(&id) {
-            // Insert before Settings
             if let Some(pos) = self.config.pinned_order.iter().position(|x| *x == AppId::Settings) {
                 self.config.pinned_order.insert(pos, id);
             } else {
@@ -202,10 +215,13 @@ impl AppRegistry {
         }
     }
 
-    pub fn unpin_app(&mut self, id: AppId) {
-        self.config.pinned_order.retain(|x| *x != id);
-        if let Some(m) = self.manifests.iter_mut().find(|m| m.id == id) {
-            m.pinned = false;
+    pub fn toggle_app(&mut self, id: AppId) -> Result<bool, String> {
+        if self.is_enabled(id) {
+            self.disable_app(id)?;
+            Ok(false)
+        } else {
+            self.enable_app(id);
+            Ok(true)
         }
     }
 
@@ -230,8 +246,6 @@ impl AppRegistry {
     }
 }
 
-/// Measured responsive Home layout tree (P1 07, §05) — guarantees zero negative spans and
-/// reachable controls across all 9 target resolutions (320×240 up to 1280×720 and 480×800).
 #[derive(Debug, Clone)]
 pub struct HomeLayout {
     pub cols: usize,
@@ -288,6 +302,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_app_id_icon_exists_in_ui_icon_pack() {
+        for id in AppId::ALL {
+            assert!(
+                ultrax_ui::icons::icon_svg(id.icon()).is_some(),
+                "AppId::{id:?} uses nonexistent icon '{}'",
+                id.icon()
+            );
+        }
+    }
+
+    #[test]
     fn responsive_home_layout_valid_across_all_9_coverage_resolutions() {
         let sizes = [
             (320, 240),
@@ -301,7 +326,7 @@ mod tests {
             (480, 800),
         ];
         for (w, h) in sizes {
-            let lay = compute_home_layout(w, h, 7);
+            let lay = compute_home_layout(w, h, 8);
             assert!(lay.cols >= 1 && lay.cols <= 4, "bad cols for {w}x{h}");
             assert!(lay.hero_rect.w > 0 && lay.hero_rect.h > 0);
             assert!(lay.hero_rect.x + lay.hero_rect.w <= w);
@@ -315,16 +340,13 @@ mod tests {
     #[test]
     fn disabling_anki_and_youtube_removes_them_from_home_and_reenables_offline() {
         let mut reg = AppRegistry::from_config(AppRegistryConfig::default());
-        // YouTube is disabled by default (P1 10)
+        assert_eq!(reg.home_tiles().len(), 8);
         assert!(!reg.is_enabled(AppId::YouTube));
         assert!(!reg.home_tiles().contains(&AppId::YouTube));
-        // Disable Anki
         reg.disable_app(AppId::Anki).unwrap();
         assert!(!reg.is_enabled(AppId::Anki));
         assert!(!reg.home_tiles().contains(&AppId::Anki));
-        // Core apps cannot be disabled
         assert!(reg.disable_app(AppId::Settings).is_err());
-        // Re-enable offline
         reg.enable_app(AppId::Anki);
         assert!(reg.is_enabled(AppId::Anki));
         assert!(reg.home_tiles().contains(&AppId::Anki));
