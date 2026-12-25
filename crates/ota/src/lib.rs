@@ -1,5 +1,7 @@
 //! Cryptographically signed (Ed25519) OTA update manifest verification & atomic rollback state machine (R22, ADR-0006).
 
+pub mod github;
+
 use std::collections::HashMap;
 
 use ring::digest::{Context, SHA256};
@@ -18,6 +20,7 @@ pub enum ArtifactClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateChannel {
     Stable,
+    Alpha,
     Experimental,
 }
 
@@ -253,6 +256,10 @@ pub struct OtaPersistedState {
     pub current_schema_version: u8,
     pub state: SlotState,
     pub boot_attempts: u32,
+    #[serde(default)]
+    pub quarantined_versions: Vec<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 struct OtaLockGuard {
@@ -300,6 +307,8 @@ pub struct FsOtaInstaller {
     pub active_slot: String,
     pub previous_slot: Option<String>,
     pub boot_attempts: u32,
+    pub quarantined_versions: Vec<String>,
+    pub expected_sha256: Option<String>,
     pub machine: OtaStateMachine,
 }
 
@@ -319,6 +328,8 @@ impl FsOtaInstaller {
             current_schema_version: self.machine.current_schema_version,
             state: self.machine.state,
             boot_attempts: self.boot_attempts,
+            quarantined_versions: self.quarantined_versions.clone(),
+            expected_sha256: self.expected_sha256.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&st).map_err(|e| format!("serialize ota_state: {e}"))?;
         ultrax_storage::write_atomic_durable(&Self::state_path(&self.root), &bytes)
@@ -338,6 +349,8 @@ impl FsOtaInstaller {
             active_slot: "slot_a".to_string(),
             previous_slot: None,
             boot_attempts: 0,
+            quarantined_versions: Vec::new(),
+            expected_sha256: None,
             machine: OtaStateMachine {
                 active_version: initial_version.into(),
                 previous_known_good_version: None,
@@ -362,6 +375,8 @@ impl FsOtaInstaller {
             active_slot: st.active_slot,
             previous_slot: st.previous_slot,
             boot_attempts: st.boot_attempts,
+            quarantined_versions: st.quarantined_versions,
+            expected_sha256: st.expected_sha256,
             machine: OtaStateMachine {
                 active_version: st.active_version,
                 previous_known_good_version: st.previous_known_good_version,
@@ -405,33 +420,69 @@ impl FsOtaInstaller {
         available_disk_bytes: u64,
     ) -> Result<(), String> {
         let _lock = OtaLockGuard::acquire(self.root.join("ota.lock"))?;
-        let staged_file = self.root.join("staging/payload.bin");
-        ultrax_storage::write_atomic_durable(&staged_file, payload).map_err(|e| e.to_string())?;
-        let verify_res = self.machine.stage_verified_update(
+        // P0 06 / §10: Reject non-Application classes and previously quarantined versions BEFORE writing!
+        if signed.manifest.artifact_class != ArtifactClass::Application {
+            return Err(format!(
+                "App slot installer rejects non-Application artifact class: {:?}",
+                signed.manifest.artifact_class
+            ));
+        }
+        if self.quarantined_versions.iter().any(|q| q == &signed.manifest.version) {
+            return Err(format!(
+                "Version {} is quarantined after previous boot failures",
+                signed.manifest.version
+            ));
+        }
+        // Verify signature, model, channel, epoch, schema, free space, and SHA-256 BEFORE staging!
+        self.machine.stage_verified_update(
             signed,
             payload,
             keyring,
             allow_experimental,
             user_authorized_rollback,
             available_disk_bytes,
-        );
-        if let Err(e) = verify_res {
-            let _ = std::fs::remove_file(&staged_file);
-            return Err(e);
-        }
+        )?;
         let target_name = self.inactive_slot_name().to_string();
         let target_slot = self.root.join("slots").join(&target_name);
-        ultrax_storage::write_atomic_durable(&target_slot.join("payload.bin"), payload)
-            .map_err(|e| e.to_string())?;
+        let bin_path = target_slot.join("ultrax-launcher");
+        ultrax_storage::write_atomic_durable(&bin_path, payload).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod 0755 ultrax-launcher: {e}"))?;
+        }
         ultrax_storage::write_atomic_durable(&target_slot.join("version.txt"), signed.manifest.version.as_bytes())
             .map_err(|e| e.to_string())?;
-        Self::atomic_symlink(&target_slot, &self.root.join("current"))?;
+        // Persist durable journal state BEFORE flipping current symlink (P0 06)
         self.previous_slot = Some(self.active_slot.clone());
         self.active_slot = target_name;
         self.boot_attempts = 0;
+        self.expected_sha256 = Some(signed.manifest.artifact_sha256.clone());
         self.persist_state()?;
-        let _ = std::fs::remove_file(&staged_file);
+        Self::atomic_symlink(&target_slot, &self.root.join("current"))?;
         Ok(())
+    }
+
+
+    /// Supervisor pre-launch hook (§10): increments `boot_attempts` durably before launching a
+    /// `PendingFirstBoot` slot. If attempts exceed `max_attempts` (default 2), automatically rolls
+    /// back to `previous_slot` and quarantines the failed candidate version.
+    pub fn record_boot_attempt_or_rollback(&mut self, max_attempts: u32) -> Result<bool, String> {
+        if self.machine.state != SlotState::PendingFirstBoot {
+            return Ok(false);
+        }
+        self.boot_attempts = self.boot_attempts.saturating_add(1);
+        if self.boot_attempts > max_attempts {
+            let failed_ver = self.machine.active_version.clone();
+            if !self.quarantined_versions.contains(&failed_ver) {
+                self.quarantined_versions.push(failed_ver);
+            }
+            self.rollback_failed_boot()?;
+            return Ok(true);
+        }
+        self.persist_state()?;
+        Ok(false)
     }
 
     pub fn confirm_boot_success(&mut self) -> Result<(), String> {

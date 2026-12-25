@@ -3,6 +3,7 @@ mod app;
 mod deck_options;
 mod slides;
 mod osk;
+mod inbox;
 mod registry;
 mod files;
 mod sys_tools;
