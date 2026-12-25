@@ -1,0 +1,44 @@
+id: EXP-000057
+title: "gnOSis Alpha Engineering Plan (2026-12-24): A0-A3 + Phase B Foundations, P0/P1 Repair Queue, 77/77 Tests & Live R36 Deployment"
+date_utc: "2026-12-25T03:03:00Z"
+started_utc: "2026-12-25T02:40:00Z"
+agent: "antigravity"
+kind: "implementation_and_hardware_verification"
+gate: "G3"
+status: "completed"
+requirements:
+  - R03
+  - R04
+  - R06
+  - R08
+  - R14
+  - R15
+  - R18
+  - R19
+  - R22
+  - R23
+  - R24
+  - R25
+  - R26
+  - R27
+summary: |
+  Executed the 2026-12-24 gnOSis Alpha Engineering & Interaction Plan across Milestones A0, A1, A2, A3, and Phase B offline foundations:
+  - A0: Appended 2026-12-24 scope addenda to ADR-0006 and REQUIREMENTS_SUPPLEMENT_G0 (signed public GitHub Releases for R22/T18, optional Tailscale for T17, Q1-Q12 control language) preserving historical records.
+  - A1 (P0 01-05, P1 07-10): Updated default control language to Right A (0x131)=Confirm, Bottom B (0x130)=Back, Top X (0x133)=Undo, Left Y (0x134)=Actions, FN=Help, R3=ResetZoom (L3 unbound) with idempotent legacy factory migration, reserved Xbox preset, and collision checks; enforced strict modal dispatch (P0 02) and separate Overlay::Help (P1 09); implemented GradeToken frame-presentation guard (P0 03); replaced boolean media sync with truthful MediaSyncStatus and origin-bound credential clearing (P0 04/05); moved Wi-Fi PSK computation to pure-Rust ring::pbkdf2 (zero argv password exposure) and private 0600 storage via write_atomic_durable_private (P0 05); hardened files.rs allowlist and symlink rejection; upgraded shared_study to LRU + SharedMemoryBudget and slides.rs to Arc zero-clone cache with (size, mtime) fingerprinting; added 4 themes + DirtyRegionTracker, serde PersistedSettings, AppRegistry (YouTube disabled by default), and measured responsive Home layout verified across all 9 target resolutions.
+  - A2 (P0 06, §09-§12): Fixed OTA install_and_activate to verify signature/class/quarantine/space before writing executable ultrax-launcher (0755) and persist durable journal before atomic symlink flip; added 2-boot-failure automatic rollback + version quarantine and public GitHub Releases prerelease feed parser (crates/ota/src/github.rs); implemented Inbox staging with traversal/collision protection and 2-minute authenticated Receive session (crates/launcher/src/inbox.rs).
+  - A3 & Phase B (§07, §13, §14, §17): Implemented linked card-to-source index & bounded jump return stack (source_links.rs), Canvas/Kaltura JSON + SRT/VTT transcript parser & unified speed list with 1.25x step (transcript.rs), offline NotebookLM/Quizlet CSV + multi-select Quiz JSON engine (notebooks.rs), Markdown/CSV reader + Goodnotes/Notability incremental backup delta state (reader.rs), and §19 alpha_tests.rs suite.
+verification:
+  x86_64_workspace_tests: "77/77 PASS, 0 warnings (cargo test --workspace)"
+  desktop_preview_check: "PASS, 0 warnings (cargo check -p ultrax-launcher --features desktop-preview)"
+  arm64_bookworm_release:
+    sha256: "3683b48718db04ed047f37447135d2ab04e2737ed7332dfec36985517ccd6553"
+    size_bytes_approx: "36 MiB"
+    max_glibc_symbol: "GLIBC_2.35"
+  live_r36_ultra_x_hardware:
+    deployed_path: "/opt/ultrax/current/ultrax-launcher"
+    service_state: "active"
+    live_sha256_match: true
+    pss_kib: 25174
+    rss_kib: 26684
+    spk_ctl_gpio_103: "out lo"
+    journal_errors: 0
