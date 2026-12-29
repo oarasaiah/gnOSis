@@ -10096,6 +10096,10 @@ impl StudyApp {
         let w = self.fb.width();
         let h = self.fb.height();
         self.draw_top_status_strip(pal);
+        if self.settings_page == SettingsPage::SavedWifi {
+            self.render_saved_wifi_settings(pal);
+            return;
+        }
         let compact = w < 640 || h < 520;
         let m = if compact { if w <= 360 { 12u32 } else { 16u32 } } else { 48u32 };
         let avail_w = w.saturating_sub(m.saturating_mul(2)).max(w.min(120)).max(1);
@@ -10221,22 +10225,6 @@ impl StudyApp {
                 rows.push(("wifi_lock", "Saved Wi-Fi networks".into(), saved_lbl));
                 rows.push(("usb", "USB-C Gadget".into(), "10.66.0.1 (ACM + RNDIS)".into()));
                 rows.push(("tailscale", "Tailscale".into(), "On-demand".into()));
-            }
-            SettingsPage::SavedWifi => {
-                if self.saved_wifi_ssids.is_empty() {
-                    rows.push(("wifi", "No saved Wi-Fi networks".into(), "Press B to go back".into()));
-                } else {
-                    for ssid in &self.saved_wifi_ssids {
-                        rows.push(("wifi_lock", ssid.clone(), "Forget >".into()));
-                    }
-                    if self.saved_wifi_ssids.len() >= 2 {
-                        rows.push((
-                            "trash",
-                            "Forget all saved networks".into(),
-                            format!("{} networks >", self.saved_wifi_ssids.len()),
-                        ));
-                    }
-                }
             }
             SettingsPage::WifiScan => {
                 if self.wifi_networks.is_empty() {
@@ -10442,7 +10430,7 @@ impl StudyApp {
                     rows.push((id.icon(), id.label().to_string(), st));
                 }
             }
-            SettingsPage::Root => {}
+            SettingsPage::Root | SettingsPage::SavedWifi => {}
         }
 
         let row_h = if compact { if h <= 280 { 36u32 } else { 46u32 } } else { 68u32 };
@@ -10478,6 +10466,188 @@ impl StudyApp {
             let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, name_y, lbl_w, row_px, row_lh, 400, TextAlign::Left, name, pal.text_primary, clip_y0, clip_y1);
             let _ = self.tt.draw_text_single_line(&mut self.fb, val_x as i32, val_y, val_w as f32, meta_px, meta_lh, 400, TextAlign::Right, val, pal.text_secondary, clip_y0, clip_y1);
             y += row_step;
+        }
+    }
+
+    fn render_saved_wifi_settings(&mut self, pal: &ThemePalette) {
+        let w = self.fb.width();
+        let h = self.fb.height();
+        let lay = compute_saved_wifi_layout(w, h, self.text_scale);
+        let n_ssids = self.saved_wifi_ssids.len();
+        let total_rows = self.settings_sub_row_count();
+        let clamped_sub_idx = self.settings_sub_idx.min(total_rows.saturating_sub(1));
+        let (start, end) = compute_visible_window(total_rows, clamped_sub_idx, lay.max_vis);
+
+        let title = if lay.tiny {
+            "< Saved Wi-Fi"
+        } else if lay.compact {
+            "< Saved Wi-Fi Networks"
+        } else {
+            "< Settings  ·  Saved Wi-Fi Networks"
+        };
+        let pos_lbl = if n_ssids > 0 {
+            format!("{}/{}", clamped_sub_idx + 1, total_rows)
+        } else {
+            String::new()
+        };
+        let counter_w = if pos_lbl.is_empty() {
+            0
+        } else {
+            (self.tt.measure_text_width(lay.meta_px, 500, &pos_lbl).ceil() as u32 + 4)
+                .min(lay.avail_w / 3)
+        };
+        let title_w = if counter_w > 0 {
+            lay.avail_w.saturating_sub(counter_w + 8)
+        } else {
+            lay.avail_w
+        };
+        let _ = self.tt.draw_text_single_line(
+            &mut self.fb,
+            lay.margin_x as i32,
+            lay.title_y as i32,
+            title_w as f32,
+            lay.title_px,
+            lay.title_lh,
+            600,
+            TextAlign::Left,
+            title,
+            pal.text_primary,
+            0,
+            lay.content_top as i32,
+        );
+        if counter_w > 0 {
+            let pos_y = (lay.title_y
+                + (lay.title_lh.ceil() as u32).saturating_sub(lay.meta_lh.round() as u32) / 2)
+                as i32;
+            let pos_x = lay.margin_x + lay.avail_w.saturating_sub(counter_w);
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb,
+                pos_x as i32,
+                pos_y,
+                counter_w as f32,
+                lay.meta_px,
+                lay.meta_lh,
+                500,
+                TextAlign::Right,
+                &pos_lbl,
+                pal.text_secondary,
+                0,
+                lay.content_top as i32,
+            );
+        }
+
+        let right_edge = lay.margin_x + lay.avail_w.saturating_sub(lay.ic_pad);
+        let lbl_x = lay.margin_x + lay.ic_pad + lay.icon_sz + lay.ic_gap;
+        let avail_text = right_edge.saturating_sub(lbl_x).max(48);
+        let mut y = lay.content_top;
+        for i in start..end {
+            let focused = i == clamped_sub_idx;
+            let lbl_wt = if focused { 500 } else { 400 };
+            let (ic, disp_name, val_str, is_forget_all) = if n_ssids == 0 {
+                let cands = [
+                    ("No saved Wi-Fi networks", "Press B to go back"),
+                    ("No saved Wi-Fi networks", "B: Back"),
+                    ("No saved Wi-Fi", "B: Back"),
+                ];
+                let (l, v) = fit_saved_wifi_pair(
+                    avail_text,
+                    lay.col_gap,
+                    lay.row_px,
+                    lay.meta_px,
+                    &cands,
+                    |px, wt, s| self.tt.measure_text_width(px, wt, s),
+                );
+                ("wifi", l.to_string(), v.to_string(), false)
+            } else if i < n_ssids {
+                let ssid = self.saved_wifi_ssids[i].clone();
+                let action = "Forget >";
+                let act_w = (self.tt.measure_text_width(lay.meta_px, 400, action).ceil() as u32 + 2)
+                    .min(avail_text.saturating_sub(lay.col_gap + 48));
+                let name_w = avail_text.saturating_sub(act_w + lay.col_gap).max(48);
+                let fitted = format_framed_middle_ellipsis(
+                    "",
+                    &ssid,
+                    "",
+                    name_w as f32,
+                    &mut |s| self.tt.measure_text_width(lay.row_px, lbl_wt, s),
+                );
+                ("wifi_lock", fitted, action.to_string(), false)
+            } else {
+                let n_net = format!("{n_ssids} networks >");
+                let n_short = format!("{n_ssids} >");
+                let cands = [
+                    ("Forget all saved networks", n_net.as_str()),
+                    ("Forget all saved", n_net.as_str()),
+                    ("Forget all", n_net.as_str()),
+                    ("Forget all", n_short.as_str()),
+                ];
+                let (l, v) = fit_saved_wifi_pair(
+                    avail_text,
+                    lay.col_gap,
+                    lay.row_px,
+                    lay.meta_px,
+                    &cands,
+                    |px, wt, s| self.tt.measure_text_width(px, wt, s),
+                );
+                ("trash", l.to_string(), v.to_string(), true)
+            };
+
+            let rect = DirtyRect { x: lay.margin_x, y, w: lay.avail_w, h: lay.row_h };
+            self.draw_focus_box(rect, lay.row_radius, focused, pal.bg_canvas, pal);
+            let ic_x = lay.margin_x + lay.ic_pad;
+            let ic_col = if focused {
+                pal.focus_ring
+            } else if is_forget_all {
+                pal.status_error
+            } else {
+                pal.text_secondary
+            };
+            self.fb.draw_icon(
+                &mut self.icon_cache,
+                ic,
+                ic_x as i32,
+                (y + lay.row_h.saturating_sub(lay.icon_sz) / 2) as i32,
+                lay.icon_sz,
+                Some(ic_col),
+            );
+            let val_w = (self.tt.measure_text_width(lay.meta_px, 400, &val_str).ceil() as u32 + 2)
+                .min(avail_text.saturating_sub(lay.col_gap + 48));
+            let val_x = right_edge.saturating_sub(val_w);
+            let lbl_w = val_x.saturating_sub(lbl_x + lay.col_gap).max(48);
+            let clip_y0 = y as i32;
+            let clip_y1 = (y + lay.row_h).min(h) as i32;
+            let name_y = (y + lay.row_h.saturating_sub(lay.row_lh.round() as u32) / 2) as i32;
+            let val_y = (y + lay.row_h.saturating_sub(lay.meta_lh.round() as u32) / 2) as i32;
+            let lbl_col = if is_forget_all { pal.status_error } else { pal.text_primary };
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb,
+                lbl_x as i32,
+                name_y,
+                lbl_w as f32,
+                lay.row_px,
+                lay.row_lh,
+                lbl_wt,
+                TextAlign::Left,
+                &disp_name,
+                lbl_col,
+                clip_y0,
+                clip_y1,
+            );
+            let _ = self.tt.draw_text_single_line(
+                &mut self.fb,
+                val_x as i32,
+                val_y,
+                val_w as f32,
+                lay.meta_px,
+                lay.meta_lh,
+                400,
+                TextAlign::Right,
+                &val_str,
+                pal.text_secondary,
+                clip_y0,
+                clip_y1,
+            );
+            y += lay.row_step;
         }
     }
 
@@ -10700,25 +10870,118 @@ impl StudyApp {
 
         match self.overlay {
             Overlay::CardActions => {
-                let ph = 556u32.min(h.saturating_sub(32));
-                let py = (h.saturating_sub(ph)) / 2;
-                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
-                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
-                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
-                let _ = self.tt.draw_text_styled(&mut self.fb, (px + 32) as i32, (py + 26) as i32, (pw - 64) as f32, hd.px * 0.85, hd.line_h, 600, false, TextAlign::Left, "Card actions", pal.text_primary, 0, h as i32);
                 let items = self.card_actions_items();
-                let max_vis = ((ph.saturating_sub(108)) / 62).clamp(1, 7) as usize;
+                let lay = compute_modal_viewport_layout(
+                    w, h, self.text_scale, 760, 58, 4, items.len(), false, false, false,
+                );
+                self.fb.fill_rounded_rect(lay.panel, lay.panel_radius, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(lay.panel, lay.panel_radius, 1.0, pal.border_subtle);
                 let clamped_idx = if items.is_empty() { 0 } else { self.overlay_idx.min(items.len() - 1) };
-                let start = if clamped_idx >= max_vis { clamped_idx + 1 - max_vis } else { 0 };
-                let mut ry = py + 96;
-                for i in start..(start + max_vis).min(items.len()) {
+                let (start, end) = compute_visible_window(items.len(), clamped_idx, lay.max_vis);
+                let hdr_inset = if lay.compact { 2u32 } else { 8u32 };
+                let title_x = lay.panel.x + lay.pad_x + hdr_inset;
+                let title_clip_b = (lay.title_y + lay.title_lh.ceil() as u32).min(h) as i32;
+                let pos_lbl = if items.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/{}", clamped_idx + 1, items.len())
+                };
+                let counter_w = if pos_lbl.is_empty() {
+                    0
+                } else {
+                    (self.tt.measure_text_width(lay.sub_px, 500, &pos_lbl).ceil() as u32 + 4)
+                        .min(lay.inner_w / 3)
+                };
+                let pos_x = lay.panel.x + lay.pad_x + lay.inner_w.saturating_sub(counter_w + hdr_inset);
+                let title_w = if counter_w > 0 {
+                    pos_x.saturating_sub(title_x + 6)
+                } else {
+                    lay.inner_w.saturating_sub(hdr_inset * 2)
+                };
+                let _ = self.tt.draw_text_single_line(
+                    &mut self.fb,
+                    title_x as i32,
+                    lay.title_y as i32,
+                    title_w as f32,
+                    lay.title_px,
+                    lay.title_lh,
+                    600,
+                    TextAlign::Left,
+                    "Card actions",
+                    pal.text_primary,
+                    lay.title_y as i32,
+                    title_clip_b,
+                );
+                if counter_w > 0 {
+                    let pos_y = (lay.title_y
+                        + (lay.title_lh.ceil() as u32).saturating_sub(lay.sub_lh.round() as u32) / 2)
+                        as i32;
+                    let _ = self.tt.draw_text_single_line(
+                        &mut self.fb,
+                        pos_x as i32,
+                        pos_y,
+                        counter_w as f32,
+                        lay.sub_px,
+                        lay.sub_lh,
+                        500,
+                        TextAlign::Right,
+                        &pos_lbl,
+                        pal.text_secondary,
+                        lay.title_y as i32,
+                        title_clip_b,
+                    );
+                }
+                let ic_pad = if lay.tiny { 8u32 } else if lay.compact { 12u32 } else { 18u32 };
+                let ic_gap = if lay.tiny { 6u32 } else if lay.compact { 10u32 } else { 14u32 };
+                let lbl_w = lay.inner_w.saturating_sub(ic_pad * 2 + lay.icon_sz + ic_gap).max(48);
+                let row_px = if lay.compact {
+                    let labels: Vec<&str> = items.iter().map(|r| r.label.as_str()).collect();
+                    let tt = &mut self.tt;
+                    fit_modal_labels_px(
+                        lay.row_px,
+                        if lay.tiny { 11.5 } else { 13.0 },
+                        lbl_w as f32,
+                        500,
+                        &labels,
+                        |px, wt, s| tt.measure_text_width(px, wt, s),
+                    )
+                } else {
+                    lay.row_px
+                };
+                let row_lh = (row_px * 1.22).ceil().min(lay.row_h as f32);
+                let mut ry = lay.list_y;
+                for i in start..end {
                     let row = &items[i];
                     let focused = i == clamped_idx;
-                    let r = DirtyRect { x: px + 24, y: ry, w: pw - 48, h: 58 };
-                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
-                    self.fb.draw_icon(&mut self.icon_cache, row.icon, (px + 42) as i32, (ry + 18) as i32, 22, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
-                    let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 78) as i32, (ry + 14) as i32, (pw - 120) as f32, rw.px * 0.92, rw.line_h, 400, TextAlign::Left, &row.label, pal.text_primary, ry as i32, (ry + 58) as i32);
-                    ry += 62;
+                    let r = DirtyRect { x: lay.panel.x + lay.pad_x, y: ry, w: lay.inner_w, h: lay.row_h };
+                    self.draw_focus_box(r, lay.row_radius, focused, pal.bg_elevated, pal);
+                    let ic_x = r.x + ic_pad;
+                    let ic_y = ry + lay.row_h.saturating_sub(lay.icon_sz) / 2;
+                    self.fb.draw_icon(
+                        &mut self.icon_cache,
+                        row.icon,
+                        ic_x as i32,
+                        ic_y as i32,
+                        lay.icon_sz,
+                        Some(if focused { pal.focus_ring } else { pal.text_secondary }),
+                    );
+                    let lbl_x = ic_x + lay.icon_sz + ic_gap;
+                    let lbl_y = (ry + lay.row_h.saturating_sub(row_lh.round() as u32) / 2) as i32;
+                    let _ = self.tt.draw_text_single_line(
+                        &mut self.fb,
+                        lbl_x as i32,
+                        lbl_y,
+                        lbl_w as f32,
+                        row_px,
+                        row_lh,
+                        if focused { 500 } else { 400 },
+                        TextAlign::Left,
+                        &row.label,
+                        pal.text_primary,
+                        ry as i32,
+                        (ry + lay.row_h).min(h) as i32,
+                    );
+                    ry += lay.row_step;
                 }
             }
             Overlay::FlagPicker => {
@@ -10833,82 +11096,165 @@ impl StudyApp {
             }
             Overlay::QuickControls => {
                 let items = self.quick_controls_items();
-                let compact_q = pw < 520 || h < 420;
-                let ph = 640u32.min(h.saturating_sub(if compact_q { 16 } else { 32 }));
-                let py = h.saturating_sub(ph) / 2;
-                let panel = DirtyRect { x: px, y: py, w: pw, h: ph };
-                self.fb.fill_rounded_rect(panel, RADIUS_LG, pal.bg_elevated);
-                self.fb.stroke_rounded_rect_inset(panel, RADIUS_LG, 1.0, pal.border_subtle);
-                let title_px = if compact_q { (hd.px * 0.56).clamp(16.0, 22.0) } else { hd.px * 0.85 };
-                let title_lh = if compact_q { (title_px * 1.25).ceil() } else { hd.line_h };
-                let row_px = if compact_q { (rw.px * 0.7).clamp(13.0, 18.0) } else { rw.px * 0.9 };
-                let row_lh = if compact_q { (row_px * 1.25).ceil() } else { rw.line_h };
-                let val_px = if compact_q { (mt.px * 0.76).clamp(12.0, 16.0) } else { mt.px };
-                let val_lh = if compact_q { (val_px * 1.25).ceil() } else { mt.line_h };
-                let inner_pad = if compact_q { 10u32 } else { 24u32 };
-                let header_h = if compact_q { 38u32 } else { 78u32 };
-                let show_footer = !compact_q && ph >= 420;
-                let footer_h = if show_footer { 112u32 } else { 10u32 };
-                let _ = self.tt.draw_text_single_line(&mut self.fb, (px + inner_pad + 6) as i32, (py + if compact_q { 8 } else { 20 }) as i32, pw.saturating_sub(inner_pad * 2 + 12) as f32, title_px, title_lh, 600, TextAlign::Left, "Quick controls", pal.text_primary, py as i32, (py + header_h).min(h) as i32);
-                let row_h = if compact_q { if h <= 260 { 32u32 } else { 42u32 } } else { 54u32 };
-                let row_step = row_h + 4;
-                let max_vis = ((ph.saturating_sub(header_h + footer_h + 6)) / row_step).clamp(1, items.len().max(1) as u32) as usize;
+                let lay = compute_modal_viewport_layout(
+                    w, h, self.text_scale, 760, 54, 4, items.len(), false, false, false,
+                );
+                let footer_h = 112u32;
+                let show_footer = !lay.compact && lay.panel.h + footer_h <= h.saturating_sub(32);
+                let panel = if show_footer {
+                    let ph = lay.panel.h + footer_h;
+                    DirtyRect { x: lay.panel.x, y: h.saturating_sub(ph) / 2, w: lay.panel.w, h: ph }
+                } else {
+                    lay.panel
+                };
+                let title_y = panel.y + lay.title_y.saturating_sub(lay.panel.y);
+                let list_y = panel.y + lay.list_y.saturating_sub(lay.panel.y);
+                self.fb.fill_rounded_rect(panel, lay.panel_radius, pal.bg_elevated);
+                self.fb.stroke_rounded_rect_inset(panel, lay.panel_radius, 1.0, pal.border_subtle);
                 let clamped_idx = if items.is_empty() { 0 } else { self.overlay_idx.min(items.len() - 1) };
-                let start = if clamped_idx >= max_vis { clamped_idx + 1 - max_vis } else { 0 };
-                let ic_sz = if compact_q { 18u32 } else { 24u32 };
-                let row_w = pw.saturating_sub(inner_pad.saturating_mul(2)).max(80);
-                let mut ry = py + header_h;
-                for i in start..(start + max_vis).min(items.len()) {
+                let (start, end) = compute_visible_window(items.len(), clamped_idx, lay.max_vis);
+                let hdr_inset = if lay.compact { 2u32 } else { 8u32 };
+                let title_x = panel.x + lay.pad_x + hdr_inset;
+                let title_clip_b = (title_y + lay.title_lh.ceil() as u32).min(h) as i32;
+                let pos_lbl = if items.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/{}", clamped_idx + 1, items.len())
+                };
+                let counter_w = if pos_lbl.is_empty() {
+                    0
+                } else {
+                    (self.tt.measure_text_width(lay.sub_px, 500, &pos_lbl).ceil() as u32 + 4)
+                        .min(lay.inner_w / 3)
+                };
+                let pos_x = panel.x + lay.pad_x + lay.inner_w.saturating_sub(counter_w + hdr_inset);
+                let title_w = if counter_w > 0 {
+                    pos_x.saturating_sub(title_x + 6)
+                } else {
+                    lay.inner_w.saturating_sub(hdr_inset * 2)
+                };
+                let _ = self.tt.draw_text_single_line(
+                    &mut self.fb,
+                    title_x as i32,
+                    title_y as i32,
+                    title_w as f32,
+                    lay.title_px,
+                    lay.title_lh,
+                    600,
+                    TextAlign::Left,
+                    "Quick controls",
+                    pal.text_primary,
+                    title_y as i32,
+                    title_clip_b,
+                );
+                if counter_w > 0 {
+                    let pos_y = (title_y
+                        + (lay.title_lh.ceil() as u32).saturating_sub(lay.sub_lh.round() as u32) / 2)
+                        as i32;
+                    let _ = self.tt.draw_text_single_line(
+                        &mut self.fb,
+                        pos_x as i32,
+                        pos_y,
+                        counter_w as f32,
+                        lay.sub_px,
+                        lay.sub_lh,
+                        500,
+                        TextAlign::Right,
+                        &pos_lbl,
+                        pal.text_secondary,
+                        title_y as i32,
+                        title_clip_b,
+                    );
+                }
+                let narrow = lay.tiny && w < 280;
+                let row_px = if narrow { lay.row_px.min(12.5) } else { lay.row_px };
+                let row_lh = (row_px * 1.22).ceil().min(lay.row_h as f32);
+                let val_px = if narrow { lay.sub_px.min(11.0) } else { lay.sub_px };
+                let val_lh = (val_px * 1.22).ceil().min(lay.row_h as f32);
+                let ic_pad = if lay.tiny { 8u32 } else if lay.compact { 12u32 } else { 18u32 };
+                let ic_gap = if lay.tiny { 6u32 } else if lay.compact { 10u32 } else { 14u32 };
+                let col_gap = if lay.tiny { 6u32 } else { 10u32 };
+                let slider_lbl_w = if lay.compact {
+                    items
+                        .iter()
+                        .filter(|r| r.slider_pct.is_some())
+                        .map(|r| self.tt.measure_text_width(row_px, 500, r.label).ceil() as u32 + 4)
+                        .max()
+                        .unwrap_or(64)
+                        .min(lay.inner_w * 46 / 100)
+                } else {
+                    (lay.inner_w * 34 / 100).clamp(64, 220)
+                };
+                let mut ry = list_y;
+                for i in start..end {
                     let row = &items[i];
                     let focused = i == clamped_idx;
-                    let rx = px + inner_pad;
-                    let r = DirtyRect { x: rx, y: ry, w: row_w, h: row_h };
-                    self.draw_focus_box(r, RADIUS_MD, focused, pal.bg_elevated, pal);
-                    let ic_x = rx + if compact_q { 8 } else { 18 };
-                    self.fb.draw_icon(&mut self.icon_cache, row.icon, ic_x as i32, (ry + row_h.saturating_sub(ic_sz) / 2) as i32, ic_sz, Some(if focused { pal.focus_ring } else { pal.text_secondary }));
+                    let rx = panel.x + lay.pad_x;
+                    let r = DirtyRect { x: rx, y: ry, w: lay.inner_w, h: lay.row_h };
+                    self.draw_focus_box(r, lay.row_radius, focused, pal.bg_elevated, pal);
+                    let ic_x = rx + ic_pad;
+                    self.fb.draw_icon(
+                        &mut self.icon_cache,
+                        row.icon,
+                        ic_x as i32,
+                        (ry + lay.row_h.saturating_sub(lay.icon_sz) / 2) as i32,
+                        lay.icon_sz,
+                        Some(if focused { pal.focus_ring } else { pal.text_secondary }),
+                    );
                     let clip_y0 = ry as i32;
-                    let clip_y1 = (ry + row_h).min(h) as i32;
-                    let lbl_y = (ry + row_h.saturating_sub(row_lh.round() as u32) / 2) as i32;
-                    let val_y = (ry + row_h.saturating_sub(val_lh.round() as u32) / 2) as i32;
-                    let lbl_x = ic_x + ic_sz + if compact_q { 6 } else { 14 };
+                    let clip_y1 = (ry + lay.row_h).min(h) as i32;
+                    let lbl_y = (ry + lay.row_h.saturating_sub(row_lh.round() as u32) / 2) as i32;
+                    let val_y = (ry + lay.row_h.saturating_sub(val_lh.round() as u32) / 2) as i32;
+                    let lbl_x = ic_x + lay.icon_sz + ic_gap;
+                    let right_edge = rx + lay.inner_w.saturating_sub(ic_pad);
+                    let avail = right_edge.saturating_sub(lbl_x).max(48);
+                    let lbl_wt = if focused { 500 } else { 400 };
                     if let Some(pct) = row.slider_pct {
-                        let val_w = (row_w / 4).clamp(48, 104);
-                        let val_x = rx + row_w.saturating_sub(val_w + 10);
-                        let pref_lbl_w = (row_w * 34 / 100).clamp(64, 220);
-                        let tx = lbl_x + pref_lbl_w + 8;
-                        let tw = val_x.saturating_sub(tx + 10);
-                        if tw >= 44 {
-                            let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, lbl_y, pref_lbl_w as f32, row_px, row_lh, 400, TextAlign::Left, row.label, pal.text_primary, clip_y0, clip_y1);
-                            self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + row_h.saturating_sub(8) / 2, w: tw, h: 8 }, 4.0, pal.border_subtle);
+                        let val_w = (self.tt.measure_text_width(val_px, 400, &row.value).ceil() as u32 + 4)
+                            .clamp(36, if lay.compact { 64 } else { 104 });
+                        let val_x = right_edge.saturating_sub(val_w);
+                        let tx = lbl_x + slider_lbl_w + col_gap;
+                        let tw = val_x.saturating_sub(tx + col_gap);
+                        if tw >= 28 {
+                            let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, lbl_y, slider_lbl_w as f32, row_px, row_lh, lbl_wt, TextAlign::Left, row.label, pal.text_primary, clip_y0, clip_y1);
+                            self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + lay.row_h.saturating_sub(8) / 2, w: tw, h: 8 }, 4.0, pal.border_subtle);
                             let fw = ((tw as f32) * (pct as f32 / 100.0)).round() as u32;
                             if fw > 0 {
-                                self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + row_h.saturating_sub(8) / 2, w: fw.min(tw), h: 8 }, 4.0, pal.accent_solid);
+                                self.fb.fill_rounded_rect(DirtyRect { x: tx, y: ry + lay.row_h.saturating_sub(8) / 2, w: fw.min(tw), h: 8 }, 4.0, pal.accent_solid);
                             }
                         } else {
-                            let lbl_w = val_x.saturating_sub(lbl_x + 6).max(48);
-                            let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, lbl_y, lbl_w as f32, row_px, row_lh, 400, TextAlign::Left, row.label, pal.text_primary, clip_y0, clip_y1);
+                            let lbl_w = val_x.saturating_sub(lbl_x + col_gap).max(48);
+                            let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, lbl_y, lbl_w as f32, row_px, row_lh, lbl_wt, TextAlign::Left, row.label, pal.text_primary, clip_y0, clip_y1);
                         }
                         let _ = self.tt.draw_text_single_line(&mut self.fb, val_x as i32, val_y, val_w as f32, val_px, val_lh, 400, TextAlign::Right, &row.value, pal.text_secondary, clip_y0, clip_y1);
                     } else {
-                        let val_w = (row_w * 42 / 100).clamp(64, 300);
-                        let val_x = rx + row_w.saturating_sub(val_w + 10);
-                        let lbl_w = val_x.saturating_sub(lbl_x + 6).max(48);
-                        let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, lbl_y, lbl_w as f32, row_px, row_lh, 400, TextAlign::Left, row.label, pal.text_primary, clip_y0, clip_y1);
+                        let lbl_need = self.tt.measure_text_width(row_px, lbl_wt, row.label).ceil() as u32 + 2;
+                        let val_need = self.tt.measure_text_width(val_px, 400, &row.value).ceil() as u32 + 2;
+                        let (lbl_w, val_w) = if lbl_need + col_gap + val_need <= avail {
+                            (avail.saturating_sub(val_need + col_gap), val_need)
+                        } else {
+                            let keep_lbl = lbl_need.min(avail * 62 / 100).max(48.min(avail));
+                            let min_val = 24u32.min(avail / 3);
+                            let vw = val_need.min(avail.saturating_sub(keep_lbl + col_gap)).max(min_val);
+                            (avail.saturating_sub(vw + col_gap).max(24), vw)
+                        };
+                        let val_x = right_edge.saturating_sub(val_w);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, lbl_x as i32, lbl_y, lbl_w as f32, row_px, row_lh, lbl_wt, TextAlign::Left, row.label, pal.text_primary, clip_y0, clip_y1);
                         let _ = self.tt.draw_text_single_line(&mut self.fb, val_x as i32, val_y, val_w as f32, val_px, val_lh, 400, TextAlign::Right, &row.value, pal.text_secondary, clip_y0, clip_y1);
                     }
-                    ry += row_step;
+                    ry += lay.row_step;
                 }
                 // Concise controller reference footer matching current layout (A confirm, B back, X undo, Y actions, FN help)
                 if show_footer {
-                    let foot_y = py + ph.saturating_sub(footer_h);
-                    self.fb.draw_hline(px + 32, foot_y + 4, pw.saturating_sub(64), pal.border_subtle);
+                    let foot_y = panel.y + panel.h.saturating_sub(footer_h);
+                    self.fb.draw_hline(panel.x + 32, foot_y + 4, panel.w.saturating_sub(64), pal.border_subtle);
                     let left_ref = ["A (Right) - Confirm / Reveal", "B (Bottom) - Back / Cancel", "X (Top) - Undo · Y (Left) - Actions"];
                     let right_ref = ["L1 Again · L2 Hard · R2 Good · R1 Easy", "SELECT Controls · START Switcher · FN Help", "Left/Right Adjust · R3 Reset Zoom"];
-                    let half_w = pw.saturating_sub(80) / 2;
+                    let half_w = panel.w.saturating_sub(80) / 2;
                     for i in 0..3 {
                         let ly = (foot_y + 14 + (i as u32) * 30) as i32;
-                        let _ = self.tt.draw_text_single_line(&mut self.fb, (px + 36) as i32, ly, half_w as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Left, left_ref[i], pal.text_secondary, ly, ly + 28);
-                        let _ = self.tt.draw_text_single_line(&mut self.fb, (px + pw / 2) as i32, ly, half_w as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Left, right_ref[i], pal.text_secondary, ly, ly + 28);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, (panel.x + 36) as i32, ly, half_w as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Left, left_ref[i], pal.text_secondary, ly, ly + 28);
+                        let _ = self.tt.draw_text_single_line(&mut self.fb, (panel.x + panel.w / 2) as i32, ly, half_w as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Left, right_ref[i], pal.text_secondary, ly, ly + 28);
                     }
                 }
             }
@@ -12192,6 +12538,127 @@ pub(crate) fn compute_modal_viewport_layout(
         foot_px,
         foot_lh,
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SavedWifiLayout {
+    pub compact: bool,
+    pub tiny: bool,
+    pub margin_x: u32,
+    pub avail_w: u32,
+    pub title_y: u32,
+    pub title_px: f32,
+    pub title_lh: f32,
+    pub content_top: u32,
+    pub row_px: f32,
+    pub row_lh: f32,
+    pub meta_px: f32,
+    pub meta_lh: f32,
+    pub row_h: u32,
+    pub row_step: u32,
+    pub row_radius: f32,
+    pub icon_sz: u32,
+    pub ic_pad: u32,
+    pub ic_gap: u32,
+    pub col_gap: u32,
+    pub max_vis: usize,
+}
+
+pub(crate) fn compute_saved_wifi_layout(w: u32, h: u32, text_scale: TextScale) -> SavedWifiLayout {
+    let tiny = w <= 360 || h <= 260;
+    let compact = w < 640 || h < 520;
+    let narrow = tiny && w < 280;
+    let margin_x = if tiny { 10u32 } else if compact { 16u32 } else { 48u32 };
+    let avail_w = w.saturating_sub(margin_x.saturating_mul(2)).max(w.min(120)).max(1);
+    let hd = TypeMetrics::for_role(TypeRole::Heading, text_scale);
+    let rw = TypeMetrics::for_role(TypeRole::Row, text_scale);
+    let mt = TypeMetrics::for_role(TypeRole::Meta, text_scale);
+
+    let title_y = if compact { 32u32 } else { 52u32 };
+    let title_px = if tiny {
+        (hd.px * 0.40).clamp(14.0, 17.0)
+    } else if compact {
+        (hd.px * 0.56).clamp(18.0, 24.0)
+    } else {
+        hd.px * 0.9
+    };
+    let title_lh = if compact { (title_px * 1.22).ceil() } else { hd.line_h };
+    let content_top = if compact {
+        title_y + title_lh.ceil() as u32 + if tiny { 5 } else { 6 }
+    } else {
+        132u32
+    };
+    let row_px = if narrow {
+        (rw.px * 0.46).clamp(11.5, 13.0)
+    } else if tiny {
+        (rw.px * 0.50).clamp(12.0, 14.0)
+    } else if compact {
+        (rw.px * 0.68).clamp(14.0, 18.0)
+    } else {
+        rw.px * 0.92
+    };
+    let row_lh = if compact { (row_px * 1.22).ceil() } else { rw.line_h };
+    let meta_px = if narrow {
+        (mt.px * 0.50).clamp(10.5, 11.5)
+    } else if tiny {
+        (mt.px * 0.55).clamp(11.0, 12.5)
+    } else if compact {
+        (mt.px * 0.72).clamp(12.5, 15.5)
+    } else {
+        mt.px
+    };
+    let meta_lh = if compact { (meta_px * 1.22).ceil() } else { mt.line_h };
+    let row_h = if tiny {
+        if h <= 260 { 32u32 } else { 36u32 }
+    } else if compact {
+        40u32
+    } else {
+        68u32
+    };
+    let row_gap = if tiny { 3u32 } else { 4u32 };
+    let row_step = row_h + row_gap;
+    let avail_h = h.saturating_sub(content_top + if tiny { 6 } else { 8 });
+    let max_vis = ((avail_h + row_gap) / row_step).max(1) as usize;
+    SavedWifiLayout {
+        compact,
+        tiny,
+        margin_x,
+        avail_w,
+        title_y,
+        title_px,
+        title_lh,
+        content_top,
+        row_px,
+        row_lh,
+        meta_px,
+        meta_lh,
+        row_h,
+        row_step,
+        row_radius: if tiny { RADIUS_SM } else { RADIUS_MD },
+        icon_sz: if tiny { 16u32 } else if compact { 20u32 } else { 24u32 },
+        ic_pad: if tiny { 8u32 } else if compact { 12u32 } else { 20u32 },
+        ic_gap: if tiny { 6u32 } else if compact { 8u32 } else { 16u32 },
+        col_gap: if tiny { 6u32 } else if compact { 8u32 } else { 12u32 },
+        max_vis,
+    }
+}
+
+fn fit_saved_wifi_pair<'a>(
+    avail: u32,
+    col_gap: u32,
+    row_px: f32,
+    meta_px: f32,
+    cands: &[(&'a str, &'a str)],
+    mut measure: impl FnMut(f32, u16, &str) -> f32,
+) -> (&'a str, &'a str) {
+    for &(l, v) in cands {
+        let lw = measure(row_px, 500, l).ceil() as u32 + 2;
+        let vw = measure(meta_px, 400, v).ceil() as u32 + 2;
+        if lw + col_gap + vw <= avail {
+            return (l, v);
+        }
+    }
+    *cands.last().unwrap_or(&("", ""))
 }
 
 pub(crate) fn sync_conflict_copy(compact: bool) -> (&'static str, [&'static str; 3]) {
@@ -19784,6 +20251,96 @@ mod deck_tree_and_reset_ui_tests {
         assert_eq!(app.scroll_y, (max_long - 72).max(0));
         assert!(app.fb.count_non_bg_pixels(vp, pal.bg_canvas) > 0);
 
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_actions_quick_controls_and_saved_wifi_compact_list_regressions() {
+        let mut tt = TrueTypeRenderer::load_default();
+        for &(w, h) in &[(240u32, 320u32), (320, 240), (480, 320), (1024, 768)] {
+            for &scale in &[TextScale::Default, TextScale::Large] {
+                let ca = compute_modal_viewport_layout(w, h, scale, 760, 58, 4, 12, false, false, false);
+                assert!(ca.max_vis >= 5 && ca.title_y + ca.title_lh.ceil() as u32 <= ca.list_y);
+                assert!(ca.list_y + (ca.max_vis as u32 - 1) * ca.row_step + ca.row_h <= ca.panel.y + ca.panel.h);
+                let (cs, ce) = compute_visible_window(12, 11, ca.max_vis);
+                assert!(11 >= cs && 11 < ce);
+
+                let qc = compute_modal_viewport_layout(w, h, scale, 760, 54, 4, 7, false, false, false);
+                assert!(qc.max_vis >= 5 && qc.list_y + (qc.max_vis as u32 - 1) * qc.row_step + qc.row_h <= qc.panel.y + qc.panel.h);
+                let (qs, qe) = compute_visible_window(7, 6, qc.max_vis);
+                assert!(6 >= qs && 6 < qe);
+                if w == 1024 && h == 768 {
+                    assert_eq!(qc.max_vis, 7);
+                    assert!(qc.panel.h + 112 <= h - 32);
+                }
+                let q_narrow = qc.tiny && w < 280;
+                let q_rpx = if q_narrow { qc.row_px.min(12.5) } else { qc.row_px };
+                let q_vpx = if q_narrow { qc.sub_px.min(11.0) } else { qc.sub_px };
+                let q_pad = if qc.tiny { 8u32 } else if qc.compact { 12 } else { 18 };
+                let q_gap = if qc.tiny { 6u32 } else if qc.compact { 10 } else { 14 };
+                let q_avail = qc.inner_w.saturating_sub(q_pad * 2 + qc.icon_sz + q_gap);
+                let open_w = tt.measure_text_width(q_vpx, 400, "Open >").ceil() as u32 + 2;
+                for lbl in ["Return to Home", "Power & restart"] {
+                    let lw = tt.measure_text_width(q_rpx, 500, lbl).ceil() as u32 + 2;
+                    assert!(lw + (if qc.tiny { 6 } else { 10 }) + open_w <= q_avail, "{lbl} clipped at {w}x{h} {scale:?}");
+                }
+
+                let sw = compute_saved_wifi_layout(w, h, scale);
+                assert!(sw.max_vis >= 5 && sw.title_y + sw.title_lh.ceil() as u32 <= sw.content_top);
+                assert!(sw.content_top + (sw.max_vis as u32 - 1) * sw.row_step + sw.row_h <= h);
+                let (ws, we) = compute_visible_window(6, 5, sw.max_vis);
+                assert!(5 >= ws && 5 < we);
+                let sw_avail = sw.avail_w.saturating_sub(sw.ic_pad * 2 + sw.icon_sz + sw.ic_gap);
+                let act_w = tt.measure_text_width(sw.meta_px, 400, "Forget >").ceil() as u32 + 2;
+                let name_w = sw_avail.saturating_sub(act_w + sw.col_gap);
+                let s1 = format_framed_middle_ellipsis("", "Medical-Campus-Clinic-North-5G", "", name_w as f32, &mut |s| tt.measure_text_width(sw.row_px, 500, s));
+                let s2 = format_framed_middle_ellipsis("", "Medical-Campus-Clinic-South-2G", "", name_w as f32, &mut |s| tt.measure_text_width(sw.row_px, 500, s));
+                assert!(s1.starts_with("Med") && s1.ends_with("-5G") && s2.ends_with("-2G") && s1 != s2);
+                assert_eq!(tt.ellipsize_to_width(name_w as f32, sw.row_px, 500, &s1), s1);
+                let cands = [("Forget all saved networks", "4 networks >"), ("Forget all saved", "4 networks >"), ("Forget all", "4 networks >"), ("Forget all", "4 >")];
+                let (fl, fv) = fit_saved_wifi_pair(sw_avail, sw.col_gap, sw.row_px, sw.meta_px, &cands, |px, wt, s| tt.measure_text_width(px, wt, s));
+                assert!(fl.contains("all") && fv.ends_with('>'));
+                if w == 1024 {
+                    assert_eq!(fl, "Forget all saved networks");
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gnosis_list_repair_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = StudyApp::open_with_size(&dir, Box::new(DeterministicClock::new(1_760_003_100, 100)), 320, 240).unwrap();
+        app.text_scale = TextScale::Large;
+        let pal = ThemePalette::for_mode_and_accent(app.theme_mode, app.accent_color);
+
+        app.overlay = Overlay::CardActions;
+        app.overlay_idx = 11;
+        app.render_frame();
+        let ca = compute_modal_viewport_layout(320, 240, TextScale::Large, 760, 58, 4, 12, false, false, false);
+        assert!(app.fb.count_non_bg_pixels(DirtyRect { x: ca.panel.x + ca.pad_x, y: ca.list_y + (ca.max_vis as u32 - 1) * ca.row_step, w: ca.inner_w, h: ca.row_h }, pal.bg_elevated) > 0);
+
+        app.overlay = Overlay::QuickControls;
+        app.overlay_idx = 6;
+        app.render_frame();
+        let qc = compute_modal_viewport_layout(320, 240, TextScale::Large, 760, 54, 4, 7, false, false, false);
+        assert!(app.fb.count_non_bg_pixels(DirtyRect { x: qc.panel.x + qc.pad_x, y: qc.list_y + (qc.max_vis as u32 - 1) * qc.row_step, w: qc.inner_w, h: qc.row_h }, pal.bg_elevated) > 0);
+
+        app.overlay = Overlay::None;
+        app.activity = Activity::Settings;
+        app.settings_page = SettingsPage::SavedWifi;
+        app.saved_wifi_ssids = vec!["Medical-Campus-Hospital-Wing-01".into(), "Medical-Campus-Hospital-Wing-02".into(), "Medical-Campus-Hospital-Wing-03".into()];
+        app.settings_sub_idx = 3;
+        app.render_frame();
+        let sw = compute_saved_wifi_layout(320, 240, TextScale::Large);
+        let row_px_bytes = |fb: &Framebuffer, y: u32| -> Vec<u8> {
+            let stride = fb.width() as usize * 4;
+            (0..sw.row_h).flat_map(|dy| fb.pixels()[((y + dy) as usize * stride + sw.margin_x as usize * 4)..((y + dy) as usize * stride + (sw.margin_x + sw.avail_w) as usize * 4)].iter().copied()).collect()
+        };
+        let r0 = row_px_bytes(&app.fb, sw.content_top);
+        let r1 = row_px_bytes(&app.fb, sw.content_top + sw.row_step);
+        assert_ne!(r0, r1, "shared-prefix SavedWifi SSIDs must render distinctly");
+        assert!(app.fb.count_non_bg_pixels(DirtyRect { x: sw.margin_x, y: sw.content_top + 3 * sw.row_step, w: sw.avail_w, h: sw.row_h }, pal.bg_canvas) > 0);
         let _ = app.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

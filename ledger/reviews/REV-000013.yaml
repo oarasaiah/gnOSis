@@ -1,0 +1,30 @@
+id: REV-000013
+kind: review
+started_utc: "2026-12-29T21:18:40Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R05, R06, R08, R10, R18]
+gate: G3
+status: failed
+commit_before: "6ebc5ac9869610198d67c3f9cc85b417a6e4323d"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Readable Deck Options, menus, saved networks and optional CJK fallback"
+environment:
+  hardware: "R36 temporary offscreen buffers, no slot or live collection writes"
+  host: "Offline workspace tests with optional fixture font plus desktop preview"
+expected: "Readable choices, correct focus, distinct fallback glyphs and bounded memory."
+actual: |
+  Interrupted worker sessions resumed. Rejected an intermediate duplicate renderer and
+  processor-specific constants. The Linux loader now uses the existing locked libc.
+  Workspace passed 183 tests and preview passed 127 overlapping tests.
+  Matched 1104 renders across six geometries. Frames containing ellipses fell from 526
+  to 125. All 1200 deck row indices agreed. After the narrow-only adjustment the 240x320
+  retest passed 160 draws, 200 indices and eight focus checks.
+  Prior to the narrow adjustment a separate R36 diagnostic at 320x240 rendered readable
+  Chinese and Japanese with a supplied font. Reader process PSS rose by 3746 KiB and
+  that increment remained after returning Home. Repeated draws showed no additional growth.
+  Font data remains external. Other scripts and the long-term memory policy need review.
+  ARM release c68e8f7c0e9b67d6570257631a3676354a6b4ff2f9bd078fc471d84a553c8552
+  passed its ABI check and the unprivileged in-memory four-grade and clock-guard check.
+  The build connection was interrupted. Verified the surviving remote artifact by hash.
+  Release criteria still fail pending physical playback, rollback, power and account tests.

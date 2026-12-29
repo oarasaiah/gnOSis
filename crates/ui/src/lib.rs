@@ -1377,11 +1377,93 @@ impl Default for Framebuffer {
     }
 }
 
+const DEFAULT_CJK_FONT_PATH: &str = "/data/fonts/DroidSansFallbackFull.ttf";
+const MAX_CJK_FONT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CjkFallbackState {
+    Unloaded,
+    Loaded,
+    Unavailable,
+}
+
+fn text_needs_cjk_fallback(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0x1100..=0x11FF
+                    | 0x2E80..=0x33FF
+                    | 0x3400..=0x4DBF
+                    | 0x4E00..=0x9FFF
+                    | 0xAC00..=0xD7AF
+                    | 0xF900..=0xFAFF
+                    | 0xFE30..=0xFE4F
+                    | 0xFF00..=0xFFEF
+                    | 0x20000..=0x323AF
+            )
+        })
+}
+
+fn cjk_fallback_font_path() -> std::path::PathBuf {
+    std::env::var_os("ULTRAX_CJK_FONT_PATH")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CJK_FONT_PATH))
+}
+
+fn read_bounded_regular_font_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink()
+        || !lmeta.file_type().is_file()
+        || lmeta.len() == 0
+        || lmeta.len() > max_bytes as u64
+    {
+        return None;
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts.open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.file_type().is_file()
+        || fmeta.len() == 0
+        || fmeta.len() > max_bytes as u64
+        || fmeta.len() != lmeta.len()
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return None;
+        }
+    }
+
+    let mut bytes = vec![0u8; fmeta.len() as usize];
+    file.read_exact(&mut bytes).ok()?;
+    let mut extra = [0u8; 1];
+    match file.read_exact(&mut extra) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Some(bytes),
+        _ => None,
+    }
+}
+
 /// Real anti-aliased TrueType Unicode text rasterizer powered by `cosmic-text` (falls back cleanly if TTF absent).
 pub struct TrueTypeRenderer {
     font_system: cosmic_text::FontSystem,
     swash_cache: cosmic_text::SwashCache,
     has_font: bool,
+    cjk_fallback: CjkFallbackState,
     loaded_path: Option<String>,
     render_ops_since_clear: usize,
     swash_clear_threshold: usize,
@@ -1437,11 +1519,37 @@ impl TrueTypeRenderer {
             font_system,
             swash_cache: cosmic_text::SwashCache::new(),
             has_font,
+            cjk_fallback: CjkFallbackState::Unloaded,
             loaded_path,
             render_ops_since_clear: 0,
             swash_clear_threshold: 512,
             swash_est_bytes: 0,
             max_swash_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    fn try_load_cjk_fallback_from_path(&mut self, path: &Path, max_bytes: usize) -> bool {
+        if self.cjk_fallback != CjkFallbackState::Unloaded {
+            return self.cjk_fallback == CjkFallbackState::Loaded;
+        }
+        self.cjk_fallback = CjkFallbackState::Unavailable;
+        let Some(bytes) = read_bounded_regular_font_file(path, max_bytes) else {
+            return false;
+        };
+        let before = self.font_system.db().faces().count();
+        self.font_system.db_mut().load_font_data(bytes);
+        if self.font_system.db().faces().count() > before {
+            self.cjk_fallback = CjkFallbackState::Loaded;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_cjk_fallback_for_text(&mut self, text: &str) {
+        if self.cjk_fallback == CjkFallbackState::Unloaded && text_needs_cjk_fallback(text) {
+            let path = cjk_fallback_font_path();
+            self.try_load_cjk_fallback_from_path(&path, MAX_CJK_FONT_BYTES);
         }
     }
 
@@ -1498,6 +1606,7 @@ impl TrueTypeRenderer {
         if !self.has_font {
             return fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
         }
+        self.ensure_cjk_fallback_for_text(text);
         use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping};
         let line_h = (font_size * 1.32).round();
         let metrics = Metrics::new(font_size, line_h);
@@ -1569,6 +1678,7 @@ impl TrueTypeRenderer {
             let h = fb.draw_text(x, y, (font_size / 8.0).round().max(1.0) as u32, text, rgba);
             return (max_w as i32, h);
         }
+        self.ensure_cjk_fallback_for_text(text);
         use cosmic_text::{Align, Attrs, Buffer, Color, Family, Metrics, Shaping, Style, Weight};
         let metrics = Metrics::new(font_size, line_h.max(font_size * 1.1));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
@@ -1632,6 +1742,7 @@ impl TrueTypeRenderer {
         if !self.has_font || text.is_empty() {
             return (text.chars().count() as f32) * font_size * 0.55;
         }
+        self.ensure_cjk_fallback_for_text(text);
         use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
         let line_h = (font_size * 1.2).max(font_size + 2.0);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_h));
@@ -1740,6 +1851,78 @@ mod glyph_verification_tests {
         let _ = tt.draw_text_into(&mut fb, 20, 100, 960.0, 24.0, "الطب القلبي", [240, 245, 250, 255]);
         let rtl_px = fb.count_non_bg_pixels(DirtyRect { x: 20, y: 100, w: 900, h: 48 }, bg);
         assert!(rtl_px > 50, "Arabic RTL rendered too few pixels: {rtl_px}");
+    }
+
+    #[test]
+    fn cjk_fallback_is_lazy_for_latin_and_bounded_safe_without_retries() {
+        assert!(!text_needs_cjk_fallback("Latin 123 α β ± الطب"));
+        assert!(text_needs_cjk_fallback("中文"));
+        assert!(text_needs_cjk_fallback("Hello 日本語"));
+
+        let mut fb = Framebuffer::with_size(240, 80);
+        let mut tt = TrueTypeRenderer::load_default();
+        assert_eq!(tt.cjk_fallback, CjkFallbackState::Unloaded);
+        let _ = tt.measure_text_width(20.0, 400, "Latin medical αβ");
+        let _ = tt.draw_text_styled(&mut fb, 8, 8, 220.0, 20.0, 24.0, 400, false, TextAlign::Left, "Latin only", [240; 4], 0, 80);
+        assert_eq!(tt.cjk_fallback, CjkFallbackState::Unloaded);
+
+        let local_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-Regular.ttf");
+        assert!(read_bounded_regular_font_file(&local_font, MAX_CJK_FONT_BYTES).is_some());
+        assert!(read_bounded_regular_font_file(&local_font, 64).is_none());
+        assert!(read_bounded_regular_font_file(Path::new(env!("CARGO_MANIFEST_DIR")), MAX_CJK_FONT_BYTES).is_none());
+
+        let pid = std::process::id();
+        #[cfg(unix)]
+        {
+            let link = std::env::temp_dir().join(format!("ultrax_cjk_link_{pid}.ttf"));
+            let _ = std::fs::remove_file(&link);
+            if std::os::unix::fs::symlink(&local_font, &link).is_ok() {
+                let res = read_bounded_regular_font_file(&link, MAX_CJK_FONT_BYTES);
+                let _ = std::fs::remove_file(&link);
+                assert!(res.is_none(), "symlinks must be rejected");
+            }
+        }
+
+        let bad = std::env::temp_dir().join(format!("ultrax_cjk_bad_{pid}.ttf"));
+        let _ = std::fs::write(&bad, b"not-a-font");
+        let loaded_bad = tt.try_load_cjk_fallback_from_path(&bad, MAX_CJK_FONT_BYTES);
+        let _ = std::fs::remove_file(&bad);
+        assert!(!loaded_bad);
+        assert_eq!(tt.cjk_fallback, CjkFallbackState::Unavailable);
+        // Must not retry once marked unavailable even if given a valid font path.
+        assert!(!tt.try_load_cjk_fallback_from_path(&local_font, MAX_CJK_FONT_BYTES));
+
+        let mut tt2 = TrueTypeRenderer::load_default();
+        let before = tt2.font_system.db().faces().count();
+        assert!(tt2.try_load_cjk_fallback_from_path(&local_font, MAX_CJK_FONT_BYTES));
+        assert_eq!(tt2.cjk_fallback, CjkFallbackState::Loaded);
+        assert!(tt2.font_system.db().faces().count() > before);
+    }
+
+    #[test]
+    fn opt_in_cjk_fallback_env_renders_distinct_glyphs_for_zhong_wen() {
+        if std::env::var_os("ULTRAX_CJK_FONT_PATH").filter(|v| !v.is_empty()).is_none() {
+            return;
+        }
+        let bg = [18, 22, 28, 255];
+        let fg = [240, 245, 250, 255];
+        let mut tt = TrueTypeRenderer::load_default();
+        assert_eq!(tt.cjk_fallback, CjkFallbackState::Unloaded);
+        let _ = tt.measure_text_width(24.0, 400, "Latin");
+        assert_eq!(tt.cjk_fallback, CjkFallbackState::Unloaded);
+        assert!(tt.measure_text_width(24.0, 400, "中文") > 0.0);
+        assert_eq!(tt.cjk_fallback, CjkFallbackState::Loaded);
+
+        let mut fb_a = Framebuffer::with_size(96, 64);
+        let mut fb_b = Framebuffer::with_size(96, 64);
+        fb_a.fill_rect(DirtyRect::full(96, 64), bg);
+        fb_b.fill_rect(DirtyRect::full(96, 64), bg);
+        let _ = tt.draw_text_styled(&mut fb_a, 12, 12, 72.0, 28.0, 34.0, 400, false, TextAlign::Left, "中", fg, 0, 64);
+        let _ = tt.draw_text_styled(&mut fb_b, 12, 12, 72.0, 28.0, 34.0, 400, false, TextAlign::Left, "文", fg, 0, 64);
+        assert!(fb_a.count_non_bg_pixels(DirtyRect::full(96, 64), bg) > 20);
+        assert!(fb_b.count_non_bg_pixels(DirtyRect::full(96, 64), bg) > 20);
+        assert_ne!(fb_a.pixels(), fb_b.pixels(), "fallback must supply distinct glyphs for 中文");
     }
 }
 

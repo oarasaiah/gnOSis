@@ -426,168 +426,161 @@ impl DeckOptionsUiState {
     ) {
         let w = fb.width();
         let h = fb.height();
-        let compact = w < 640 || h < 520;
-        let m = if compact {
-            if w <= 360 { 8u32 } else { 16u32 }
-        } else {
-            48u32
-        };
-        let avail_w = w.saturating_sub(m.saturating_mul(2)).max(1);
-        let hd = TypeMetrics::for_role(TypeRole::Heading, text_scale);
-        let rw = TypeMetrics::for_role(TypeRole::Row, text_scale);
-        let mt = TypeMetrics::for_role(TypeRole::Meta, text_scale);
-
-        let title_y = if compact { 30u32 } else { 52u32 };
-        let title_px = if compact {
-            (hd.px * 0.48).clamp(14.0, 20.0)
-        } else {
-            hd.px * 0.85
-        };
-        let title_lh = (title_px * 1.25).ceil();
-        let save_px = if compact {
-            (mt.px * 0.72).clamp(11.0, 16.0)
-        } else {
-            mt.px
-        };
-        let save_lh = (save_px * 1.25).ceil();
-        let save_w = if compact {
-            (avail_w / 4).clamp(48, 88).min(avail_w)
-        } else {
-            132u32.min(avail_w / 3).max(1)
-        };
-        let title_w = avail_w.saturating_sub(save_w.saturating_add(8)).max(1);
-        let save_x = m.saturating_add(avail_w.saturating_sub(save_w));
-        let save_y = title_y.saturating_add(if compact { 2 } else { 10 });
+        let dm = DeckOptionsMetrics::compute(w, h, text_scale);
+        let save_lbl = if self.dirty { "Unsaved" } else { "Saved" };
+        let save_w = (tt.measure_text_width(dm.save_px, 600, save_lbl).ceil() as u32 + 4)
+            .min(dm.avail_w / 3)
+            .max(1);
+        let title_w = dm.avail_w.saturating_sub(save_w.saturating_add(8)).max(1);
+        let save_x = dm.m.saturating_add(dm.avail_w.saturating_sub(save_w));
+        let save_y = dm.title_y.saturating_add(if dm.compact { 2 } else { 10 });
 
         let title = format!("Deck Options · {}", crate::app::normalize_deck_name_display(&self.snap.deck_name));
         let _ = tt.draw_text_single_line(
             fb,
-            m as i32,
-            title_y as i32,
+            dm.m as i32,
+            dm.title_y as i32,
             title_w as f32,
-            title_px,
-            title_lh,
+            dm.title_px,
+            dm.title_lh,
             600,
             TextAlign::Left,
             &title,
             pal.text_primary,
-            title_y.saturating_sub(4) as i32,
-            title_y.saturating_add(title_lh as u32).saturating_add(6).min(h) as i32,
+            dm.title_y.saturating_sub(4) as i32,
+            dm.title_y.saturating_add(dm.title_lh as u32).saturating_add(6).min(h) as i32,
         );
-        let save_lbl = if self.dirty { "Unsaved" } else { "Saved" };
         let _ = tt.draw_text_single_line(
             fb,
             save_x as i32,
             save_y as i32,
             save_w as f32,
-            save_px,
-            save_lh,
+            dm.save_px,
+            dm.save_lh,
             600,
             TextAlign::Right,
             save_lbl,
             if self.dirty { pal.accent_solid } else { pal.text_secondary },
             save_y.saturating_sub(4) as i32,
-            save_y.saturating_add(save_lh as u32).saturating_add(6).min(h) as i32,
+            save_y.saturating_add(dm.save_lh as u32).saturating_add(6).min(h) as i32,
         );
 
-        // 7-tab strip (L1 / R1 to switch) — safe width math across 320x240..1280x720
-        let tab_y = if compact { 56u32 } else { 108u32 };
-        let tab_h = if compact { 24u32 } else { 40u32 };
-        let gap = if compact {
-            if w <= 360 { 2u32 } else { 4u32 }
-        } else {
-            8u32
-        };
-        let tab_count = DeckOptionsTab::ALL.len() as u32;
-        let total_gaps = gap.saturating_mul(tab_count.saturating_sub(1));
-        let tab_w = (avail_w.saturating_sub(total_gaps) / tab_count).max(1);
-        let tab_px = if compact {
-            (mt.px * 0.56).clamp(10.0, 14.0)
-        } else {
-            mt.px * 0.92
-        };
-        let tab_lh = (tab_px * 1.2).ceil();
-        let tab_pad = if tab_w >= 16 {
-            if compact { 2u32 } else { 4u32 }
-        } else {
-            0u32
-        };
-        let tab_text_y = tab_y.saturating_add(tab_h.saturating_sub(tab_lh as u32) / 2);
-        for (i, t) in DeckOptionsTab::ALL.iter().enumerate() {
-            let x = m.saturating_add((i as u32).saturating_mul(tab_w.saturating_add(gap)));
-            let active = *t == self.tab;
-            let rect = DirtyRect { x, y: tab_y, w: tab_w, h: tab_h };
-            fb.fill_rounded_rect(rect, RADIUS_MD, if active { pal.accent_solid } else { pal.bg_surface });
-            let fg = if active { [255, 255, 255, 255] } else { pal.text_secondary };
-            let _ = tt.draw_text_single_line(
-                fb,
-                x.saturating_add(tab_pad) as i32,
-                tab_text_y as i32,
-                tab_w.saturating_sub(tab_pad.saturating_mul(2)).max(1) as f32,
-                tab_px,
-                tab_lh,
-                if active { 600 } else { 400 },
-                TextAlign::Center,
-                t.label(),
-                fg,
-                tab_y as i32,
-                tab_y.saturating_add(tab_h).min(h) as i32,
-            );
+        // Tab strip (L1 / R1) — full labels or measured single-tab pager on narrow screens
+        let tab_text_y = dm.tab_y.saturating_add(dm.tab_h.saturating_sub(dm.tab_lh as u32) / 2);
+        let tab_clip_b = dm.tab_y.saturating_add(dm.tab_h).min(h) as i32;
+        let label_widths: Vec<u32> = DeckOptionsTab::ALL
+            .iter()
+            .map(|t| tt.measure_text_width(dm.tab_px, 600, t.label()).ceil() as u32 + 2)
+            .collect();
+        let side_w = tt
+            .measure_text_width(dm.tab_px, 600, "L1")
+            .max(tt.measure_text_width(dm.tab_px, 600, "R1"))
+            .ceil() as u32
+            + dm.tab_pad.saturating_mul(2)
+            + 2;
+        match plan_tab_strip(dm.avail_w, dm.tab_gap, dm.tab_pad, side_w, &label_widths) {
+            TabStripPlan::All(slots) => {
+                for (i, &(dx, tw)) in slots.iter().enumerate() {
+                    let t = DeckOptionsTab::ALL[i];
+                    let active = t == self.tab;
+                    let (bg, fg) = tab_colors(pal, active);
+                    let rect = DirtyRect { x: dm.m.saturating_add(dx), y: dm.tab_y, w: tw, h: dm.tab_h };
+                    fb.fill_rounded_rect(rect, RADIUS_MD, bg);
+                    let _ = tt.draw_text_single_line(
+                        fb,
+                        rect.x.saturating_add(dm.tab_pad) as i32,
+                        tab_text_y as i32,
+                        tw.saturating_sub(dm.tab_pad.saturating_mul(2)).max(1) as f32,
+                        dm.tab_px,
+                        dm.tab_lh,
+                        if active { 600 } else { 400 },
+                        TextAlign::Center,
+                        t.label(),
+                        fg,
+                        dm.tab_y as i32,
+                        tab_clip_b,
+                    );
+                }
+            }
+            TabStripPlan::Single { left_w, center_x, center_w, right_x, right_w } => {
+                let (inact_bg, inact_fg) = tab_colors(pal, false);
+                let (act_bg, act_fg) = tab_colors(pal, true);
+                for (px_x, px_w, cap) in [(dm.m, left_w, "L1"), (dm.m.saturating_add(right_x), right_w, "R1")] {
+                    let r = DirtyRect { x: px_x, y: dm.tab_y, w: px_w, h: dm.tab_h };
+                    fb.fill_rounded_rect(r, RADIUS_MD, inact_bg);
+                    let _ = tt.draw_text_single_line(
+                        fb,
+                        r.x as i32,
+                        tab_text_y as i32,
+                        r.w as f32,
+                        dm.tab_px,
+                        dm.tab_lh,
+                        600,
+                        TextAlign::Center,
+                        cap,
+                        inact_fg,
+                        dm.tab_y as i32,
+                        tab_clip_b,
+                    );
+                }
+                let center_r = DirtyRect { x: dm.m.saturating_add(center_x), y: dm.tab_y, w: center_w, h: dm.tab_h };
+                fb.fill_rounded_rect(center_r, RADIUS_MD, act_bg);
+                let inner_w = center_w.saturating_sub(dm.tab_pad.saturating_mul(2)).max(1) as f32;
+                let with_idx = pager_tab_label(self.tab);
+                let title_txt = if tt.measure_text_width(dm.tab_px, 600, &with_idx) <= inner_w {
+                    with_idx.as_str()
+                } else {
+                    self.tab.label()
+                };
+                let _ = tt.draw_text_single_line(
+                    fb,
+                    center_r.x.saturating_add(dm.tab_pad) as i32,
+                    tab_text_y as i32,
+                    inner_w,
+                    dm.tab_px,
+                    dm.tab_lh,
+                    600,
+                    TextAlign::Center,
+                    title_txt,
+                    act_fg,
+                    dm.tab_y as i32,
+                    tab_clip_b,
+                );
+            }
         }
 
-        // Scrollable rows (up to 8 visible; clamp focused index so focus is always visible)
+        // Scrollable rows (focused row expands when label + value overflow one line; never overlaps footer)
         let rows = self.rows();
         let clamped_idx = if rows.is_empty() { 0 } else { self.row_idx.min(rows.len() - 1) };
-        let row_y0 = tab_y
-            .saturating_add(tab_h)
-            .saturating_add(if compact { 6 } else { 18 });
-        let footer_h = if compact { 22u32 } else { 46u32 };
-        let row_h = if compact {
-            if h <= 280 { 30u32 } else { 44u32 }
-        } else {
-            60u32
-        };
-        let row_gap = if compact { 4u32 } else { 6u32 };
-        let row_step = row_h.saturating_add(row_gap);
-        let rows_avail_h = h.saturating_sub(row_y0.saturating_add(footer_h));
-        let max_vis = (rows_avail_h / row_step.max(1)).clamp(1, 8) as usize;
-        let start = if clamped_idx >= max_vis { clamped_idx + 1 - max_vis } else { 0 };
+        let focused_plan = rows
+            .get(clamped_idx)
+            .map(|(label, value)| plan_focused_row(tt, label, value, &dm));
+        let focused_h = focused_plan.as_ref().map(|p| p.height).unwrap_or(dm.row_h);
+        let (start, end) = compute_row_window(
+            rows.len(),
+            clamped_idx,
+            dm.rows_avail_h,
+            focused_h,
+            dm.row_h,
+            dm.row_gap,
+        );
 
-        let pad_x = if compact { 8u32 } else { 20u32 };
-        let col_gap = if compact { 8u32 } else { 16u32 };
-        let inner_w = avail_w.saturating_sub(pad_x.saturating_mul(2)).max(1);
-        let val_w = if compact {
-            (inner_w.saturating_mul(42) / 100).max(1)
-        } else {
-            290u32.min(inner_w / 2).max(1)
-        };
-        let lbl_w = inner_w.saturating_sub(val_w.saturating_add(col_gap)).max(1);
-        let lbl_x = m.saturating_add(pad_x);
-        let val_x = m.saturating_add(avail_w.saturating_sub(pad_x.saturating_add(val_w)));
-        let lbl_px = if compact {
-            (rw.px * 0.56).clamp(11.0, 17.0)
-        } else {
-            rw.px * 0.92
-        };
-        let lbl_lh = (lbl_px * 1.25).ceil();
-        let val_px = if compact {
-            (mt.px * 0.65).clamp(11.0, 16.0)
-        } else {
-            mt.px
-        };
-        let val_lh = (val_px * 1.25).ceil();
-
-        let mut y = row_y0;
-        for i in start..(start + max_vis).min(rows.len()) {
+        let lbl_x = dm.m.saturating_add(dm.pad_x);
+        let mut y = dm.row_y0;
+        for i in start..end {
             let (label, value) = &rows[i];
             let focused = i == clamped_idx;
+            let cur_h = if focused { focused_h } else { dm.row_h };
+            if y.saturating_add(cur_h) > dm.rows_bottom {
+                break;
+            }
             let is_destructive = self.tab == DeckOptionsTab::Presets && i == 4;
-            let rect = DirtyRect { x: m, y, w: avail_w, h: row_h };
+            let rect = DirtyRect { x: dm.m, y, w: dm.avail_w, h: cur_h };
             fb.fill_rounded_rect(rect, RADIUS_MD, if focused { pal.focus_fill } else { pal.bg_canvas });
             if focused {
                 fb.stroke_rounded_rect_inset(rect, RADIUS_MD, 2.0, pal.focus_ring);
             } else {
-                fb.draw_hline(m, y.saturating_add(row_h.saturating_sub(1)), avail_w, pal.border_subtle);
+                fb.draw_hline(dm.m, y.saturating_add(cur_h.saturating_sub(1)), dm.avail_w, pal.border_subtle);
             }
             let lbl_col = if is_destructive { pal.status_error } else { pal.text_primary };
             let val_col = if is_destructive {
@@ -597,66 +590,102 @@ impl DeckOptionsUiState {
             } else {
                 pal.text_secondary
             };
-            let lbl_ty = y.saturating_add(row_h.saturating_sub(lbl_lh as u32) / 2);
-            let val_ty = y.saturating_add(row_h.saturating_sub(val_lh as u32) / 2);
-            let clip_y1 = y.saturating_add(row_h).min(h) as i32;
-            let _ = tt.draw_text_single_line(
-                fb,
-                lbl_x as i32,
-                lbl_ty as i32,
-                lbl_w as f32,
-                lbl_px,
-                lbl_lh,
-                400,
-                TextAlign::Left,
-                label,
-                lbl_col,
-                y as i32,
-                clip_y1,
-            );
-            let _ = tt.draw_text_single_line(
-                fb,
-                val_x as i32,
-                val_ty as i32,
-                val_w as f32,
-                val_px,
-                val_lh,
-                600,
-                TextAlign::Right,
-                value,
-                val_col,
-                y as i32,
-                clip_y1,
-            );
-            y = y.saturating_add(row_step);
+            let clip_y1 = y.saturating_add(cur_h).min(dm.rows_bottom) as i32;
+            if let Some(plan) = focused_plan.as_ref().filter(|p| focused && p.stacked) {
+                let lbl_lh_u = dm.lbl_lh as u32;
+                let val_lh_u = dm.val_lh as u32;
+                let block_h = (plan.label_lines.len() as u32)
+                    .saturating_mul(lbl_lh_u)
+                    .saturating_add(2)
+                    .saturating_add(val_lh_u);
+                let mut ly = y.saturating_add(cur_h.saturating_sub(block_h) / 2);
+                for line in &plan.label_lines {
+                    let _ = tt.draw_text_single_line(
+                        fb,
+                        lbl_x as i32,
+                        ly as i32,
+                        dm.inner_w as f32,
+                        dm.lbl_px,
+                        dm.lbl_lh,
+                        400,
+                        TextAlign::Left,
+                        line,
+                        lbl_col,
+                        y as i32,
+                        clip_y1,
+                    );
+                    ly = ly.saturating_add(lbl_lh_u);
+                }
+                let val_ty = ly.saturating_add(2);
+                let _ = tt.draw_text_single_line(
+                    fb,
+                    lbl_x as i32,
+                    val_ty as i32,
+                    dm.inner_w as f32,
+                    dm.val_px,
+                    dm.val_lh,
+                    600,
+                    TextAlign::Right,
+                    value,
+                    val_col,
+                    y as i32,
+                    clip_y1,
+                );
+            } else {
+                let lbl_need = tt.measure_text_width(dm.lbl_px, 400, label).ceil() as u32 + 1;
+                let val_need = tt.measure_text_width(dm.val_px, 600, value).ceil() as u32 + 1;
+                let (lbl_w, val_w) =
+                    plan_row_columns(dm.inner_w, dm.col_gap, lbl_need, val_need, dm.default_max_val);
+                let val_x = dm.m.saturating_add(dm.avail_w.saturating_sub(dm.pad_x.saturating_add(val_w)));
+                let lbl_ty = y.saturating_add(cur_h.saturating_sub(dm.lbl_lh as u32) / 2);
+                let val_ty = y.saturating_add(cur_h.saturating_sub(dm.val_lh as u32) / 2);
+                let _ = tt.draw_text_single_line(
+                    fb,
+                    lbl_x as i32,
+                    lbl_ty as i32,
+                    lbl_w as f32,
+                    dm.lbl_px,
+                    dm.lbl_lh,
+                    400,
+                    TextAlign::Left,
+                    label,
+                    lbl_col,
+                    y as i32,
+                    clip_y1,
+                );
+                let _ = tt.draw_text_single_line(
+                    fb,
+                    val_x as i32,
+                    val_ty as i32,
+                    val_w as f32,
+                    dm.val_px,
+                    dm.val_lh,
+                    600,
+                    TextAlign::Right,
+                    value,
+                    val_col,
+                    y as i32,
+                    clip_y1,
+                );
+            }
+            y = y.saturating_add(cur_h).saturating_add(dm.row_gap);
         }
 
-        // Footer legend
-        let footer_px = if compact {
-            (mt.px * 0.58).clamp(10.0, 14.0)
-        } else {
-            mt.px * 0.9
-        };
-        let footer_lh = (footer_px * 1.25).ceil();
-        let footer_top = h.saturating_sub(footer_h);
-        let footer_y = footer_top.saturating_add(footer_h.saturating_sub(footer_lh as u32) / 2);
-        let footer_txt = if w < 540 {
-            "[L1/R1] Tab · [</>] Adj · [A] Edit · [B] Save"
-        } else {
-            "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit / Run   [B] Save & Back"
-        };
+        // Footer legend (measured so [B] Save stays visible and unobstructed)
+        let footer_y = dm.footer_top.saturating_add(dm.footer_h.saturating_sub(dm.footer_lh as u32) / 2);
+        let footer_txt = fit_footer_text(tt, dm.avail_w as f32, dm.footer_px, &FOOTER_CANDIDATES);
         let _ = tt.draw_text_single_line(
             fb,
-            m as i32,
+            dm.m as i32,
             footer_y as i32,
-            avail_w as f32,
-            footer_px,
-            footer_lh,
+            dm.avail_w as f32,
+            dm.footer_px,
+            dm.footer_lh,
             400,
             TextAlign::Center,
             footer_txt,
             pal.text_secondary,
-            footer_top as i32,
+            dm.footer_top as i32,
             h as i32,
         );
     }
@@ -770,5 +799,526 @@ fn a_action_label(v: i32) -> &'static str {
         2 => "Answer Good",
         3 => "Answer Hard",
         _ => "Show reminder",
+    }
+}
+
+const FOOTER_CANDIDATES: [&str; 4] = [
+    "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit / Run   [B] Save & Back",
+    "[L1/R1] Tab · [</>] Adj · [A] Edit · [B] Save",
+    "L1/R1 Tab · </> Adj · A Edit · B Save",
+    "</> Adj · A Edit · B Save",
+];
+
+#[derive(Debug, Clone, Copy)]
+struct DeckOptionsMetrics {
+    compact: bool,
+    m: u32,
+    avail_w: u32,
+    title_y: u32,
+    title_px: f32,
+    title_lh: f32,
+    save_px: f32,
+    save_lh: f32,
+    tab_y: u32,
+    tab_h: u32,
+    tab_gap: u32,
+    tab_pad: u32,
+    tab_px: f32,
+    tab_lh: f32,
+    row_y0: u32,
+    rows_bottom: u32,
+    rows_avail_h: u32,
+    row_h: u32,
+    row_gap: u32,
+    pad_x: u32,
+    pad_y: u32,
+    col_gap: u32,
+    inner_w: u32,
+    default_max_val: u32,
+    lbl_px: f32,
+    lbl_lh: f32,
+    val_px: f32,
+    val_lh: f32,
+    footer_top: u32,
+    footer_h: u32,
+    footer_px: f32,
+    footer_lh: f32,
+}
+
+impl DeckOptionsMetrics {
+    fn compute(w: u32, h: u32, text_scale: TextScale) -> Self {
+        let compact = w < 640 || h < 520;
+        let tiny = w <= 360 || h <= 280;
+        let m = if compact {
+            if w <= 360 { 8u32 } else { 16u32 }
+        } else {
+            48u32
+        };
+        let avail_w = w.saturating_sub(m.saturating_mul(2)).max(1);
+        let hd = TypeMetrics::for_role(TypeRole::Heading, text_scale);
+        let rw = TypeMetrics::for_role(TypeRole::Row, text_scale);
+        let mt = TypeMetrics::for_role(TypeRole::Meta, text_scale);
+
+        let title_y = if compact { 30u32 } else { 52u32 };
+        let title_px = if tiny {
+            (hd.px * 0.36).clamp(13.0, 17.0)
+        } else if compact {
+            (hd.px * 0.48).clamp(14.0, 20.0)
+        } else {
+            hd.px * 0.85
+        };
+        let title_lh = (title_px * 1.25).ceil();
+        let save_px = if tiny {
+            (mt.px * 0.56).clamp(10.5, 13.5)
+        } else if compact {
+            (mt.px * 0.72).clamp(11.0, 16.0)
+        } else {
+            mt.px
+        };
+        let save_lh = (save_px * 1.25).ceil();
+
+        let tab_y = if compact { 56u32 } else { 108u32 };
+        let tab_h = if compact { 24u32 } else { 40u32 };
+        let tab_gap = if tiny { 4u32 } else if compact { 6u32 } else { 8u32 };
+        let tab_pad = if compact { 4u32 } else { 6u32 };
+        let tab_px = if tiny {
+            (mt.px * 0.50).clamp(10.5, 13.0)
+        } else if compact {
+            (mt.px * 0.56).clamp(10.5, 14.0)
+        } else {
+            mt.px * 0.92
+        };
+        let tab_lh = (tab_px * 1.2).ceil();
+
+        let footer_px = if tiny {
+            (mt.px * 0.44).clamp(9.5, 11.5)
+        } else if compact {
+            (mt.px * 0.54).clamp(10.5, 13.5)
+        } else {
+            mt.px * 0.9
+        };
+        let footer_lh = (footer_px * 1.25).ceil();
+        let footer_h = if compact { (footer_lh as u32 + 6).max(22) } else { 46u32 };
+        let footer_top = h.saturating_sub(footer_h);
+        let rows_bottom = footer_top.saturating_sub(if compact { 4 } else { 8 });
+        let row_y0 = tab_y
+            .saturating_add(tab_h)
+            .saturating_add(if compact { 6 } else { 18 });
+        let rows_avail_h = rows_bottom.saturating_sub(row_y0);
+        let row_h = if tiny { 28u32 } else if compact { 40u32 } else { 60u32 };
+        let row_gap = if compact { 4u32 } else { 6u32 };
+
+        let pad_x = if compact { 8u32 } else { 20u32 };
+        let pad_y = if tiny { 4u32 } else if compact { 6u32 } else { 8u32 };
+        let col_gap = if compact { 8u32 } else { 16u32 };
+        let inner_w = avail_w.saturating_sub(pad_x.saturating_mul(2)).max(1);
+        let default_max_val = if compact {
+            (inner_w.saturating_mul(42) / 100).max(1)
+        } else {
+            290u32.min(inner_w / 2).max(1)
+        };
+        let lbl_px = if tiny {
+            (rw.px * 0.42).clamp(11.0, 14.0)
+        } else if compact {
+            (rw.px * 0.56).clamp(11.0, 17.0)
+        } else {
+            rw.px * 0.92
+        };
+        let lbl_lh = (lbl_px * 1.25).ceil();
+        let val_px = if tiny {
+            (mt.px * 0.48).clamp(10.5, 13.0)
+        } else if compact {
+            (mt.px * 0.65).clamp(11.0, 16.0)
+        } else {
+            mt.px
+        };
+        let val_lh = (val_px * 1.25).ceil();
+
+        Self {
+            compact,
+            m,
+            avail_w,
+            title_y,
+            title_px,
+            title_lh,
+            save_px,
+            save_lh,
+            tab_y,
+            tab_h,
+            tab_gap,
+            tab_pad,
+            tab_px,
+            tab_lh,
+            row_y0,
+            rows_bottom,
+            rows_avail_h,
+            row_h,
+            row_gap,
+            pad_x,
+            pad_y,
+            col_gap,
+            inner_w,
+            default_max_val,
+            lbl_px,
+            lbl_lh,
+            val_px,
+            val_lh,
+            footer_top,
+            footer_h,
+            footer_px,
+            footer_lh,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabStripPlan {
+    All(Vec<(u32, u32)>),
+    Single {
+        left_w: u32,
+        center_x: u32,
+        center_w: u32,
+        right_x: u32,
+        right_w: u32,
+    },
+}
+
+fn tab_colors(pal: &ThemePalette, active: bool) -> ([u8; 4], [u8; 4]) {
+    if active {
+        (pal.accent_solid, pal.text_on_accent)
+    } else {
+        (pal.bg_surface, pal.text_secondary)
+    }
+}
+
+fn pager_tab_label(tab: DeckOptionsTab) -> String {
+    format!("{} ({}/{})", tab.label(), tab.index() + 1, DeckOptionsTab::ALL.len())
+}
+
+fn plan_tab_strip(
+    avail_w: u32,
+    gap: u32,
+    pad_x: u32,
+    side_w: u32,
+    label_widths: &[u32],
+) -> TabStripPlan {
+    let n = label_widths.len();
+    if n == 0 {
+        return TabStripPlan::All(Vec::new());
+    }
+    let total_gaps = gap.saturating_mul(n.saturating_sub(1) as u32);
+    let min_widths: Vec<u32> = label_widths
+        .iter()
+        .map(|&w| w.saturating_add(pad_x.saturating_mul(2)))
+        .collect();
+    let max_min = min_widths.iter().copied().max().unwrap_or(0);
+
+    if avail_w > total_gaps {
+        let equal_w = (avail_w - total_gaps) / (n as u32);
+        if equal_w >= max_min {
+            let slots = (0..n)
+                .map(|i| ((i as u32) * (equal_w + gap), equal_w))
+                .collect();
+            return TabStripPlan::All(slots);
+        }
+    }
+
+    let sum_min: u32 = min_widths.iter().copied().sum();
+    if sum_min.saturating_add(total_gaps) <= avail_w {
+        let extra = avail_w - sum_min - total_gaps;
+        let add_each = extra / (n as u32);
+        let mut rem = extra % (n as u32);
+        let mut slots = Vec::with_capacity(n);
+        let mut x = 0u32;
+        for &mw in &min_widths {
+            let w_i = mw + add_each + if rem > 0 { rem -= 1; 1 } else { 0 };
+            slots.push((x, w_i));
+            x = x.saturating_add(w_i).saturating_add(gap);
+        }
+        return TabStripPlan::All(slots);
+    }
+
+    let side = side_w.min(avail_w / 4).max(24);
+    let center_x = side.saturating_add(gap);
+    let right_x = avail_w.saturating_sub(side);
+    let center_w = right_x.saturating_sub(center_x.saturating_add(gap)).max(1);
+    TabStripPlan::Single {
+        left_w: side,
+        center_x,
+        center_w,
+        right_x,
+        right_w: side,
+    }
+}
+
+struct FocusedRowPlan {
+    stacked: bool,
+    label_lines: Vec<String>,
+    height: u32,
+}
+
+fn plan_focused_row(
+    tt: &mut TrueTypeRenderer,
+    label: &str,
+    value: &str,
+    dm: &DeckOptionsMetrics,
+) -> FocusedRowPlan {
+    let lbl_need = tt.measure_text_width(dm.lbl_px, 400, label).ceil() as u32 + 1;
+    let val_need = tt.measure_text_width(dm.val_px, 600, value).ceil() as u32 + 1;
+    if lbl_need.saturating_add(dm.col_gap).saturating_add(val_need) <= dm.inner_w {
+        return FocusedRowPlan {
+            stacked: false,
+            label_lines: Vec::new(),
+            height: dm.row_h.min(dm.rows_avail_h.max(1)),
+        };
+    }
+    let lbl_lh = dm.lbl_lh as u32;
+    let val_lh = dm.val_lh as u32;
+    let max_lbl_lines = (dm
+        .rows_avail_h
+        .saturating_sub(dm.pad_y.saturating_mul(2).saturating_add(val_lh).saturating_add(2))
+        / lbl_lh.max(1))
+    .clamp(1, 2) as usize;
+    let mut lines = crate::app::wrap_toast_lines(label, dm.inner_w as f32, max_lbl_lines, |s| {
+        tt.measure_text_width(dm.lbl_px, 400, s)
+    });
+    if lines.is_empty() {
+        lines.push(label.to_string());
+    }
+    let needed_h = dm
+        .pad_y
+        .saturating_mul(2)
+        .saturating_add((lines.len() as u32).saturating_mul(lbl_lh))
+        .saturating_add(2)
+        .saturating_add(val_lh);
+    FocusedRowPlan {
+        stacked: true,
+        label_lines: lines,
+        height: needed_h.max(dm.row_h).min(dm.rows_avail_h.max(1)),
+    }
+}
+
+fn plan_row_columns(
+    inner_w: u32,
+    col_gap: u32,
+    lbl_need: u32,
+    val_need: u32,
+    default_max_val: u32,
+) -> (u32, u32) {
+    if lbl_need.saturating_add(col_gap).saturating_add(val_need) <= inner_w {
+        let val_w = val_need.min(inner_w).max(1);
+        let lbl_w = inner_w.saturating_sub(val_w.saturating_add(col_gap)).max(1);
+        return (lbl_w, val_w);
+    }
+    let cap_val = if lbl_need.saturating_add(col_gap) < inner_w {
+        default_max_val.max(inner_w.saturating_sub(lbl_need.saturating_add(col_gap)))
+    } else {
+        default_max_val
+    };
+    let val_w = val_need
+        .min(cap_val)
+        .min(inner_w.saturating_sub(col_gap.saturating_add(1)).max(1))
+        .max(1);
+    let lbl_w = inner_w.saturating_sub(val_w.saturating_add(col_gap)).max(1);
+    (lbl_w, val_w)
+}
+
+fn compute_row_window(
+    total: usize,
+    focused: usize,
+    avail_h: u32,
+    focused_h: u32,
+    unfocused_h: u32,
+    gap: u32,
+) -> (usize, usize) {
+    if total == 0 || avail_h == 0 {
+        return (0, 0);
+    }
+    let clamped = focused.min(total - 1);
+    let step = unfocused_h.saturating_add(gap).max(1);
+    let extra = (avail_h.saturating_sub(focused_h) / step) as usize;
+    let vis = (1 + extra).min(total).min(8);
+    let start = if clamped >= vis { clamped + 1 - vis } else { 0 };
+    (start, (start + vis).min(total))
+}
+
+fn fit_footer_text<'a>(
+    tt: &mut TrueTypeRenderer,
+    max_w: f32,
+    px: f32,
+    candidates: &[&'a str],
+) -> &'a str {
+    for &cand in candidates {
+        if tt.measure_text_width(px, 400, cand) <= max_w {
+            return cand;
+        }
+    }
+    candidates.last().copied().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ultrax_anki_adapter::DeckId;
+    use ultrax_ui::theme::{AccentColor, ThemeMode};
+
+    fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f64 {
+        let lum = |c: [u8; 4]| {
+            let ch = |v: u8| {
+                let s = (v as f64) / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+        };
+        let (l1, l2) = (lum(a), lum(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    fn sample_snapshot() -> DeckOptionsSnapshot {
+        DeckOptionsSnapshot {
+            deck_id: DeckId(1),
+            deck_name: "Bio::Genetics".into(),
+            preset_id: 1,
+            preset_name: "Default".into(),
+            preset_use_count: 1,
+            all_presets: vec![(1, "Default".into(), 1)],
+            new_per_day: 20,
+            reviews_per_day: 200,
+            deck_new_limit: None,
+            deck_review_limit: None,
+            today_new_limit: None,
+            today_review_limit: None,
+            new_cards_ignore_review_limit: false,
+            apply_all_parent_limits: false,
+            learn_steps: vec![1.0, 10.0],
+            relearn_steps: vec![10.0],
+            new_card_insert_order: 0,
+            leech_threshold: 8,
+            leech_action: 0,
+            new_card_gather_priority: 0,
+            new_card_sort_order: 0,
+            new_mix: 0,
+            interday_learning_mix: 0,
+            review_order: 7,
+            fsrs_enabled: true,
+            desired_retention: 0.90,
+            fsrs_params: Vec::new(),
+            fsrs_reschedule: false,
+            maximum_review_interval: 36500,
+            historical_retention: 0.90,
+            easy_days_percentages: [1.0; 7],
+            days_since_last_fsrs_optimize: 0,
+            bury_new: false,
+            bury_reviews: false,
+            bury_interday_learning: false,
+            disable_autoplay: false,
+            skip_question_when_replaying_answer: false,
+            cap_answer_time_to_secs: 60,
+            show_timer: false,
+            stop_timer_on_answer: false,
+            seconds_to_show_question: 0.0,
+            seconds_to_show_answer: 0.0,
+            question_action: 1,
+            answer_action: 4,
+            wait_for_audio: false,
+            card_state_customizer: String::new(),
+            fsrs_health_check: false,
+            ignore_revlogs_before_date: String::new(),
+        }
+    }
+
+    #[test]
+    fn deck_options_tab_contrast_meets_wcag_aa_across_all_palettes() {
+        for mode in [ThemeMode::Light, ThemeMode::PureLight, ThemeMode::Dark, ThemeMode::TrueBlack] {
+            for accent in AccentColor::ALL {
+                let pal = ThemePalette::for_mode_and_accent(mode, accent);
+                for active in [true, false] {
+                    let (bg, fg) = tab_colors(&pal, active);
+                    let ratio = contrast_ratio(bg, fg);
+                    assert!(
+                        ratio >= 4.5,
+                        "low tab contrast ({ratio:.2}) for {mode:?}/{accent:?} active={active}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deck_options_compact_tab_pager_and_long_focused_rows_no_footer_overlap() {
+        let mut tt = TrueTypeRenderer::load_default();
+        let dm = DeckOptionsMetrics::compute(320, 240, TextScale::Large);
+        let label_widths: Vec<u32> = DeckOptionsTab::ALL
+            .iter()
+            .map(|t| tt.measure_text_width(dm.tab_px, 600, t.label()).ceil() as u32 + 2)
+            .collect();
+        let side_w = tt
+            .measure_text_width(dm.tab_px, 600, "L1")
+            .max(tt.measure_text_width(dm.tab_px, 600, "R1"))
+            .ceil() as u32
+            + dm.tab_pad * 2
+            + 2;
+        match plan_tab_strip(dm.avail_w, dm.tab_gap, dm.tab_pad, side_w, &label_widths) {
+            TabStripPlan::Single { left_w, center_x, center_w, right_x, right_w } => {
+                assert!(left_w + dm.tab_gap <= center_x);
+                assert!(center_x + center_w + dm.tab_gap <= right_x);
+                assert!(right_x + right_w <= dm.avail_w);
+                let inner_w = center_w.saturating_sub(dm.tab_pad * 2) as f32;
+                let mut seen = std::collections::HashSet::new();
+                for tab in DeckOptionsTab::ALL {
+                    let txt = pager_tab_label(tab);
+                    assert!(txt.contains(tab.label()) && txt.contains("/7)"));
+                    assert!(tt.measure_text_width(dm.tab_px, 600, &txt) <= inner_w);
+                    assert!(seen.insert(txt));
+                }
+            }
+            TabStripPlan::All(_) => panic!("expected L1/R1 single-tab pager on 320x240 Large"),
+        }
+
+        let wide = DeckOptionsMetrics::compute(1024, 768, TextScale::Large);
+        let wide_ws: Vec<u32> = DeckOptionsTab::ALL
+            .iter()
+            .map(|t| tt.measure_text_width(wide.tab_px, 600, t.label()).ceil() as u32 + 2)
+            .collect();
+        assert!(matches!(
+            plan_tab_strip(wide.avail_w, wide.tab_gap, wide.tab_pad, 40, &wide_ws),
+            TabStripPlan::All(ref slots) if slots.len() == DeckOptionsTab::ALL.len()
+        ));
+
+        let footer = fit_footer_text(&mut tt, dm.avail_w as f32, dm.footer_px, &FOOTER_CANDIDATES);
+        assert!(footer.contains("Save"), "footer missing Save: {footer}");
+        assert!(tt.measure_text_width(dm.footer_px, 400, footer) <= dm.avail_w as f32);
+        let footer_rect = DirtyRect { x: dm.m, y: dm.footer_top, w: dm.avail_w, h: dm.footer_h };
+
+        let mut ui = DeckOptionsUiState::new(sample_snapshot(), 0);
+        let mut fb = Framebuffer::with_size(320, 240);
+        let pal = ThemePalette::for_mode(ThemeMode::Dark);
+        for tab in DeckOptionsTab::ALL {
+            ui.switch_tab(tab);
+            let rows = ui.rows();
+            for (idx, (label, value)) in rows.iter().enumerate() {
+                ui.row_idx = idx;
+                let fp = plan_focused_row(&mut tt, label, value, &dm);
+                if fp.stacked {
+                    assert_eq!(fp.label_lines.join(" "), *label, "focused label truncated: {label}");
+                    assert!(tt.measure_text_width(dm.val_px, 600, value) <= dm.inner_w as f32);
+                } else {
+                    let lw = tt.measure_text_width(dm.lbl_px, 400, label);
+                    let vw = tt.measure_text_width(dm.val_px, 600, value);
+                    assert!(lw + dm.col_gap as f32 + vw <= dm.inner_w as f32 + 0.5);
+                }
+                let (s, e) = compute_row_window(rows.len(), idx, dm.rows_avail_h, fp.height, dm.row_h, dm.row_gap);
+                assert!(s <= idx && idx < e, "focused row {idx} outside [{s}, {e})");
+                let mut y = dm.row_y0;
+                for i in s..e {
+                    let rh = if i == idx { fp.height } else { dm.row_h };
+                    let row_rect = DirtyRect { x: dm.m, y, w: dm.avail_w, h: rh };
+                    assert_eq!(crate::app::rect_intersection_area(row_rect, footer_rect), 0);
+                    assert!(y + rh <= dm.footer_top, "row overlapped footer on {tab:?}[{idx}]");
+                    y += rh + dm.row_gap;
+                }
+                ui.render(&mut fb, &mut tt, &pal, TextScale::Large);
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cosmic-text = "0.12"
+libc = "0.2"
 ultrax-media = { path = "../media" }
 ultrax-render = { path = "../render" }
 ultrax-shared-study = { path = "../shared_study" }
