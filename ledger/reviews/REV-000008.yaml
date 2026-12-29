@@ -1,0 +1,27 @@
+id: REV-000008
+kind: review
+started_utc: "2026-12-29T11:24:00Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Rendering, keyboard, recovery, transfer and control parity verification"
+environment:
+  hardware: "R36 diagnostic in RAM with isolated media, fake system effects, null output"
+  host: "Offline isolated Linux containers, synthetic data"
+expected: "Bounded input, predictable actions and fully legible screens"
+actual: |
+  Pre-keyboard matrix over 6156 states had no panics. At 320x240, 240 of 684
+  states had fully hidden text runs. Modal layering requires manual review.
+  Revised staging protects prior bytes, handles suffix exhaustion and restores media visibility.
+  Revised notebook persistence rejects invalid and full storage without silent eviction.
+  An intermediate doctest lost an Anki dependency during concurrent compilation.
+  Serial rerun combined7 passed 147 workspace tests. Desktop preview passed 97 tests.
+  Release7 passed ARM ABI. All 192 keyboard partial repaints matched full pixels.
+  Printable ASCII complete. R36 keyboard navigation p95 dropped from 143 to 2 ms.
+  Two controlled stalls detected, cancellation and recovery left no player socket.
+  Diagnostic transport run shows inconsistent player controls and unavailable speed selection.
+  No installation. Device absent from USB at next session. Release remains on hold.

@@ -10,13 +10,124 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-use crate::mpv_ipc::MpvController;
+use crate::mpv_ipc::{classify_ytdlp_stderr_reason, MpvController, MpvPollUpdate};
 use crate::sys_tools::AudioOutput;
 
 static YTDLP_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
+static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default)]
+struct ProcessState {
+    cancelled: bool,
+    pid: Option<u32>,
+}
+
+/// Synchronized cancellation and process-group kill control for a single `yt-dlp` job.
+/// Prevents missed kills before PID registration and prevents publication after cancel/disable.
+#[derive(Clone)]
+struct ProcessCancelGate {
+    state: Arc<Mutex<ProcessState>>,
+    cancel_flag: Arc<AtomicBool>,
+    legacy_pid_slot: Arc<Mutex<Option<u32>>>,
+}
+
+impl ProcessCancelGate {
+    fn new() -> Self {
+        Self::with_legacy_pid_slot(Arc::new(Mutex::new(None)))
+    }
+
+    fn with_legacy_pid_slot(legacy_pid_slot: Arc<Mutex<Option<u32>>>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ProcessState::default())),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            legacy_pid_slot,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    fn cancel_and_kill(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let pid_to_kill = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.cancelled = true;
+            g.pid.take()
+        };
+        if let Some(pid) = pid_to_kill {
+            kill_process_group(pid);
+        }
+        kill_pid_slot(&self.legacy_pid_slot);
+    }
+}
+
+struct DoneGuard(Arc<AtomicBool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Exclusive per-download staging directory under `<videos_dir>/.yt_staging/tmp/` that isolates
+/// temporary storage (beyond Media's depth-2 scan) and cleans up all staged files and intermediate
+/// `yt-dlp` fragments automatically on exit, error, or cancel.
+struct UniqueStagingDir {
+    dir: PathBuf,
+}
+
+impl UniqueStagingDir {
+    fn create(videos_dir: &Path) -> Result<Self, String> {
+        let base = videos_dir.join(".yt_staging").join("tmp");
+        let pid = std::process::id();
+        for _ in 0..128 {
+            std::fs::create_dir_all(&base).map_err(|e| format!("mkdir staging: {e}"))?;
+            let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("job_{pid}_{seq}_{ts}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("mkdir unique staging dir: {e}")),
+            }
+        }
+        Err("Could not allocate unique staging directory".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for UniqueStagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(tmp_dir) = self.dir.parent() {
+            let _ = std::fs::remove_dir(tmp_dir);
+            if let Some(staging_root) = tmp_dir.parent() {
+                let _ = std::fs::remove_dir(staging_root);
+            }
+        }
+    }
+}
 
 pub const DEFAULT_YOUTUBE_COOKIES_PATH: &str = "/data/secrets/youtube/cookies.txt";
 pub const MAX_SEARCH_HISTORY: usize = 50;
@@ -64,6 +175,20 @@ impl YouTubeTab {
         let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YouTubeAccountAction {
+    ImportLocalCookies,
+    LoadHomeFeed,
+    DeleteLocalCookies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YouTubeAccountRow {
+    pub action: YouTubeAccountAction,
+    pub label: &'static str,
+    pub destructive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +262,12 @@ pub struct YouTubeState {
     pub active_download_pid: Arc<Mutex<Option<u32>>>,
     pub active_download_rx: Option<mpsc::Receiver<YouTubeBgOutcome>>,
     pub keep_screen_on_video: bool,
+    active_job_gate: Option<ProcessCancelGate>,
+    active_download_gate: Option<ProcessCancelGate>,
+    active_download_done: Option<Arc<AtomicBool>>,
+    active_download_used_cookies: bool,
+    #[cfg(test)]
+    test_ytdlp_bin: Option<String>,
 }
 
 impl YouTubeState {
@@ -173,9 +304,23 @@ impl YouTubeState {
             active_download_pid: Arc::new(Mutex::new(None)),
             active_download_rx: None,
             keep_screen_on_video: false, // Default OFF (§12)
+            active_job_gate: None,
+            active_download_gate: None,
+            active_download_done: None,
+            active_download_used_cookies: false,
+            #[cfg(test)]
+            test_ytdlp_bin: None,
         };
         st.refresh_downloads();
         st
+    }
+
+    fn ytdlp_bin(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref b) = self.test_ytdlp_bin {
+            return b.clone();
+        }
+        "yt-dlp".to_string()
     }
 
     /// Cached check for `yt-dlp` availability (probed ONCE per process — NEVER inside render loops!).
@@ -197,10 +342,46 @@ impl YouTubeState {
         })
     }
 
-    pub fn is_signed_in(&self) -> bool {
-        std::fs::metadata(&self.cookies_path)
-            .map(|m| m.is_file() && m.len() > 0)
+    /// Returns true when a non-empty regular private cookie file is present locally.
+    /// File existence does NOT verify that the online YouTube session is active or valid.
+    pub fn has_local_cookies(&self) -> bool {
+        std::fs::symlink_metadata(&self.cookies_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
             .unwrap_or(false)
+    }
+
+    /// Compatibility alias for `has_local_cookies()` (local file presence only; unverified online).
+    pub fn is_signed_in(&self) -> bool {
+        self.has_local_cookies()
+    }
+
+    /// Single source of truth for Account tab row labels, focus count, and actions.
+    pub fn account_rows(&self) -> Vec<YouTubeAccountRow> {
+        if self.has_local_cookies() {
+            vec![
+                YouTubeAccountRow {
+                    action: YouTubeAccountAction::ImportLocalCookies,
+                    label: "Replace local cookies",
+                    destructive: false,
+                },
+                YouTubeAccountRow {
+                    action: YouTubeAccountAction::LoadHomeFeed,
+                    label: "Load Home feed",
+                    destructive: false,
+                },
+                YouTubeAccountRow {
+                    action: YouTubeAccountAction::DeleteLocalCookies,
+                    label: "Delete local cookies",
+                    destructive: true,
+                },
+            ]
+        } else {
+            vec![YouTubeAccountRow {
+                action: YouTubeAccountAction::ImportLocalCookies,
+                label: "Import staged cookies",
+                destructive: false,
+            }]
+        }
     }
 
     pub fn cookie_count(&self) -> usize {
@@ -211,16 +392,17 @@ impl YouTubeState {
     }
 
     /// Validates and installs a Netscape `cookies.txt` payload into private `0600` storage (§15).
-    /// Never logs cookie values.
+    /// Never logs cookie values or claims verified online sign-in from file presence alone.
     pub fn import_cookies_bytes(&mut self, raw: &[u8]) -> Result<usize, String> {
         let count = validate_youtube_cookies(raw)?;
         ultrax_storage::write_atomic_durable_private(&self.cookies_path, raw)
             .map_err(|e| format!("save private YouTube cookies: {e}"))?;
-        self.status_message = format!("Signed in ({count} YouTube cookies saved privately)");
+        self.status_message = format!("Saved {count} local YouTube cookies privately (0600, unverified)");
         Ok(count)
     }
 
-    /// Imports cookies from a staged file, writes privately (`0600`), and deletes the staged source.
+    /// Imports cookies from an owner-staged file, writes privately (`0600`), and deletes the staged source.
+    /// Reports source cleanup failures explicitly after persisting the private `0600` copy.
     pub fn import_cookies_from_file(&mut self, src: &Path) -> Result<usize, String> {
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("stat cookie file: {e}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -231,13 +413,59 @@ impl YouTubeState {
         }
         let raw = std::fs::read(src).map_err(|e| format!("read cookie file: {e}"))?;
         let count = self.import_cookies_bytes(&raw)?;
-        let _ = std::fs::remove_file(src);
+        let same_file = match (
+            std::fs::canonicalize(src),
+            std::fs::canonicalize(&self.cookies_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => src == self.cookies_path,
+        };
+        if !same_file {
+            if let Err(e) = std::fs::remove_file(src) {
+                let msg = format!(
+                    "Saved {count} local YouTube cookies privately (0600), but failed to remove staged source file ({e}); delete it manually"
+                );
+                self.status_message = msg.clone();
+                return Err(msg);
+            }
+        }
         Ok(count)
     }
 
-    /// Signs out locally: deletes private `cookies.txt`, clears session feeds, cancels pending jobs.
+    /// Imports cookies from a previously fingerprinted staged file after verifying it has not
+    /// changed since confirmation opened, writes privately (`0600`), and deletes the staged source.
+    pub fn import_verified_staged_cookie_file(
+        &mut self,
+        expected: &crate::inbox::StagedFileFingerprint,
+    ) -> Result<usize, String> {
+        let raw = expected.read_verified(MAX_COOKIES_BYTES)?;
+        let count = self.import_cookies_bytes(&raw)?;
+        let same_file = match (
+            std::fs::canonicalize(&expected.path),
+            std::fs::canonicalize(&self.cookies_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => expected.path == self.cookies_path,
+        };
+        if !same_file {
+            if let Err(e) = std::fs::remove_file(&expected.path) {
+                let msg = format!(
+                    "Saved {count} local YouTube cookies privately (0600), but failed to remove staged source file ({e}); delete it manually"
+                );
+                self.status_message = msg.clone();
+                return Err(msg);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Deletes local private `cookies.txt`, clears session feeds, and cancels pending jobs
+    /// (including any credential-using background download).
     pub fn sign_out(&mut self) -> Result<(), String> {
         self.cancel_active_job();
+        if self.active_download_used_cookies {
+            self.cancel_active_download();
+        }
         if self.cookies_path.exists() {
             std::fs::remove_file(&self.cookies_path)
                 .map_err(|e| format!("remove private cookies: {e}"))?;
@@ -245,7 +473,8 @@ impl YouTubeState {
         self.home_results.clear();
         self.subs_results.clear();
         self.selected_idx = 0;
-        self.status_message = "Signed out — local session cookies deleted".into();
+        self.clamp_selection();
+        self.status_message = "Local YouTube cookies deleted".into();
         Ok(())
     }
 
@@ -333,7 +562,7 @@ impl YouTubeState {
             }
             YouTubeTab::Home => self.home_results.len(),
             YouTubeTab::Subscriptions => self.subs_results.len(),
-            YouTubeTab::Account => if self.is_signed_in() { 3 } else { 2 },
+            YouTubeTab::Account => self.account_rows().len(),
         }
     }
 
@@ -375,15 +604,60 @@ impl YouTubeState {
 
     /// Cancels any active background search / resolve / feed job and reaps its `yt-dlp` process group.
     pub fn cancel_active_job(&mut self) -> bool {
-        let Some(job) = self.active_job.take() else {
+        let gate = self.active_job_gate.take();
+        let job = self.active_job.take();
+        if gate.is_none() && job.is_none() {
             self.busy_status = None;
             return false;
-        };
-        job.cancel.store(true, Ordering::SeqCst);
-        kill_pid_slot(&job.child_pid);
+        }
+        if let Some(g) = gate {
+            g.cancel_and_kill();
+        }
+        if let Some(j) = job {
+            j.cancel.store(true, Ordering::SeqCst);
+            kill_pid_slot(&j.child_pid);
+        }
         self.busy_status = None;
         self.status_message = "Cancelled YouTube request".into();
         true
+    }
+
+    /// Returns true if a background download task is currently running.
+    pub fn is_download_in_progress(&self) -> bool {
+        if let Some(done) = self.active_download_done.as_ref() {
+            !done.load(Ordering::SeqCst)
+        } else {
+            self.active_download_rx.is_some()
+        }
+    }
+
+    /// Cancels any active background download (even before PID registration), kills its process
+    /// group, prevents post-cancel publication, and detaches state so future downloads can start.
+    pub fn cancel_active_download(&mut self) -> bool {
+        let had = self.active_download_gate.is_some()
+            || self.active_download_rx.is_some()
+            || self.active_download_done.is_some();
+        if let Some(gate) = self.active_download_gate.take() {
+            gate.cancel_and_kill();
+        }
+        kill_pid_slot(&self.active_download_pid);
+        self.active_download_pid = Arc::new(Mutex::new(None));
+        self.active_download_rx = None;
+        self.active_download_done = None;
+        self.active_download_used_cookies = false;
+        had
+    }
+
+    fn drain_finished_download(&mut self) {
+        if let Some(rx) = self.active_download_rx.take() {
+            if let Ok(YouTubeBgOutcome::DownloadDone { result: Ok(_), .. }) = rx.try_recv() {
+                self.refresh_downloads();
+            }
+        }
+        self.active_download_gate = None;
+        self.active_download_done = None;
+        self.active_download_used_cookies = false;
+        self.active_download_pid = Arc::new(Mutex::new(None));
     }
 
     /// Starts an asynchronous YouTube search (zero UI stall) and immediately records offline history.
@@ -401,21 +675,21 @@ impl YouTubeState {
         } else {
             None
         };
+        let ytdlp_bin = self.ytdlp_bin();
         let q_owned = q.to_string();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let pid_slot = Arc::new(Mutex::new(None));
+        let gate = ProcessCancelGate::new();
         let (tx, rx) = mpsc::channel();
-        let cancel_bg = Arc::clone(&cancel);
-        let pid_bg = Arc::clone(&pid_slot);
+        let gate_bg = gate.clone();
 
         std::thread::spawn(move || {
-            let res = run_ytdlp_flat_list(
+            let res = run_ytdlp_flat_list_controlled(
+                &ytdlp_bin,
                 &format!("ytsearch10:{q_owned}"),
                 cookies.as_deref(),
                 None,
-                &pid_bg,
+                &gate_bg,
             );
-            if !cancel_bg.load(Ordering::SeqCst) {
+            if !gate_bg.is_cancelled() {
                 let _ = tx.send(YouTubeBgOutcome::SearchDone {
                     query: q_owned,
                     results: res,
@@ -428,17 +702,18 @@ impl YouTubeState {
         self.status_message = msg.clone();
         self.active_job = Some(YouTubeBgJob {
             label: msg.clone(),
-            cancel,
-            child_pid: pid_slot,
+            cancel: Arc::clone(&gate.cancel_flag),
+            child_pid: Arc::clone(&gate.legacy_pid_slot),
             rx,
         });
+        self.active_job_gate = Some(gate);
         Ok(msg)
     }
 
     /// Fetches signed-in Home (`:ytrecommended`) or Subscriptions (`:ytsubs`) asynchronously.
     pub fn start_fetch_feed_async(&mut self, tab: YouTubeTab) -> Result<String, String> {
-        if !self.is_signed_in() {
-            return Err("Sign in on the Account tab first to load personal feeds".into());
+        if !self.has_local_cookies() {
+            return Err("Import local cookies on Account first to load personal feeds".into());
         }
         let target = match tab {
             YouTubeTab::Home => ":ytrecommended",
@@ -447,15 +722,15 @@ impl YouTubeState {
         };
         self.cancel_active_job();
         let cookies = self.cookies_path.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let pid_slot = Arc::new(Mutex::new(None));
+        let ytdlp_bin = self.ytdlp_bin();
+        let gate = ProcessCancelGate::new();
         let (tx, rx) = mpsc::channel();
-        let cancel_bg = Arc::clone(&cancel);
-        let pid_bg = Arc::clone(&pid_slot);
+        let gate_bg = gate.clone();
 
         std::thread::spawn(move || {
-            let res = run_ytdlp_flat_list(target, Some(&cookies), Some(15), &pid_bg);
-            if !cancel_bg.load(Ordering::SeqCst) {
+            let res =
+                run_ytdlp_flat_list_controlled(&ytdlp_bin, target, Some(&cookies), Some(15), &gate_bg);
+            if !gate_bg.is_cancelled() {
                 let _ = tx.send(YouTubeBgOutcome::FeedDone { tab, results: res });
             }
         });
@@ -465,10 +740,11 @@ impl YouTubeState {
         self.status_message = msg.clone();
         self.active_job = Some(YouTubeBgJob {
             label: msg.clone(),
-            cancel,
-            child_pid: pid_slot,
+            cancel: Arc::clone(&gate.cancel_flag),
+            child_pid: Arc::clone(&gate.legacy_pid_slot),
             rx,
         });
+        self.active_job_gate = Some(gate);
         Ok(msg)
     }
 
@@ -492,7 +768,7 @@ impl YouTubeState {
                 None,
                 None,
             )?;
-            self.status_message = format!("Playing offline: {}", v.title);
+            self.status_message = format!("Starting offline: {}", v.title);
             return Ok(self.status_message.clone());
         }
 
@@ -506,17 +782,17 @@ impl YouTubeState {
         } else {
             None
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let pid_slot = Arc::new(Mutex::new(None));
+        let ytdlp_bin = self.ytdlp_bin();
+        let gate = ProcessCancelGate::new();
         let (tx, rx) = mpsc::channel();
-        let cancel_bg = Arc::clone(&cancel);
-        let pid_bg = Arc::clone(&pid_slot);
+        let gate_bg = gate.clone();
         let url = item.url.clone();
         let title = item.title.clone();
 
         std::thread::spawn(move || {
-            let resolved = resolve_stream_info(&url, audio_only, cookies.as_deref(), &pid_bg);
-            if !cancel_bg.load(Ordering::SeqCst) {
+            let resolved =
+                resolve_stream_info_controlled(&ytdlp_bin, &url, audio_only, cookies.as_deref(), &gate_bg);
+            if !gate_bg.is_cancelled() {
                 let _ = tx.send(YouTubeBgOutcome::ResolveDone {
                     title,
                     audio_only,
@@ -535,44 +811,69 @@ impl YouTubeState {
         self.status_message = msg.clone();
         self.active_job = Some(YouTubeBgJob {
             label: msg.clone(),
-            cancel,
-            child_pid: pid_slot,
+            cancel: Arc::clone(&gate.cancel_flag),
+            child_pid: Arc::clone(&gate.legacy_pid_slot),
             rx,
         });
+        self.active_job_gate = Some(gate);
         Ok(msg)
     }
 
     /// Starts a background download of the focused online item into `/data/study/Videos`.
+    /// Rejects starting a second download while another transfer is still in progress.
     pub fn start_download_selected_async(&mut self, audio_only: bool) -> Result<String, String> {
         let Some(item) = self.selected_online_item().cloned() else {
             return Err("Select a YouTube video first".into());
         };
+        if self.is_download_in_progress() {
+            let msg = "A YouTube download is already in progress — wait for it to finish".to_string();
+            self.status_message = msg.clone();
+            return Err(msg);
+        }
+        if self.active_download_rx.is_some() || self.active_download_done.is_some() {
+            self.drain_finished_download();
+        }
+
         let vdir = self.videos_dir.clone();
-        let pid_slot = Arc::clone(&self.active_download_pid);
-        let cookies = if self.is_signed_in() {
+        let pid_slot = Arc::new(Mutex::new(None));
+        let gate = ProcessCancelGate::with_legacy_pid_slot(Arc::clone(&pid_slot));
+        let done = Arc::new(AtomicBool::new(false));
+        let cookies = if self.has_local_cookies() {
             Some(self.cookies_path.clone())
         } else {
             None
         };
+        let used_cookies = cookies.is_some();
+        let ytdlp_bin = self.ytdlp_bin();
         let title = item.title.clone();
         let url = item.url.clone();
         let (tx, rx) = mpsc::channel();
+
+        // Retain cancellation/status handles BEFORE spawning the worker thread.
+        self.active_download_pid = pid_slot;
+        self.active_download_gate = Some(gate.clone());
+        self.active_download_done = Some(Arc::clone(&done));
+        self.active_download_used_cookies = used_cookies;
         self.active_download_rx = Some(rx);
 
         std::thread::spawn(move || {
-            let res = Self::download_item_blocking_with_cookies(
+            let _done_guard = DoneGuard(done);
+            let res = Self::download_item_blocking_inner(
+                &ytdlp_bin,
                 &vdir,
                 &url,
                 &title,
                 audio_only,
                 cookies.as_deref(),
-                &pid_slot,
+                &gate,
             );
-            let _ = tx.send(YouTubeBgOutcome::DownloadDone {
-                title,
-                audio_only,
-                result: res,
-            });
+            if !gate.is_cancelled() {
+                let _ = tx.send(YouTubeBgOutcome::DownloadDone {
+                    title,
+                    audio_only,
+                    result: res,
+                });
+            }
         });
 
         let msg = format!(
@@ -584,6 +885,15 @@ impl YouTubeState {
         Ok(msg)
     }
 
+    /// Polls supervised YouTube `mpv` clock, diagnostics, and shutdown events (shared with Media).
+    pub fn poll_player(&mut self) -> MpvPollUpdate {
+        let upd = self.player.poll_status(std::time::Duration::from_secs(1));
+        if let Some(ref exit) = upd.exit {
+            self.status_message = exit.message.clone();
+        }
+        upd
+    }
+
     /// Polls any completed async YouTube job (search, feed, resolve-and-play, download).
     /// Returns `Some(toast_msg)` when state changed and UI should redraw.
     pub fn poll_bg_jobs(&mut self) -> Option<String> {
@@ -593,6 +903,7 @@ impl YouTubeState {
             match job.rx.try_recv() {
                 Ok(outcome) => {
                     self.active_job = None;
+                    self.active_job_gate = None;
                     self.busy_status = None;
                     match outcome {
                         YouTubeBgOutcome::SearchDone { query, results } => match results {
@@ -648,7 +959,7 @@ impl YouTubeState {
                                 ) {
                                     Ok(()) => {
                                         let msg = format!(
-                                            "Playing {}: {title}",
+                                            "Starting {}: {title}",
                                             if audio_only { "audio" } else { "480p video" }
                                         );
                                         self.status_message = msg.clone();
@@ -671,6 +982,7 @@ impl YouTubeState {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.active_job = None;
+                    self.active_job_gate = None;
                     self.busy_status = None;
                 }
             }
@@ -684,6 +996,10 @@ impl YouTubeState {
                     result,
                 }) => {
                     self.active_download_rx = None;
+                    self.active_download_gate = None;
+                    self.active_download_done = None;
+                    self.active_download_used_cookies = false;
+                    self.active_download_pid = Arc::new(Mutex::new(None));
                     match result {
                         Ok(_) => {
                             self.refresh_downloads();
@@ -703,6 +1019,10 @@ impl YouTubeState {
                 Ok(_) | Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.active_download_rx = None;
+                    self.active_download_gate = None;
+                    self.active_download_done = None;
+                    self.active_download_used_cookies = false;
+                    self.active_download_pid = Arc::new(Mutex::new(None));
                 }
             }
         }
@@ -764,8 +1084,31 @@ impl YouTubeState {
         cookies: Option<&Path>,
         pid_slot: &Arc<Mutex<Option<u32>>>,
     ) -> Result<PathBuf, String> {
-        let staging = videos_dir.join(".yt_staging");
-        std::fs::create_dir_all(&staging).map_err(|e| format!("mkdir staging: {e}"))?;
+        let gate = ProcessCancelGate::with_legacy_pid_slot(Arc::clone(pid_slot));
+        Self::download_item_blocking_inner(
+            "yt-dlp",
+            videos_dir,
+            video_url,
+            title,
+            audio_only,
+            cookies,
+            &gate,
+        )
+    }
+
+    fn download_item_blocking_inner(
+        ytdlp_bin: &str,
+        videos_dir: &Path,
+        video_url: &str,
+        title: &str,
+        audio_only: bool,
+        cookies: Option<&Path>,
+        gate: &ProcessCancelGate,
+    ) -> Result<PathBuf, String> {
+        if gate.is_cancelled() {
+            return Err("Download cancelled".into());
+        }
+        let staging_dir = UniqueStagingDir::create(videos_dir)?;
         let safe_stem: String = title
             .chars()
             .map(|c| {
@@ -785,15 +1128,14 @@ impl YouTubeState {
             safe_stem
         };
         let ext = if audio_only { "m4a" } else { "mp4" };
-        let staged = staging.join(format!("{stem}.{ext}"));
-        let _ = std::fs::remove_file(&staged);
+        let staged = staging_dir.path().join(format!("{stem}.{ext}"));
         let fmt = if audio_only {
             AUDIO_ONLY_FMT
         } else {
             VIDEO_480P_FMT
         };
 
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = Command::new(ytdlp_bin);
         cmd.args([
             "-4",
             "--ignore-config",
@@ -816,29 +1158,46 @@ impl YouTubeState {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let out = spawn_tracked_ytdlp(cmd, pid_slot)?;
-        if !out.status.success() {
-            let _ = std::fs::remove_file(&staged);
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("Download failed: {err}"));
+        let out = spawn_tracked_ytdlp_controlled(cmd, gate)?;
+        if gate.is_cancelled() {
+            return Err("Download cancelled".into());
         }
-        if !staged.exists() || std::fs::metadata(&staged).map(|m| m.len()).unwrap_or(0) == 0 {
-            let _ = std::fs::remove_file(&staged);
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(classify_ytdlp_stderr_reason(&err, "YouTube download failed"));
+        }
+        let sm = std::fs::symlink_metadata(&staged)
+            .map_err(|_| "Download produced empty output".to_string())?;
+        if sm.file_type().is_symlink() || !sm.is_file() || sm.len() == 0 {
             return Err("Download produced empty output".into());
         }
+
+        // Sync staged data and ensure destination directory exists BEFORE taking the cancel lock
+        // so cancellation / disable is never blocked on disk I/O.
         std::fs::create_dir_all(videos_dir).map_err(|e| format!("mkdir Videos: {e}"))?;
-        let final_path = videos_dir.join(format!("{stem}.{ext}"));
-        std::fs::rename(&staged, &final_path).map_err(|e| format!("publish download: {e}"))?;
-        Ok(final_path)
+        sync_file_path(&staged)?;
+
+        // Synchronize final cancel check with fast atomic no-replace metadata publication so
+        // shutdown_and_reap_all() / sign_out() can never race with publishing a delayed file.
+        let published = {
+            let g = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.cancelled || gate.cancel_flag.load(Ordering::SeqCst) {
+                return Err("Download cancelled".into());
+            }
+            publish_staged_no_clobber(&staged, videos_dir, &stem, ext)?
+        };
+
+        // Sync parent directory AFTER releasing the cancel lock.
+        sync_parent_dir(videos_dir)?;
+        Ok(published)
     }
 
     /// Clean module disable (§15): immediately kills & reaps YouTube's `mpv` AND any active `yt-dlp`
     /// job/download process groups, clears transient feeds/results, and leaves local Media untouched.
     pub fn shutdown_and_reap_all(&mut self) {
         self.cancel_active_job();
+        self.cancel_active_download();
         self.player.stop();
-        kill_pid_slot(&self.active_download_pid);
-        self.active_download_rx = None;
         self.search_results.clear();
         self.home_results.clear();
         self.subs_results.clear();
@@ -846,25 +1205,220 @@ impl YouTubeState {
     }
 }
 
+fn sync_file_path(path: &Path) -> Result<(), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("open staged file for sync: {e}"))?;
+    f.sync_all().map_err(|e| format!("sync staged file: {e}"))
+}
+
+fn sync_parent_dir(dir: &Path) -> Result<(), String> {
+    let d = std::fs::File::open(dir).map_err(|e| format!("open Videos dir for sync: {e}"))?;
+    match d.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!("sync Videos dir: {e}")),
+    }
+}
+
+fn is_renameat2_unsupported(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+    ) || matches!(e.raw_os_error(), Some(22 | 38 | 95))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    )
+))]
+pub(crate) fn atomic_noreplace_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_long, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: c_long = 316;
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    const SYS_RENAMEAT2: c_long = 276;
+    #[cfg(target_arch = "x86")]
+    const SYS_RENAMEAT2: c_long = 353;
+    #[cfg(target_arch = "arm")]
+    const SYS_RENAMEAT2: c_long = 382;
+
+    const AT_FDCWD: c_long = -100;
+    const RENAME_NOREPLACE: c_long = 1;
+
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+
+    let c_src = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in source path")
+    })?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NUL byte in destination path",
+        )
+    })?;
+    let rc = unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            AT_FDCWD,
+            c_src.as_ptr() as *const c_char,
+            AT_FDCWD,
+            c_dst.as_ptr() as *const c_char,
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    )
+)))]
+pub(crate) fn atomic_noreplace_rename(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "renameat2 RENAME_NOREPLACE unavailable on this platform",
+    ))
+}
+
+/// Atomically publishes a staged file into `videos_dir` without ever clobbering an existing file
+/// or exposing a partial file: uses Linux `renameat2(RENAME_NOREPLACE)` where supported, falls
+/// back to atomic `hard_link` (+ staged unlink), and fails closed on unsupported filesystems.
+fn publish_staged_no_clobber(
+    staged: &Path,
+    videos_dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    publish_staged_no_clobber_with(
+        staged,
+        videos_dir,
+        stem,
+        ext,
+        atomic_noreplace_rename,
+        |src, dst| {
+            std::fs::hard_link(src, dst)?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        },
+    )
+}
+
+fn publish_staged_no_clobber_with<FR, FL>(
+    staged: &Path,
+    videos_dir: &Path,
+    stem: &str,
+    ext: &str,
+    mut rename_noreplace: FR,
+    mut hard_link_publish: FL,
+) -> Result<PathBuf, String>
+where
+    FR: FnMut(&Path, &Path) -> std::io::Result<()>,
+    FL: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    std::fs::create_dir_all(videos_dir).map_err(|e| format!("mkdir Videos: {e}"))?;
+    let mut use_hard_link_only = false;
+    for n in 0..=9999u32 {
+        let name = if n == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = videos_dir.join(name);
+        if !use_hard_link_only {
+            match rename_noreplace(staged, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("publish download: staged file missing: {e}"));
+                }
+                Err(e) if is_renameat2_unsupported(&e) => {
+                    use_hard_link_only = true;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Could not safely publish download without overwriting existing files ({e})"
+                    ));
+                }
+            }
+        }
+        match hard_link_publish(staged, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("publish download: staged file missing: {e}"));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Could not safely publish download without overwriting existing files (filesystem lacks atomic no-replace rename and hard-link support: {e})"
+                ));
+            }
+        }
+    }
+    Err("publish download: too many existing files with the same name".into())
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let _ = kill(-(pid as i32), 9);
+        let _ = kill(pid as i32, 9);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 fn kill_pid_slot(pid_slot: &Arc<Mutex<Option<u32>>>) {
     if let Ok(mut g) = pid_slot.lock() {
         if let Some(pid) = g.take() {
-            #[cfg(unix)]
-            unsafe {
-                extern "C" {
-                    fn kill(pid: i32, sig: i32) -> i32;
-                }
-                let _ = kill(-(pid as i32), 9);
-                let _ = kill(pid as i32, 9);
-            }
+            kill_process_group(pid);
         }
     }
 }
 
 fn spawn_tracked_ytdlp(
-    mut cmd: Command,
+    cmd: Command,
     pid_slot: &Arc<Mutex<Option<u32>>>,
 ) -> Result<std::process::Output, String> {
+    let gate = ProcessCancelGate::with_legacy_pid_slot(Arc::clone(pid_slot));
+    spawn_tracked_ytdlp_controlled(cmd, &gate)
+}
+
+fn spawn_tracked_ytdlp_controlled(
+    mut cmd: Command,
+    gate: &ProcessCancelGate,
+) -> Result<std::process::Output, String> {
+    if gate.is_cancelled() {
+        return Err("YouTube request cancelled".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -878,15 +1432,46 @@ fn spawn_tracked_ytdlp(
             });
         }
     }
-    let child: Child = cmd.spawn().map_err(|e| format!("spawn yt-dlp: {e}"))?;
-    if let Ok(mut g) = pid_slot.lock() {
-        *g = Some(child.id());
+    let mut child: Child = cmd
+        .spawn()
+        .map_err(|_| "yt-dlp unavailable (is yt-dlp installed?)".to_string())?;
+    let child_pid = child.id();
+    let cancelled_during_spawn = {
+        let mut g = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.cancelled || gate.cancel_flag.load(Ordering::SeqCst) {
+            g.cancelled = true;
+            true
+        } else {
+            g.pid = Some(child_pid);
+            false
+        }
+    };
+    if cancelled_during_spawn {
+        kill_process_group(child_pid);
+        let _ = child.wait();
+        return Err("YouTube request cancelled".into());
     }
+    if let Ok(mut lg) = gate.legacy_pid_slot.lock() {
+        *lg = Some(child_pid);
+    }
+
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("wait yt-dlp: {e}"))?;
-    if let Ok(mut g) = pid_slot.lock() {
-        *g = None;
+        .map_err(|_| "yt-dlp process failed".to_string())?;
+
+    {
+        let mut g = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.pid == Some(child_pid) {
+            g.pid = None;
+        }
+    }
+    if let Ok(mut lg) = gate.legacy_pid_slot.lock() {
+        if *lg == Some(child_pid) {
+            *lg = None;
+        }
+    }
+    if gate.is_cancelled() {
+        return Err("YouTube request cancelled".into());
     }
     Ok(out)
 }
@@ -897,10 +1482,21 @@ fn run_ytdlp_flat_list(
     playlist_end: Option<usize>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
 ) -> Result<Vec<YouTubeSearchResult>, String> {
-    let mut cmd = Command::new("yt-dlp");
+    let gate = ProcessCancelGate::with_legacy_pid_slot(Arc::clone(pid_slot));
+    run_ytdlp_flat_list_controlled("yt-dlp", target, cookies, playlist_end, &gate)
+}
+
+fn run_ytdlp_flat_list_controlled(
+    ytdlp_bin: &str,
+    target: &str,
+    cookies: Option<&Path>,
+    playlist_end: Option<usize>,
+    gate: &ProcessCancelGate,
+) -> Result<Vec<YouTubeSearchResult>, String> {
+    let mut cmd = Command::new(ytdlp_bin);
     cmd.args([
         "-4",
-            "--ignore-config",
+        "--ignore-config",
         "--no-warnings",
         "--flat-playlist",
         "--dump-single-json",
@@ -917,14 +1513,13 @@ fn run_ytdlp_flat_list(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let out = spawn_tracked_ytdlp(cmd, pid_slot)?;
+    let out = spawn_tracked_ytdlp_controlled(cmd, gate)?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "YouTube request failed (check Wi-Fi)".into()
-        } else {
-            format!("YouTube request failed: {err}")
-        });
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(classify_ytdlp_stderr_reason(
+            &err,
+            "YouTube request failed (check Wi-Fi)",
+        ));
     }
     parse_ytdlp_search_json(&String::from_utf8_lossy(&out.stdout))
 }
@@ -935,15 +1530,26 @@ pub fn resolve_stream_info(
     cookies: Option<&Path>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
 ) -> Result<ResolvedStream, String> {
+    let gate = ProcessCancelGate::with_legacy_pid_slot(Arc::clone(pid_slot));
+    resolve_stream_info_controlled("yt-dlp", video_url, audio_only, cookies, &gate)
+}
+
+fn resolve_stream_info_controlled(
+    ytdlp_bin: &str,
+    video_url: &str,
+    audio_only: bool,
+    cookies: Option<&Path>,
+    gate: &ProcessCancelGate,
+) -> Result<ResolvedStream, String> {
     let fmt = if audio_only {
         AUDIO_ONLY_FMT
     } else {
         VIDEO_480P_FMT
     };
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(ytdlp_bin);
     cmd.args([
         "-4",
-            "--ignore-config",
+        "--ignore-config",
         "--no-warnings",
         "--no-playlist",
         "-f",
@@ -959,10 +1565,13 @@ pub fn resolve_stream_info(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let out = spawn_tracked_ytdlp(cmd, pid_slot)?;
+    let out = spawn_tracked_ytdlp_controlled(cmd, gate)?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("Could not resolve stream: {err}"));
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(classify_ytdlp_stderr_reason(
+            &err,
+            "Could not resolve YouTube stream",
+        ));
     }
     parse_resolved_stream_json(&String::from_utf8_lossy(&out.stdout))
 }
@@ -1201,6 +1810,719 @@ mod tests {
         yt.sign_out().unwrap();
         assert!(!yt.is_signed_in());
         assert!(!cookies_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_rows_focus_count_and_labels_stay_in_sync_without_wifi_receive_or_verified_claim() {
+        let dir = std::env::temp_dir().join(format!("gnosis_yt_acct_rows_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist_path = dir.join("youtube_search_history.json");
+        let cookies_path = dir.join("secrets/youtube/cookies.txt");
+        let mut yt = YouTubeState::with_paths(vids, hist_path, cookies_path);
+        yt.tab = YouTubeTab::Account;
+
+        // Signed-out / no local cookies
+        let out_rows = yt.account_rows();
+        assert_eq!(out_rows.len(), 1);
+        assert_eq!(yt.current_list_len(), out_rows.len());
+        assert_eq!(out_rows[0].action, YouTubeAccountAction::ImportLocalCookies);
+        for r in &out_rows {
+            assert!(r.label.len() <= 24, "compact label expected: {}", r.label);
+            assert!(!r.label.to_ascii_lowercase().contains("wi-fi"));
+            assert!(!r.label.to_ascii_lowercase().contains("receive"));
+            assert!(!r.label.to_ascii_lowercase().contains("signed in"));
+        }
+
+        // Import synthetic local cookies -> does not claim verified online sign-in
+        let synthetic = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tSYNTHETIC_ACCT_CANARY\n";
+        yt.import_cookies_bytes(synthetic).unwrap();
+        assert!(yt.has_local_cookies());
+        assert!(!yt.status_message.to_ascii_lowercase().contains("signed in"));
+        assert!(!yt.status_message.contains("SYNTHETIC_ACCT_CANARY"));
+
+        let in_rows = yt.account_rows();
+        assert_eq!(in_rows.len(), 3);
+        assert_eq!(yt.current_list_len(), in_rows.len());
+        assert_eq!(in_rows[0].action, YouTubeAccountAction::ImportLocalCookies);
+        assert_eq!(in_rows[1].action, YouTubeAccountAction::LoadHomeFeed);
+        assert_eq!(in_rows[2].action, YouTubeAccountAction::DeleteLocalCookies);
+        for r in &in_rows {
+            assert!(r.label.len() <= 24, "compact label expected: {}", r.label);
+            assert!(!r.label.to_ascii_lowercase().contains("wi-fi"));
+            assert!(!r.label.to_ascii_lowercase().contains("receive"));
+            assert!(!r.label.to_ascii_lowercase().contains("signed in"));
+        }
+
+        yt.nav_down();
+        yt.nav_down();
+        yt.nav_down();
+        assert_eq!(yt.selected_idx, 2);
+
+        yt.sign_out().unwrap();
+        assert_eq!(yt.selected_idx, 0);
+        assert_eq!(yt.current_list_len(), 1);
+        assert_eq!(yt.account_rows().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_cookies_from_file_preserves_0600_and_reports_source_cleanup_failure() {
+        let dir = std::env::temp_dir().join(format!("gnosis_yt_cleanup_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist_path = dir.join("youtube_search_history.json");
+        let cookies_path = dir.join("secrets/youtube/cookies.txt");
+        let stage_dir = dir.join("stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let synthetic = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tSYNTHETIC_CLEANUP_CANARY\n";
+
+        let mut yt = YouTubeState::with_paths(vids, hist_path, cookies_path.clone());
+
+        // Normal local staged import removes source and enforces 0600
+        let staged = stage_dir.join("COOKIES.TXT");
+        std::fs::write(&staged, synthetic).unwrap();
+        assert_eq!(yt.import_cookies_from_file(&staged).unwrap(), 1);
+        assert!(!staged.exists());
+        assert!(yt.has_local_cookies());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cookies_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Source cleanup failure must be reported without leaking cookie contents
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            yt.sign_out().unwrap();
+            let ro_dir = dir.join("ro_stage");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let probe = ro_dir.join("probe.tmp");
+            let staged_ro = ro_dir.join("YouTube_Cookies.TXT");
+            std::fs::write(&probe, b"x").unwrap();
+            std::fs::write(&staged_ro, synthetic).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_enforced = std::fs::remove_file(&probe).is_err();
+            if ro_enforced {
+                let err = yt.import_cookies_from_file(&staged_ro).unwrap_err();
+                assert!(err.contains("failed to remove staged source"), "got: {err}");
+                assert!(!err.contains("SYNTHETIC_CLEANUP_CANARY"));
+                assert!(yt.has_local_cookies());
+                let mode = std::fs::metadata(&cookies_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+                assert!(staged_ro.exists());
+            }
+            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ytdlp_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = path.with_extension("tmp_script");
+        std::fs::write(&tmp, body).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wait_for_cond(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    #[cfg(unix)]
+    fn poll_until_done(yt: &mut YouTubeState, timeout_ms: u64) -> Option<String> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
+            if let Some(msg) = yt.poll_bg_jobs() {
+                return Some(msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        yt.poll_bg_jobs()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_no_clobber_preserves_existing_file_under_races_and_cleans_temp_fragments() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_noclobber_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        // Pre-existing unrelated Lesson.mp4 MUST NEVER be overwritten
+        let existing = vids.join("Lesson.mp4");
+        std::fs::write(&existing, b"ORIGINAL_USER_LESSON").unwrap();
+
+        let fake_bin = dir.join("fake_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &fake_bin,
+            "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf 'TEMP_PART_FRAGMENT' > \"${out}.part\"\n\
+printf 'TEMP_AUDIO_FRAG' > \"$(dirname \"$out\")/Lesson.f140.m4a\"\n\
+printf 'NEW_DOWNLOAD_PAYLOAD' > \"$out\"\n\
+exit 0\n",
+        );
+
+        let gate = ProcessCancelGate::new();
+        let published = YouTubeState::download_item_blocking_inner(
+            fake_bin.to_str().unwrap(),
+            &vids,
+            "https://example.invalid/watch?v=1",
+            "Lesson",
+            false,
+            None,
+            &gate,
+        )
+        .unwrap();
+
+        assert_ne!(published, existing, "new download must never clobber existing Lesson.mp4");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"ORIGINAL_USER_LESSON");
+        assert_eq!(std::fs::read(&published).unwrap(), b"NEW_DOWNLOAD_PAYLOAD");
+
+        // Staging dir must have zero leftover job directories or temp fragments
+        let staging_root = vids.join(".yt_staging");
+        assert!(
+            !staging_root.exists()
+                || std::fs::read_dir(&staging_root)
+                    .unwrap()
+                    .flatten()
+                    .count()
+                    == 0,
+            "staging directory must not leave lingering temp entries"
+        );
+
+        // Concurrent race test: 6 threads publishing same title simultaneously must produce 6 unique files
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6usize {
+            let b = Arc::clone(&barrier);
+            let v = vids.clone();
+            handles.push(std::thread::spawn(move || {
+                let stg = UniqueStagingDir::create(&v).unwrap();
+                let f = stg.path().join("Lesson.mp4");
+                let payload = format!("CONCURRENT_PAYLOAD_{i}");
+                std::fs::write(&f, payload.as_bytes()).unwrap();
+                b.wait();
+                let out = publish_staged_no_clobber(&f, &v, "Lesson", "mp4").unwrap();
+                (out, payload)
+            }));
+        }
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(existing.clone());
+        seen.insert(published.clone());
+        for h in handles {
+            let (p, payload) = h.join().unwrap();
+            assert!(seen.insert(p.clone()), "duplicate published path under race: {p:?}");
+            assert_eq!(std::fs::read(&p).unwrap(), payload.as_bytes());
+        }
+        assert_eq!(std::fs::read(&existing).unwrap(), b"ORIGINAL_USER_LESSON");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_download_rejected_shutdown_blocks_delayed_publish_and_reenable_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_concurrency_cancel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist = dir.join("history.json");
+        let cookies = dir.join("secrets/cookies.txt");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let started_marker = dir.join("slow_started");
+        let release_marker = dir.join("slow_release");
+        let slow_bin = dir.join("slow_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &slow_bin,
+            &format!(
+                "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf 'FRAG' > \"${{out}}.part\"\n\
+printf '%s' \"$$\" > \"{}\"\n\
+i=0\n\
+while [ ! -f \"{}\" ] && [ \"$i\" -lt 300 ]; do\n\
+  sleep 0.01\n\
+  i=$((i + 1))\n\
+done\n\
+printf 'DELAYED_DATA' > \"$out\"\n\
+exit 0\n",
+                started_marker.display(),
+                release_marker.display()
+            ),
+        );
+
+        let mut yt = YouTubeState::with_paths(vids.clone(), hist, cookies);
+        yt.test_ytdlp_bin = Some(slow_bin.to_string_lossy().to_string());
+        yt.tab = YouTubeTab::Search;
+        yt.search_results = vec![
+            YouTubeSearchResult {
+                video_id: "vid1".into(),
+                title: "Delayed".into(),
+                channel: "Ch".into(),
+                duration_secs: 60,
+                url: "https://example.invalid/watch?v=vid1".into(),
+            },
+            YouTubeSearchResult {
+                video_id: "vid2".into(),
+                title: "SecondAudio".into(),
+                channel: "Ch".into(),
+                duration_secs: 60,
+                url: "https://example.invalid/watch?v=vid2".into(),
+            },
+        ];
+        yt.selected_idx = 1; // Delayed
+
+        // Start download #1
+        assert!(yt.start_download_selected_async(false).is_ok());
+        let first_done = yt.active_download_done.clone().unwrap();
+        assert!(
+            wait_for_cond(2000, || {
+                started_marker.exists() && yt.active_download_pid.lock().unwrap().is_some()
+            }),
+            "first download must start and register PID"
+        );
+        let first_pid = *yt.active_download_pid.lock().unwrap();
+        assert!(first_pid.is_some());
+
+        // Attempting a second download while first is running MUST be rejected without stealing PID
+        yt.selected_idx = 2; // SecondAudio
+        assert!(yt.start_download_selected_async(true).is_err());
+        assert_eq!(*yt.active_download_pid.lock().unwrap(), first_pid);
+
+        // Disable/shutdown MUST kill download #1, clean fragments, and prevent Delayed.mp4 publication
+        yt.shutdown_and_reap_all();
+        assert!(!yt.is_download_in_progress());
+        let _ = std::fs::write(&release_marker, b"go");
+        assert!(
+            wait_for_cond(2000, || first_done.load(Ordering::SeqCst)),
+            "cancelled download worker must exit cleanly"
+        );
+        assert!(!vids.join("Delayed.mp4").exists(), "cancelled download must not publish Delayed.mp4");
+        assert!(!vids.join("SecondAudio.m4a").exists());
+        if let Ok(rd) = std::fs::read_dir(vids.join(".yt_staging")) {
+            assert_eq!(rd.flatten().count(), 0, "staging fragments must be cleaned after shutdown");
+        }
+
+        // Re-enable / new downloads MUST work after shutdown AND after completion
+        let fast_bin = dir.join("fast_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &fast_bin,
+            "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf 'OK_PAYLOAD' > \"$out\"\n\
+exit 0\n",
+        );
+        yt.test_ytdlp_bin = Some(fast_bin.to_string_lossy().to_string());
+        yt.search_results = vec![
+            YouTubeSearchResult {
+                video_id: "vid3".into(),
+                title: "AfterReenable".into(),
+                channel: "Ch".into(),
+                duration_secs: 30,
+                url: "https://example.invalid/watch?v=vid3".into(),
+            },
+            YouTubeSearchResult {
+                video_id: "vid4".into(),
+                title: "AfterFinish".into(),
+                channel: "Ch".into(),
+                duration_secs: 30,
+                url: "https://example.invalid/watch?v=vid4".into(),
+            },
+        ];
+        yt.selected_idx = 1;
+        assert!(yt.start_download_selected_async(false).is_ok());
+        assert!(poll_until_done(&mut yt, 2000).is_some());
+        assert_eq!(std::fs::read(vids.join("AfterReenable.mp4")).unwrap(), b"OK_PAYLOAD");
+
+        // Second download after first finished MUST succeed
+        yt.selected_idx = 2;
+        assert!(yt.start_download_selected_async(true).is_ok());
+        assert!(poll_until_done(&mut yt, 2000).is_some());
+        assert_eq!(std::fs::read(vids.join("AfterFinish.m4a")).unwrap(), b"OK_PAYLOAD");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_pid_cancellation_prevents_spawn_and_publication() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_pre_pid_cancel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let spawned_marker = dir.join("must_not_spawn");
+        let fake_bin = dir.join("marker_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &fake_bin,
+            &format!(
+                "#!/bin/sh\n\
+printf 'SPAWNED' > \"{}\"\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf 'DATA' > \"$out\"\n\
+exit 0\n",
+                spawned_marker.display()
+            ),
+        );
+
+        // Cancel BEFORE PID registration (gate.pid is None) -> must never spawn or publish
+        let gate = ProcessCancelGate::new();
+        gate.cancel_and_kill();
+        let res = YouTubeState::download_item_blocking_inner(
+            fake_bin.to_str().unwrap(),
+            &vids,
+            "https://example.invalid/watch?v=pre",
+            "ShouldNotExist",
+            false,
+            None,
+            &gate,
+        );
+        assert!(res.is_err());
+        assert!(!spawned_marker.exists(), "pre-cancelled job must not spawn yt-dlp");
+        assert!(!vids.join("ShouldNotExist.mp4").exists());
+
+        // Async immediate cancel right after start (before PID registration) must never publish
+        let delayed_bin = dir.join("delayed_pre_pid_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &delayed_bin,
+            "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+sleep 0.25\n\
+printf 'DATA' > \"$out\"\n\
+exit 0\n",
+        );
+        let mut yt = YouTubeState::with_paths(
+            vids.clone(),
+            dir.join("history.json"),
+            dir.join("secrets/cookies.txt"),
+        );
+        yt.test_ytdlp_bin = Some(delayed_bin.to_string_lossy().to_string());
+        yt.tab = YouTubeTab::Search;
+        yt.search_results = vec![YouTubeSearchResult {
+            video_id: "pre2".into(),
+            title: "ImmediateCancel".into(),
+            channel: "Ch".into(),
+            duration_secs: 10,
+            url: "https://example.invalid/watch?v=pre2".into(),
+        }];
+        yt.selected_idx = 1;
+        assert!(yt.start_download_selected_async(false).is_ok());
+        let done = yt.active_download_done.clone().unwrap();
+        yt.shutdown_and_reap_all();
+        assert!(wait_for_cond(2000, || done.load(Ordering::SeqCst)));
+        assert!(!vids.join("ImmediateCancel.mp4").exists());
+        if let Ok(rd) = std::fs::read_dir(vids.join(".yt_staging")) {
+            assert_eq!(rd.flatten().count(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_out_cancels_credential_using_download_and_prevents_publication() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_signout_jobs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist = dir.join("history.json");
+        let cookies = dir.join("secrets/youtube/cookies.txt");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let started_marker = dir.join("cred_started");
+        let release_marker = dir.join("cred_release");
+        let saw_cookies_marker = dir.join("saw_cookies");
+        let cred_bin = dir.join("cred_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &cred_bin,
+            &format!(
+                "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"--cookies\" ]; then\n\
+    printf 'YES' > \"{}\"\n\
+    shift\n\
+  elif [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf '%s' \"$$\" > \"{}\"\n\
+i=0\n\
+while [ ! -f \"{}\" ] && [ \"$i\" -lt 300 ]; do\n\
+  sleep 0.01\n\
+  i=$((i + 1))\n\
+done\n\
+printf 'CRED_PAYLOAD' > \"$out\"\n\
+exit 0\n",
+                saw_cookies_marker.display(),
+                started_marker.display(),
+                release_marker.display()
+            ),
+        );
+
+        let mut yt = YouTubeState::with_paths(vids.clone(), hist, cookies.clone());
+        yt.test_ytdlp_bin = Some(cred_bin.to_string_lossy().to_string());
+        let synthetic = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tSYNTH_CRED_TEST\n";
+        yt.import_cookies_bytes(synthetic).unwrap();
+        assert!(yt.has_local_cookies());
+
+        yt.tab = YouTubeTab::Search;
+        yt.search_results = vec![YouTubeSearchResult {
+            video_id: "cred1".into(),
+            title: "CredLesson".into(),
+            channel: "Ch".into(),
+            duration_secs: 45,
+            url: "https://example.invalid/watch?v=cred1".into(),
+        }];
+        yt.selected_idx = 1;
+
+        assert!(yt.start_download_selected_async(false).is_ok());
+        let cred_done = yt.active_download_done.clone().unwrap();
+        assert!(
+            wait_for_cond(2000, || {
+                started_marker.exists() && yt.active_download_pid.lock().unwrap().is_some()
+            }),
+            "credentialed download must start"
+        );
+        assert!(saw_cookies_marker.exists(), "download should have received --cookies");
+
+        // Sign out MUST cancel credential-using download and delete cookies
+        yt.sign_out().unwrap();
+        assert!(!yt.has_local_cookies());
+        assert!(!cookies.exists());
+        assert!(!yt.is_download_in_progress());
+
+        let _ = std::fs::write(&release_marker, b"go");
+        assert!(
+            wait_for_cond(2000, || cred_done.load(Ordering::SeqCst)),
+            "credentialed download worker must exit cleanly on sign-out"
+        );
+        assert!(!vids.join("CredLesson.mp4").exists(), "signed-out download must not publish");
+        if let Ok(rd) = std::fs::read_dir(vids.join(".yt_staging")) {
+            assert_eq!(rd.flatten().count(), 0, "staging dir must be clean after sign-out cancel");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_hard_link_fallback_fail_closed_and_partial_failed_downloads_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_publish_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let existing = vids.join("Lesson.mp4");
+        std::fs::write(&existing, b"EXISTING_VIDEO").unwrap();
+
+        // 1. When renameat2 is unsupported (ENOSYS), hard_link fallback publishes atomically without overwrite
+        {
+            let stg = UniqueStagingDir::create(&vids).unwrap();
+            let staged = stg.path().join("Lesson.mp4");
+            std::fs::write(&staged, b"HARDLINK_FALLBACK_DATA").unwrap();
+            sync_file_path(&staged).unwrap();
+            let published = publish_staged_no_clobber_with(
+                &staged,
+                &vids,
+                "Lesson",
+                "mp4",
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "simulated ENOSYS",
+                    ))
+                },
+                |s, d| {
+                    std::fs::hard_link(s, d)?;
+                    let _ = std::fs::remove_file(s);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            sync_parent_dir(&vids).unwrap();
+            assert_eq!(published, vids.join("Lesson (1).mp4"));
+            assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_VIDEO");
+            assert_eq!(std::fs::read(&published).unwrap(), b"HARDLINK_FALLBACK_DATA");
+        }
+        assert!(
+            !vids.join(".yt_staging").exists(),
+            "staging dir must be cleaned up after hard_link publish"
+        );
+
+        // 2. When BOTH renameat2 and hard_link are unsupported, fail closed without copying or exposing partial files
+        {
+            let stg = UniqueStagingDir::create(&vids).unwrap();
+            let staged = stg.path().join("Unsupported.mp4");
+            std::fs::write(&staged, b"SHOULD_NOT_BE_COPIED").unwrap();
+            let err = publish_staged_no_clobber_with(
+                &staged,
+                &vids,
+                "Unsupported",
+                "mp4",
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "simulated ENOSYS",
+                    ))
+                },
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "simulated EPERM on FAT",
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("atomic no-replace") && err.contains("hard-link"),
+                "expected clear fail-closed error, got: {err}"
+            );
+            assert!(!vids.join("Unsupported.mp4").exists());
+            assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_VIDEO");
+        }
+        assert!(
+            !vids.join(".yt_staging").exists(),
+            "staging dir must be cleaned up after fail-closed publish"
+        );
+
+        // 3. Partial / failed yt-dlp (exits non-zero after writing partial output & .part) must not publish or leak temps
+        let partial_fail_bin = dir.join("partial_fail_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &partial_fail_bin,
+            "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf 'PARTIAL_BROKEN' > \"$out\"\n\
+printf 'PART_FRAG' > \"${out}.part\"\n\
+exit 1\n",
+        );
+        let gate = ProcessCancelGate::new();
+        let fail_res = YouTubeState::download_item_blocking_inner(
+            partial_fail_bin.to_str().unwrap(),
+            &vids,
+            "https://example.invalid/watch?v=partial",
+            "PartialFail",
+            false,
+            None,
+            &gate,
+        );
+        assert!(fail_res.is_err());
+        assert!(!vids.join("PartialFail.mp4").exists());
+        assert!(!vids.join(".yt_staging").exists());
+
+        // 4. Empty output (exits 0 with 0-byte staged file) must fail closed and clean staging
+        let empty_bin = dir.join("empty_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &empty_bin,
+            "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+: > \"$out\"\n\
+exit 0\n",
+        );
+        let empty_res = YouTubeState::download_item_blocking_inner(
+            empty_bin.to_str().unwrap(),
+            &vids,
+            "https://example.invalid/watch?v=empty",
+            "EmptyFile",
+            false,
+            None,
+            &gate,
+        );
+        assert!(empty_res.is_err());
+        assert!(!vids.join("EmptyFile.mp4").exists());
+        assert!(!vids.join(".yt_staging").exists());
+
+        // 5. Missing staged file during publication fails closed without touching existing files
+        let missing_err = publish_staged_no_clobber(
+            &dir.join("nonexistent_staged.mp4"),
+            &vids,
+            "Lesson",
+            "mp4",
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("staged file missing"), "got: {missing_err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_VIDEO");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,26 @@
+id: REV-000005
+kind: review
+started_utc: "2026-12-29T11:06:31Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Account, synthetic import and display policy regression checks"
+environment:
+  hardware: "R36 alpha.3 unmodified, temporary ARM release and synthetic collection"
+  host: "Isolated offline container, synthetic files, fake sysfs panels"
+expected: "No credential transfers over plaintext HTTP or silent deletion. Power settings apply and persist."
+actual: |
+  GitHub, NAS and base checkout at same commit. Installed launcher still alpha.3.
+  Pre-Account release passed ARM ABI and four-grade RAM smoke, backward clock blocked.
+  818 rendered views completed with no arithmetic failures and 1120 mapped presses logged.
+  Private transfer controls reject HTTP cookies, permit study documents and exclude cookie
+  names from Reader, Files and regular Inbox. The first patch deleted with a single press.
+  Follow-up passed 119 workspace tests. On three sizes, initial Delete opened Cancel-first
+  and Back preserved dummy data. Synthetic tests include replacement and ambiguous files.
+  The compact success message overlaps controls. Reader truncation persists.
+  Fake panels wrote nonzero minimum on 0 percent. Both video settings reset after reopen.
+  Further layout, hardware and resource checks required before release.

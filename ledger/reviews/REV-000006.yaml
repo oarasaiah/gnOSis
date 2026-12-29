@@ -1,0 +1,27 @@
+id: REV-000006
+kind: review
+started_utc: "2026-12-29T11:13:00Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Same-title downloads, cancellation, offline EOF and display controls"
+environment:
+  hardware: "R36, unprivileged temporary diagnostic build, synthetic media and null output"
+  host: "Isolated offline workspace, fake download resolver and simulated panel sysfs"
+expected: "Preserve files across collisions. Disable stops work. Playback, blackout and controls remain usable."
+actual: |
+  Initial synthetic download overwrote content and a transfer published after disable.
+  After staging, cancellation and no-replace publication changes, download3 preserved
+  the original, refused a second job and suppressed publication on disable, error or empty output.
+  A display regression assertion did not compile. After correction combined5 passed 128 tests.
+  Display3 blanked four fixture panel ranges to zero. Both video toggles survived restart.
+  Intermediate diagnostic diag5 replayed a generated clip after app reopen. The clock
+  advanced with video deselected during simulated blackout. Wake was consumed.
+  EOF left no player child. Sampled combined PSS peaked at 108090 KiB for offline playback
+  and 144144 KiB in a separate study run. These are neither release nor battery measurements.
+  Compact view still hides tab names, setting state and part of its confirmation.
+  No live deployment. Physical display, audio and real network recovery remain open.

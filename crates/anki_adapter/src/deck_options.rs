@@ -207,7 +207,7 @@ impl StudyBackend {
 
         Ok(DeckOptionsSnapshot {
             deck_id,
-            deck_name: cur.name,
+            deck_name: crate::normalize_deck_name(&cur.name),
             preset_id: dc.id,
             preset_name: dc.name,
             preset_use_count: active_use_count,
@@ -475,7 +475,8 @@ impl StudyBackend {
             .col
             .storage
             .db()
-            .query_row("SELECT name FROM decks WHERE id = ?1", [did], |r| r.get(0))
+            .query_row("SELECT name FROM decks WHERE id = ?1", [did], |r| r.get::<_, String>(0))
+            .map(|n| crate::normalize_deck_name(&n))
             .unwrap_or_else(|_| "Default".into());
         let notetype_name: String = self
             .col

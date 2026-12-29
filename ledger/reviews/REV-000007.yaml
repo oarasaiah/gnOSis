@@ -1,0 +1,24 @@
+id: REV-000007
+kind: review
+started_utc: "2026-12-29T11:20:44Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Notebook import, quiz progress, received media and duplicate staging"
+environment:
+  hardware: "Simulated displays and disposable files only"
+  host: "Isolated offline workspace on Linux"
+expected: "Retain study data, make every choice reachable, never replace a prior file implicitly."
+actual: |
+  Earlier cases lost the first headerless TSV card and quiz history, rejected uppercase
+  TSV and accepted invalid quizzes. First pass passed 134 tests, independent import and
+  Back/reopen probes. Five profiles rendered 65 focused screens. Compact quiz became usable
+  but Decks and Media still overlap. Progress storage can discard attempts at capacity.
+  Nine Inbox fixtures arrived intact in isolation. Duplicate staging and exhausted suffixes
+  replaced dummy data. A hidden partial video was listed while the received video was absent
+  under Video. Default folder rename and hidden folder creation were allowed. Owner warned.
+  No production files changed. Hold release.

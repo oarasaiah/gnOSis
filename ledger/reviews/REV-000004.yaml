@@ -1,0 +1,30 @@
+id: REV-000004
+kind: review
+started_utc: "2026-12-29T06:24:00Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R03, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Controlled two-track playback interruption and library edge cases"
+environment:
+  hardware: "R36 temporary RAM fixtures with null output and disposable study root"
+  host: "Offline NAS container, isolated source snapshots"
+expected: "Keep cancellation, clock state, privacy and content reachability across screen sizes."
+actual: |
+  Playback revision passed 111 workspace tests. Five independent player cases passed
+  after checking the capitalized cancel action at the beginning of the status line.
+  ARM diagnostic ABI verified. A test resolver returned a generated video with a
+  separate noise stream, held after byte 78000. Playback froze at 4.125 seconds.
+  The app detected the stall. Back returned in 46 ms with no tracked player or socket.
+  With no button input, a second run resumed when data arrived and passed 12 seconds.
+  Synthetic local lecture showed one video plus captions, pause, speed and video off
+  and restored on wake. Reopened PDF, quiz, disposable Anki grade and undo passed.
+  No physical output or button test. Real Wi-Fi speech at 1.25x encountered a resolution
+  timeout, then 35 frame drops in a low-priority retry. No default change justified.
+  Last tabs rendered across five profiles but small decks and quizzes still fail visually.
+  Ordinary Inbox cookie filenames visible in Reader and Files. HTTP credential transfer
+  unsuitable. Long documents can appear complete while dropping rows or hiding text.
+  Keep release on hold. Private diagnostics, frames and credentials excluded.

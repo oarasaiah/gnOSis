@@ -200,6 +200,7 @@ pub struct InputMapper {
     debounce_ms: u64,
     last_press_ms: HashMap<u16, u64>,
     held_codes: HashSet<u16>,
+    stale_grade_codes: HashSet<u16>,
     grade_guard_active: bool,
 }
 
@@ -266,6 +267,7 @@ impl InputMapper {
             debounce_ms,
             last_press_ms: HashMap::new(),
             held_codes: HashSet::new(),
+            stale_grade_codes: HashSet::new(),
             grade_guard_active: true,
         }
     }
@@ -409,10 +411,34 @@ impl InputMapper {
     pub fn unbind(&mut self, code: u16) {
         self.bindings.remove(&code);
         self.held_codes.remove(&code);
+        self.stale_grade_codes.remove(&code);
     }
 
     pub fn clear_held_state(&mut self) {
         self.held_codes.clear();
+        self.stale_grade_codes.clear();
+    }
+
+    /// Marks any currently held grade key as stale so it MUST be released and freshly pressed
+    /// before it can trigger a rating action (prevents held-key grading across reveal/overlay/wake).
+    pub fn require_fresh_grade_press(&mut self) {
+        for &code in &self.held_codes {
+            if self.is_grade_code(code) {
+                self.stale_grade_codes.insert(code);
+            }
+        }
+    }
+
+    fn is_grade_code(&self, code: u16) -> bool {
+        matches!(
+            self.bindings.get(&code),
+            Some(
+                StudyAction::GradeAgain
+                    | StudyAction::GradeHard
+                    | StudyAction::GradeGood
+                    | StudyAction::GradeEasy
+            )
+        )
     }
 
     pub fn any_grade_key_held(&self) -> bool {
@@ -464,15 +490,25 @@ impl InputMapper {
     }
 
     pub fn set_answer_revealed(&mut self, revealed: bool) {
-        self.grade_guard_active = !revealed;
+        self.set_grade_guard(!revealed);
     }
 
     pub fn set_grade_guard(&mut self, active: bool) {
+        if self.grade_guard_active && !active {
+            self.require_fresh_grade_press();
+        }
         self.grade_guard_active = active;
     }
 
     pub fn handle_event(&mut self, ev: RawInputEvent) -> Option<StudyAction> {
         let action = *self.bindings.get(&ev.code)?;
+        let is_grade = matches!(
+            action,
+            StudyAction::GradeAgain
+                | StudyAction::GradeHard
+                | StudyAction::GradeGood
+                | StudyAction::GradeEasy
+        );
         let allow_repeat = matches!(
             action,
             StudyAction::NavUp
@@ -484,10 +520,15 @@ impl InputMapper {
         );
         if ev.state == KeyState::Released {
             self.held_codes.remove(&ev.code);
+            self.stale_grade_codes.remove(&ev.code);
             return None;
         }
-        self.held_codes.insert(ev.code);
+        let was_held = !self.held_codes.insert(ev.code);
         if ev.state == KeyState::Repeat && !allow_repeat {
+            return None;
+        }
+        if is_grade && (was_held || self.stale_grade_codes.contains(&ev.code)) {
+            self.stale_grade_codes.insert(ev.code);
             return None;
         }
 
@@ -498,16 +539,9 @@ impl InputMapper {
         }
         self.last_press_ms.insert(ev.code, ev.timestamp_ms);
 
-        // Guard against accidental grading before answer reveal
-        if self.grade_guard_active
-            && matches!(
-                action,
-                StudyAction::GradeAgain
-                    | StudyAction::GradeHard
-                    | StudyAction::GradeGood
-                    | StudyAction::GradeEasy
-            )
-        {
+        // Guard against accidental grading before answer reveal / presentation
+        if self.grade_guard_active && is_grade {
+            self.stale_grade_codes.insert(ev.code);
             return None;
         }
         Some(action)
@@ -599,6 +633,36 @@ mod tests {
         assert_eq!(
             xbox.handle_event(RawInputEvent { code: 0x131, state: KeyState::Pressed, timestamp_ms: 110 }),
             Some(StudyAction::Back)
+        );
+    }
+
+    #[test]
+    fn held_grade_key_across_unlock_requires_release_and_fresh_press() {
+        let mut m = InputMapper::candidate_r36_ultra_x(50);
+        // Press R2 (0x139 = GradeGood) while grade guard is active -> blocked and marked stale
+        assert_eq!(
+            m.handle_event(RawInputEvent { code: 0x139, state: KeyState::Pressed, timestamp_ms: 100 }),
+            None
+        );
+        // Unlock grading while R2 is STILL held down
+        m.set_grade_guard(false);
+        // Repeat or spurious Pressed before release MUST still be blocked
+        assert_eq!(
+            m.handle_event(RawInputEvent { code: 0x139, state: KeyState::Repeat, timestamp_ms: 200 }),
+            None
+        );
+        assert_eq!(
+            m.handle_event(RawInputEvent { code: 0x139, state: KeyState::Pressed, timestamp_ms: 260 }),
+            None
+        );
+        // Release R2, then freshly press -> allowed
+        assert_eq!(
+            m.handle_event(RawInputEvent { code: 0x139, state: KeyState::Released, timestamp_ms: 300 }),
+            None
+        );
+        assert_eq!(
+            m.handle_event(RawInputEvent { code: 0x139, state: KeyState::Pressed, timestamp_ms: 360 }),
+            Some(StudyAction::GradeGood)
         );
     }
 }

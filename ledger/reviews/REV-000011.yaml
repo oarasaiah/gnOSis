@@ -1,0 +1,29 @@
+id: REV-000011
+kind: review
+started_utc: "2026-12-29T16:29:21Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R03, R05, R06, R08, R10, R18, R19, R20]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Review viewport, file identification and on-device regression"
+environment:
+  hardware: "R36 alpha.3 left installed. RAM-only release smoke and separate diagnostic"
+  host: "Offline workspace and desktop tests, render matrix with disposable collections"
+expected: "Keep card content and every focused action visible across supported screen layouts."
+actual: |
+  Intermediate test compilation failed due to an SVG raw string delimiter. Corrected it.
+  Replaced an assertion locking in identical truncated download labels with a distinctness test.
+  178 workspace tests and 124 overlapping desktop tests passed. ARM64 ABI passed.
+  Release d06fad5adeaba2e80ce6b7697a0d23cb7c9ac366d3d5738a7d967c6d71880ab7
+  ran in RAM and recorded four fixture ratings and blocked a backward clock transition.
+  6156 base renders plus 968 separate draws, 1120 mapped button cases and 147 row probes.
+  All 897 selected text and action checks passed. Short card visible after 14 Down presses.
+  40 matrix frames with partial clipping remain in Home, Battery, Slides and Clock Recovery.
+  Measured PSS peaked at 142687 KiB in the mixed diagnostic. Spoken video repeated to
+  65.87 s with speed and task changes and null outputs. Physical picture and sound unproven.
+  A separate x86 backend soak yielded 10000 distinct log entries and no missing references.
+  The first SQLite check lacked the custom unicase collation. Casefold registration for the
+  synthetic fixture allowed read-only verification. User data untouched. Hold release.

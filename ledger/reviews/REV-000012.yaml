@@ -1,0 +1,26 @@
+id: REV-000012
+kind: review
+started_utc: "2026-12-29T21:08:40Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R05, R06, R08, R10, R18]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Populated Slides portrait regression and partial text clipping"
+environment:
+  hardware: "Unprivileged RAM release check on R36, installed alpha.3 unchanged"
+  host: "10 geometries, three type sizes, four palettes, disposable study data"
+expected: "Visible controls, clock values, first and last PDF at each tested geometry."
+actual: |
+  Initial 720-case run had 24 caught arithmetic errors on 240x320 populated Slides.
+  A passing test process obscured those errors. Fixed viewport subtraction, list focus,
+  Home subtitle, Battery metrics and clock recovery including local date and controls.
+  Rerun produced 720 draws with no trapped failures, no clipped glyph runs and correct
+  target strings. Includes first and last selection in a 19-item list on each profile.
+  178 workspace and 124 overlapping desktop tests passed. Release ARM64 ABI passed.
+  Release b0a2da0c85f68ce4510046a58a99d3530c378ce747f59166ad8a24c2486b9c7d
+  ran four grades and blocked backwards time in RAM. No installation or live data changes.
+  Some option labels remain truncated. Physical playback and recovery are still open.
+  Failed release criterion retained. Review branch only.

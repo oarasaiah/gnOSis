@@ -43,14 +43,19 @@ impl SysfsPowerControl {
             .parse()
             .map_err(|_| "invalid max_brightness".to_string())?;
         if max == 0 {
-            return Ok(100);
+            return Err("invalid max_brightness: 0".into());
         }
-        let linear = (cur as f32 / max as f32).clamp(0.0, 1.0);
+        if cur == 0 {
+            return Ok(0);
+        }
+        let linear = (cur as f64 / max as f64).clamp(0.0, 1.0);
         Ok((linear.sqrt() * 100.0).round().clamp(0.0, 100.0) as u8)
     }
 
-    /// Sets backlight percentage (5..=100%) using a perceptual gamma^2 curve into hardware PWM [3..=max]
-    /// so low brightness is genuinely dim & comfortable at night while 100% retains full daylight output.
+    /// Sets backlight percentage using a perceptual gamma^2 curve into hardware PWM.
+    /// `0` writes explicit hardware `0` (true display blackout); nonzero percentages clamp
+    /// into `[5..=100]%` with a safe nonzero floor (`min(3, max)..=max`) after validating
+    /// `max_brightness > 0`.
     pub fn set_backlight_pct(&self, pct: u8) -> Result<(), String> {
         let dir = self.first_backlight_dir()?;
         let max: u32 = fs::read_to_string(dir.join("max_brightness"))
@@ -58,10 +63,17 @@ impl SysfsPowerControl {
             .trim()
             .parse()
             .map_err(|_| "invalid max_brightness".to_string())?;
-        let safe_pct = pct.clamp(5, 100) as f32;
-        let gamma = (safe_pct / 100.0).powf(2.0);
-        let min_raw = 3.0f32.min(max.max(1) as f32);
-        let raw = (gamma * max as f32).round().clamp(min_raw, max.max(1) as f32) as u32;
+        if max == 0 {
+            return Err("invalid max_brightness: 0".into());
+        }
+        let raw = if pct == 0 {
+            0
+        } else {
+            let safe_pct = pct.clamp(5, 100) as f64;
+            let gamma = (safe_pct / 100.0).powi(2);
+            let min_raw = 3u32.min(max);
+            ((gamma * max as f64).round() as u32).clamp(min_raw, max)
+        };
         fs::write(dir.join("brightness"), raw.to_string())
             .map_err(|e| format!("write brightness: {e}"))
     }
@@ -182,7 +194,11 @@ mod tests {
 
         let ctrl = SysfsPowerControl::with_sys_root(root.clone());
         assert!((ctrl.get_backlight_pct().unwrap() as i32 - 71).abs() <= 2);
-        ctrl.set_backlight_pct(0).unwrap(); // clamped to 5%
+        ctrl.set_backlight_pct(0).unwrap(); // explicit 0 blackout
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "0");
+        assert_eq!(ctrl.get_backlight_pct().unwrap(), 0);
+        ctrl.set_backlight_pct(1).unwrap(); // nonzero safe floor
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "3");
         assert!(ctrl.get_backlight_pct().unwrap() >= 4);
 
         let chosen = ctrl.apply_power_profile(PowerProfile::BatterySaving).unwrap();
@@ -194,6 +210,59 @@ mod tests {
 
         assert_eq!(ctrl.set_wifi_soft_block(true).unwrap(), 1);
         assert_eq!(fs::read_to_string(rf.join("soft")).unwrap(), "1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sysfs_backlight_blackout_safe_floor_and_max_validation() {
+        let root = std::env::temp_dir().join(format!("ultrax_sysfs_bl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bl = root.join("class/backlight/panel0");
+        fs::create_dir_all(&bl).unwrap();
+        let ctrl = SysfsPowerControl::with_sys_root(root.clone());
+
+        // 1. Standard max=255: 0 writes raw 0, nonzero clamps to safe floor raw 3, >=100 clamps to 255.
+        fs::write(bl.join("max_brightness"), "255\n").unwrap();
+        fs::write(bl.join("brightness"), "100").unwrap();
+        ctrl.set_backlight_pct(0).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "0");
+        assert_eq!(ctrl.get_backlight_pct().unwrap(), 0);
+
+        ctrl.set_backlight_pct(1).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "3");
+        ctrl.set_backlight_pct(5).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "3");
+        ctrl.set_backlight_pct(100).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "255");
+        ctrl.set_backlight_pct(200).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "255");
+
+        // 2. Small hardware max (max=2 and max=1): nonzero floor never exceeds hardware max.
+        fs::write(bl.join("max_brightness"), "2").unwrap();
+        ctrl.set_backlight_pct(0).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "0");
+        ctrl.set_backlight_pct(1).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "2");
+
+        fs::write(bl.join("max_brightness"), "1").unwrap();
+        ctrl.set_backlight_pct(0).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "0");
+        ctrl.set_backlight_pct(5).unwrap();
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "1");
+
+        // 3. Invalid max_brightness=0 or non-numeric: rejected without overwriting brightness.
+        fs::write(bl.join("max_brightness"), "0").unwrap();
+        fs::write(bl.join("brightness"), "77").unwrap();
+        assert!(ctrl.set_backlight_pct(0).is_err());
+        assert!(ctrl.set_backlight_pct(50).is_err());
+        assert!(ctrl.get_backlight_pct().is_err());
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "77");
+
+        fs::write(bl.join("max_brightness"), "invalid").unwrap();
+        assert!(ctrl.set_backlight_pct(0).is_err());
+        assert!(ctrl.set_backlight_pct(50).is_err());
+        assert_eq!(fs::read_to_string(bl.join("brightness")).unwrap(), "77");
 
         let _ = fs::remove_dir_all(&root);
     }

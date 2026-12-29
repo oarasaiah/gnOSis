@@ -863,14 +863,18 @@ pub fn probe_live_wifi_state(wifi_enabled: bool) -> WifiConnectionState {
     }
 }
 
-/// Removes a single saved Wi-Fi network from the private wpa_supplicant config (§11).
-#[allow(dead_code)]
-pub fn forget_wifi_network(ssid: &str) -> Result<String, String> {
-    let _ = migrate_legacy_wifi_conf();
-    let conf_path = Path::new(WIFI_CONF_PATH);
-    let Ok(existing) = std::fs::read_to_string(conf_path) else {
+/// Removes a single saved Wi-Fi network from the private wpa_supplicant config at explicit paths (§11).
+pub fn forget_wifi_network_paths(legacy: &Path, target: &Path, ssid: &str) -> Result<String, String> {
+    let _ = migrate_wifi_conf_paths(legacy, target);
+    let conf_path = if target.exists() {
+        target
+    } else if legacy.exists() {
+        legacy
+    } else {
         return Ok(format!("No saved network '{ssid}'"));
     };
+    let existing = std::fs::read_to_string(conf_path)
+        .map_err(|e| format!("read wifi conf: {e}"))?;
     let mut kept = Vec::new();
     let mut in_blk = false;
     let mut cur_blk = String::new();
@@ -890,7 +894,7 @@ pub fn forget_wifi_network(ssid: &str) -> Result<String, String> {
             cur_blk.push('\n');
             if t == "}" {
                 in_blk = false;
-                if cur_blk.contains(&needle) {
+                if cur_blk.lines().any(|l| l.trim() == needle) {
                     removed = true;
                 } else {
                     kept.push(cur_blk.clone());
@@ -908,6 +912,16 @@ pub fn forget_wifi_network(ssid: &str) -> Result<String, String> {
     } else {
         Ok(format!("'{ssid}' was not saved"))
     }
+}
+
+/// Removes a single saved Wi-Fi network from the private wpa_supplicant config (§11).
+#[allow(dead_code)]
+pub fn forget_wifi_network(ssid: &str) -> Result<String, String> {
+    forget_wifi_network_paths(
+        Path::new(LEGACY_WIFI_CONF_PATH),
+        Path::new(WIFI_CONF_PATH),
+        ssid,
+    )
 }
 
 /// Removes all saved Wi-Fi networks (§11).

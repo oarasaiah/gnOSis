@@ -465,6 +465,11 @@ pub struct StudentStats {
     pub streak_days: u32,
 }
 
+/// Normalizes Anki's internal U+001F deck hierarchy separator to user-facing `::`.
+pub fn normalize_deck_name(raw: &str) -> String {
+    raw.replace('\u{001f}', "::")
+}
+
 impl StudyBackend {
     pub fn list_decks(&self) -> Result<Vec<(DeckId, String)>, String> {
         let db = self.col.storage.db();
@@ -472,7 +477,10 @@ impl StudyBackend {
             .prepare("SELECT id, name FROM decks ORDER BY name ASC")
             .map_err(|e| format!("list_decks prepare: {e}"))?;
         let rows = stmt
-            .query_map([], |r| Ok((DeckId(r.get::<_, i64>(0)?), r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                let raw = r.get::<_, String>(1)?;
+                Ok((DeckId(r.get::<_, i64>(0)?), normalize_deck_name(&raw)))
+            })
             .map_err(|e| format!("list_decks query: {e}"))?
             .filter_map(|r| r.ok())
             .collect();
@@ -650,14 +658,15 @@ impl StudyBackend {
             out: &mut Vec<DeckRow>,
         ) {
             for ch in &node.children {
+                let norm_name = normalize_deck_name(&ch.name);
                 let full_name = if prefix.is_empty() {
-                    ch.name.clone()
+                    norm_name.clone()
                 } else {
-                    format!("{prefix}::{}", ch.name)
+                    format!("{prefix}::{norm_name}")
                 };
                 out.push(DeckRow {
                     deck_id: DeckId(ch.deck_id),
-                    name: ch.name.clone(),
+                    name: norm_name,
                     full_name: full_name.clone(),
                     level: ch.level.saturating_sub(1),
                     has_children: !ch.children.is_empty(),

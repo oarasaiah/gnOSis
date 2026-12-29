@@ -1,0 +1,29 @@
+id: REV-000010
+kind: review
+started_utc: "2026-12-29T16:21:08Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R03, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Player clocks, responsive prompts and checks for visible study content"
+environment:
+  hardware: "R36, isolated diagnostic in RAM with null media outputs, installed launcher unchanged"
+  host: "Isolated offline test containers and synthetic accounts, networks, collections and documents"
+expected: "See the answer before assigning a grade and identify the intended file before import."
+actual: |
+  First player assertions failed to parse. Revised tests with the prompts passed 167 checks.
+  Media and YouTube both selected nine rates, sought to bounds with no negative readings and exited.
+  A spoken online lesson returned ten search results in 13251 ms. Advancing time through 65.87 s
+  included 1.25x playback, switcher with video deselected and a return with video selected.
+  Back took 106 ms. Peak sampled combined test PSS was 140413 KiB. No physical A/V check.
+  First idle probe had no per-process write counter. Revised 90 s run measured the installed
+  launcher at 25240 KiB PSS throughout, five clock ticks at 100 Hz, backlight reading 3.
+  Catalog initially failed compilation due to immutable player handles. Revised integration
+  passed 171 workspace tests. The 60 edge frames show readable cancel-first confirmations.
+  Compact Inbox filenames still appear identical. At 320x240 Large, grade labels appear but
+  the expected answer is absent. Additional 85 frames confirm that scrolling down 14 times
+  leaves the card area blank while grading remains enabled. No real review was written.
+  Physical playback, power and full material coverage remain open. Hold release.

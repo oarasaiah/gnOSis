@@ -22,3 +22,4 @@ ISS-020	Release candidate packaging, owner walkthrough, and field-test handoff	s
 ISS-021	Phase 1 Tailscale integration, authenticated NAS access & power profiles (T17)	firmware	G4	R07 R15	ISS-004 ISS-016	blocked_hw
 ISS-022	OTA update architecture (signed manifests, NAS server, atomic rollback, T18)	firmware	G3	R11 R21 R22	ISS-004	open
 ISS-023	Extended 10,000+ synthetic review soak, leak & fault-injection suite (T20)	perf	G2	R20 R23 R27	ISS-009	open
+ISS-061	Handheld controls, rendered UI and study safety regressions	ui	G3	R02 R03 R05 R06 R08 R10	ISS-003	in_progress

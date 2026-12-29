@@ -589,16 +589,76 @@ impl Framebuffer {
         viewport_bottom: i32,
         palette: &theme::ThemePalette,
         scale: theme::TextScale,
-    ) {
-        let mut y: i32 = viewport_top + 20 - scroll_y;
+    ) -> i32 {
+        let viewport_h = (viewport_bottom - viewport_top).max(1);
+        let tiny = self.width <= 360 || self.height <= 260 || viewport_h <= 190;
+        let compact = !tiny && (self.width < 760 || self.height < 520 || viewport_h < 400);
         let clamped_zoom = zoom.clamp(0.75, 3.0);
-        let margin_x = if self.width >= 960 { 96 } else { 32 };
+        let text_zoom = clamped_zoom.min(1.5);
+        let margin_x: i32 = if tiny {
+            if self.width <= 260 { 10 } else { 12 }
+        } else if compact {
+            20
+        } else if self.width >= 960 {
+            96
+        } else {
+            32
+        };
         let pad_x = margin_x - pan_x;
-        let max_w = (self.width as f32 - (margin_x * 2) as f32).max(200.0);
-        let body_m = theme::TypeMetrics::for_role(theme::TypeRole::Body, scale);
-        let prompt_m = theme::TypeMetrics::for_role(theme::TypeRole::Prompt, scale);
-        let heading_m = theme::TypeMetrics::for_role(theme::TypeRole::Heading, scale);
-        let meta_m = theme::TypeMetrics::for_role(theme::TypeRole::Meta, scale);
+        let max_w = (self.width as f32 - (margin_x * 2) as f32).max(48.0);
+        let (
+            top_pad,
+            hr_gap,
+            heading_gap,
+            para_gap,
+            list_gap,
+            table_gap,
+            hint_gap,
+            media_gap,
+            canvas_gap,
+            meta_gap,
+        ) = if tiny {
+            (6, 8, 6, 7, 5, 8, 8, 10, 10, 6)
+        } else if compact {
+            (12, 12, 10, 10, 7, 10, 10, 14, 12, 8)
+        } else {
+            (20, 20, 14, 16, 10, 14, 14, 20, 16, 12)
+        };
+        let mut y: i32 = viewport_top + top_pad - scroll_y;
+        let fit_metrics = |role: theme::TypeRole| -> theme::TypeMetrics {
+            let m = theme::TypeMetrics::for_role(role, scale);
+            if tiny {
+                let (px_scale, lh_ratio, min_px) = match role {
+                    theme::TypeRole::Meta => (0.56, 1.22, 11.0),
+                    theme::TypeRole::Heading => (0.52, 1.20, 14.0),
+                    _ => (0.52, 1.22, 13.0),
+                };
+                let px = (m.px * px_scale).max(min_px);
+                theme::TypeMetrics {
+                    px,
+                    line_h: (px * lh_ratio).ceil(),
+                    weight: m.weight,
+                }
+            } else if compact {
+                let (px_scale, lh_ratio, min_px) = match role {
+                    theme::TypeRole::Meta => (0.74, 1.26, 13.0),
+                    theme::TypeRole::Heading => (0.72, 1.20, 18.0),
+                    _ => (0.72, 1.28, 16.0),
+                };
+                let px = (m.px * px_scale).max(min_px);
+                theme::TypeMetrics {
+                    px,
+                    line_h: (px * lh_ratio).ceil(),
+                    weight: m.weight,
+                }
+            } else {
+                m
+            }
+        };
+        let body_m = fit_metrics(theme::TypeRole::Body);
+        let prompt_m = fit_metrics(theme::TypeRole::Prompt);
+        let heading_m = fit_metrics(theme::TypeRole::Heading);
+        let meta_m = fit_metrics(theme::TypeRole::Meta);
 
         for block in &doc.blocks {
             if y >= viewport_bottom {
@@ -606,7 +666,7 @@ impl Framebuffer {
             }
             match block {
                 ultrax_render::LayoutBlock::HorizontalRule => {
-                    if y >= viewport_top && y < viewport_bottom {
+                    if y >= viewport_top.max(0) && y < viewport_bottom {
                         self.draw_hline(
                             margin_x as u32,
                             y as u32,
@@ -614,7 +674,7 @@ impl Framebuffer {
                             palette.border_subtle,
                         );
                     }
-                    y += 20;
+                    y += hr_gap;
                 }
                 ultrax_render::LayoutBlock::Heading { level, text, style } => {
                     let (sz, lh) = match level {
@@ -628,8 +688,8 @@ impl Framebuffer {
                         pad_x,
                         y,
                         max_w,
-                        sz * clamped_zoom.min(1.5),
-                        lh * clamped_zoom.min(1.5),
+                        sz * text_zoom,
+                        lh * text_zoom,
                         600,
                         false,
                         TextAlign::Left,
@@ -638,7 +698,7 @@ impl Framebuffer {
                         viewport_top,
                         viewport_bottom,
                     );
-                    y += dh + 14;
+                    y += dh + heading_gap;
                 }
                 ultrax_render::LayoutBlock::Paragraph { text, style } => {
                     let fg = style.color.unwrap_or(palette.text_primary);
@@ -649,14 +709,17 @@ impl Framebuffer {
                         (body_m.px, body_m.line_h, TextAlign::Left)
                     };
                     if let Some(bg) = style.background_color {
-                        let est_h = (lh * clamped_zoom.min(1.5) + 12.0).round() as u32;
-                        if y + est_h as i32 > viewport_top && y < viewport_bottom {
+                        let bg_pad = if tiny { 6.0 } else if compact { 8.0 } else { 12.0 };
+                        let est_h = (lh * text_zoom + bg_pad).round() as u32;
+                        let rect_top = y.max(viewport_top);
+                        let rect_bot = (y + est_h as i32).min(viewport_bottom);
+                        if rect_bot > rect_top {
                             self.fill_rounded_rect(
                                 DirtyRect {
                                     x: pad_x.max(0) as u32,
-                                    y: y.max(viewport_top) as u32,
+                                    y: rect_top as u32,
                                     w: (max_w as u32).min(self.width.saturating_sub(pad_x.max(0) as u32)),
-                                    h: est_h,
+                                    h: (rect_bot - rect_top) as u32,
                                 },
                                 theme::RADIUS_SM,
                                 bg,
@@ -668,8 +731,8 @@ impl Framebuffer {
                         pad_x,
                         y,
                         max_w,
-                        sz * clamped_zoom.min(1.5),
-                        lh * clamped_zoom.min(1.5),
+                        sz * text_zoom,
+                        lh * text_zoom,
                         if style.bold { 600 } else { 400 },
                         style.italic,
                         align,
@@ -678,18 +741,19 @@ impl Framebuffer {
                         viewport_top,
                         viewport_bottom,
                     );
-                    y += dh + 16;
+                    y += dh + para_gap;
                 }
                 ultrax_render::LayoutBlock::ListItem { text, style } => {
                     let line = format!("•  {text}");
                     let fg = style.color.unwrap_or(palette.text_primary);
+                    let list_indent = if tiny { 8 } else if compact { 10 } else { 12 };
                     let (_, dh) = tt.draw_text_styled(
                         self,
-                        pad_x + 12,
+                        pad_x + list_indent,
                         y,
-                        max_w - 12.0,
-                        body_m.px,
-                        body_m.line_h,
+                        (max_w - list_indent as f32).max(32.0),
+                        body_m.px * text_zoom,
+                        body_m.line_h * text_zoom,
                         if style.bold { 600 } else { 400 },
                         style.italic,
                         TextAlign::Left,
@@ -698,40 +762,50 @@ impl Framebuffer {
                         viewport_top,
                         viewport_bottom,
                     );
-                    y += dh + 10;
+                    y += dh + list_gap;
                 }
                 ultrax_render::LayoutBlock::Table { rows } => {
+                    let cell_pad_x = if tiny { 4u32 } else if compact { 6u32 } else { 10u32 };
+                    let cell_pad_y = if tiny { 4u32 } else if compact { 6u32 } else { 8u32 };
+                    let min_col_w = if tiny || compact { 32u32 } else { 80u32 };
                     for (ri, row) in rows.iter().enumerate() {
                         if y >= viewport_bottom {
                             break;
                         }
                         let cols = row.len().max(1) as u32;
-                        let col_w = ((max_w as u32) / cols).max(80);
-                        let row_h = (meta_m.line_h + 16.0).round() as u32;
-                        if y + row_h as i32 > viewport_top {
+                        let col_w = ((max_w as u32) / cols).max(min_col_w);
+                        let row_h = (meta_m.line_h + (cell_pad_y * 2) as f32).round() as u32;
+                        let rect_top = y.max(viewport_top);
+                        let rect_bot = (y + row_h as i32).min(viewport_bottom);
+                        let table_w = (max_w as u32).min(self.width.saturating_sub(pad_x.max(0) as u32));
+                        if rect_bot > rect_top {
                             let bg = if ri == 0 { palette.bg_surface } else { palette.bg_card };
                             self.fill_rect(
                                 DirtyRect {
                                     x: pad_x.max(0) as u32,
-                                    y: y.max(viewport_top) as u32,
-                                    w: (max_w as u32).min(self.width),
-                                    h: row_h,
+                                    y: rect_top as u32,
+                                    w: table_w,
+                                    h: (rect_bot - rect_top) as u32,
                                 },
                                 bg,
                             );
-                            self.draw_hline(
-                                pad_x.max(0) as u32,
-                                (y + row_h as i32 - 1).max(0) as u32,
-                                (max_w as u32).min(self.width),
-                                palette.border_subtle,
-                            );
+                            let hr_y = y + row_h as i32 - 1;
+                            if hr_y >= viewport_top.max(0) && hr_y < viewport_bottom {
+                                self.draw_hline(
+                                    pad_x.max(0) as u32,
+                                    hr_y as u32,
+                                    table_w,
+                                    palette.border_subtle,
+                                );
+                            }
                         }
+                        let mut max_cell_h = 0i32;
                         for (ci, (cell, is_hdr)) in row.iter().enumerate() {
-                            let _ = tt.draw_text_styled(
+                            let (_, ch) = tt.draw_text_styled(
                                 self,
-                                pad_x + (ci as u32 * col_w) as i32 + 10,
-                                y + 8,
-                                (col_w - 20) as f32,
+                                pad_x + (ci as u32 * col_w) as i32 + cell_pad_x as i32,
+                                y + cell_pad_y as i32,
+                                col_w.saturating_sub(cell_pad_x * 2).max(16) as f32,
                                 meta_m.px,
                                 meta_m.line_h,
                                 if *is_hdr || ri == 0 { 600 } else { 400 },
@@ -742,20 +816,29 @@ impl Framebuffer {
                                 viewport_top,
                                 viewport_bottom,
                             );
+                            max_cell_h = max_cell_h.max(ch);
                         }
-                        y += row_h as i32;
+                        y += (row_h as i32).max(max_cell_h + (cell_pad_y * 2) as i32);
                     }
-                    y += 14;
+                    y += table_gap;
                 }
                 ultrax_render::LayoutBlock::CollapsibleHint { summary, body, expanded } => {
-                    let h_rect_h = if *expanded { (body_m.line_h * 2.2) as u32 } else { (meta_m.line_h + 20.0) as u32 };
-                    if y + h_rect_h as i32 > viewport_top && y < viewport_bottom {
+                    let hint_pad_x = if tiny { 8 } else if compact { 12 } else { 16 };
+                    let hint_pad_y = if tiny { 6 } else if compact { 8 } else { 10 };
+                    let h_rect_h = if *expanded {
+                        (body_m.line_h * 2.2) as u32
+                    } else {
+                        (meta_m.line_h + (hint_pad_y * 2) as f32) as u32
+                    };
+                    let rect_top = y.max(viewport_top);
+                    let rect_bot = (y + h_rect_h as i32).min(viewport_bottom);
+                    if rect_bot > rect_top {
                         self.fill_rounded_rect(
                             DirtyRect {
                                 x: pad_x.max(0) as u32,
-                                y: y.max(viewport_top) as u32,
+                                y: rect_top as u32,
                                 w: (max_w as u32).min(self.width.saturating_sub(pad_x.max(0) as u32)),
-                                h: h_rect_h,
+                                h: (rect_bot - rect_top) as u32,
                             },
                             theme::RADIUS_MD,
                             palette.bg_surface,
@@ -768,9 +851,9 @@ impl Framebuffer {
                     };
                     let (_, dh) = tt.draw_text_styled(
                         self,
-                        pad_x + 16,
-                        y + 10,
-                        max_w - 32.0,
+                        pad_x + hint_pad_x,
+                        y + hint_pad_y,
+                        (max_w - (hint_pad_x * 2) as f32).max(32.0),
                         meta_m.px,
                         meta_m.line_h,
                         if *expanded { 400 } else { 600 },
@@ -781,11 +864,18 @@ impl Framebuffer {
                         viewport_top,
                         viewport_bottom,
                     );
-                    y += dh.max(h_rect_h as i32) + 14;
+                    y += (dh + hint_pad_y * 2).max(h_rect_h as i32) + hint_gap;
                 }
                 ultrax_render::LayoutBlock::Image { src } => {
+                    let base_img_h = if tiny {
+                        (viewport_h as f32).clamp(96.0, 220.0)
+                    } else if compact {
+                        (viewport_h as f32).clamp(160.0, 340.0)
+                    } else {
+                        460.0
+                    };
                     let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, 2048);
-                    let target_h = ((460.0 * clamped_zoom).round() as u32).clamp(64, 1536);
+                    let target_h = ((base_img_h * clamped_zoom).round() as u32).clamp(64, 1536);
                     let cache_key = format!("img:{src}@{target_w}x{target_h}");
                     let decoded = if let Some(hit) = media_cache.get(&cache_key) {
                         Some(hit.clone())
@@ -825,7 +915,7 @@ impl Framebuffer {
                             );
                         }
                         self.blit_rgba_clipped(cx, y, iw, ih, &rgba, viewport_top, viewport_bottom);
-                        y += ih as i32 + 20;
+                        y += ih as i32 + media_gap;
                     } else {
                         let (_, dh) = tt.draw_text_styled(
                             self,
@@ -842,12 +932,19 @@ impl Framebuffer {
                             viewport_top,
                             viewport_bottom,
                         );
-                        y += dh + 10;
+                        y += dh + if tiny { 6 } else if compact { 8 } else { 10 };
                     }
                 }
                 ultrax_render::LayoutBlock::Svg { raw_xml } => {
+                    let base_svg_h = if tiny {
+                        (viewport_h as f32).clamp(80.0, 180.0)
+                    } else if compact {
+                        (viewport_h as f32).clamp(140.0, 260.0)
+                    } else {
+                        340.0
+                    };
                     let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
-                    let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
+                    let target_h = ((base_svg_h * clamped_zoom).round() as u32).clamp(48, self.height * 2);
                     let mut h: u64 = 0xcbf29ce484222325;
                     for &b in raw_xml.as_bytes() {
                         h ^= b as u64;
@@ -884,12 +981,19 @@ impl Framebuffer {
                             );
                         }
                         self.blit_rgba_clipped(cx, y, iw, ih, &rgba, viewport_top, viewport_bottom);
-                        y += ih as i32 + 20;
+                        y += ih as i32 + media_gap;
                     }
                 }
                 ultrax_render::LayoutBlock::ImageOcclusionStack { base_src, mask_svg_src } => {
+                    let base_svg_h = if tiny {
+                        (viewport_h as f32).clamp(80.0, 180.0)
+                    } else if compact {
+                        (viewport_h as f32).clamp(140.0, 260.0)
+                    } else {
+                        340.0
+                    };
                     let target_w = ((max_w * clamped_zoom).round() as u32).clamp(64, self.width * 2);
-                    let target_h = ((340.0 * clamped_zoom).round() as u32).clamp(48, self.height * 2);
+                    let target_h = ((base_svg_h * clamped_zoom).round() as u32).clamp(48, self.height * 2);
                     let mut stack_h = 0i32;
                     let base_path = media_dir.join(base_src);
                     if let Ok((iw, ih, rgba)) = ultrax_media::decode_file_bounded_rgba(&base_path, target_w, target_h) {
@@ -901,20 +1005,29 @@ impl Framebuffer {
                             }
                         }
                     }
-                    y += stack_h.max(24) + 20;
+                    y += stack_h.max(24) + media_gap;
                 }
                 ultrax_render::LayoutBlock::Canvas { ops } => {
-                    let cw = ((420.0 * clamped_zoom).round() as u32).min(self.width.saturating_sub(40));
-                    let ch = ((220.0 * clamped_zoom).round() as u32).min(360);
-                    if y + ch as i32 > viewport_top && y < viewport_bottom {
+                    let cw = ((420.0 * clamped_zoom).round() as u32)
+                        .min(self.width.saturating_sub(if tiny || compact { (margin_x * 2) as u32 } else { 40 }));
+                    let base_ch = if tiny { 120.0 } else if compact { 160.0 } else { 220.0 };
+                    let ch = ((base_ch * clamped_zoom).round() as u32).min(360);
+                    let rect_top = y.max(viewport_top);
+                    let rect_bot = (y + ch as i32).min(viewport_bottom);
+                    if rect_bot > rect_top {
                         self.fill_rounded_rect(
-                            DirtyRect { x: pad_x.max(0) as u32, y: y.max(viewport_top) as u32, w: cw, h: ch },
+                            DirtyRect {
+                                x: pad_x.max(0) as u32,
+                                y: rect_top as u32,
+                                w: cw,
+                                h: (rect_bot - rect_top) as u32,
+                            },
                             theme::RADIUS_SM,
                             palette.media_paper,
                         );
                         self.draw_canvas_ops(pad_x, y, ops, tt);
                     }
-                    y += ch as i32 + 16;
+                    y += ch as i32 + canvas_gap;
                 }
                 ultrax_render::LayoutBlock::AudioControl { filename } => {
                     let (_, dh) = tt.draw_text_styled(
@@ -932,7 +1045,7 @@ impl Framebuffer {
                         viewport_top,
                         viewport_bottom,
                     );
-                    y += dh + 12;
+                    y += dh + meta_gap;
                 }
                 ultrax_render::LayoutBlock::UnsupportedNotice { feature, detail } => {
                     let (_, dh) = tt.draw_text_styled(
@@ -950,9 +1063,21 @@ impl Framebuffer {
                         viewport_top,
                         viewport_bottom,
                     );
-                    y += dh + 12;
+                    y += dh + meta_gap;
                 }
             }
+        }
+        let requested_scroll = scroll_y.max(0);
+        if doc.blocks.is_empty() {
+            return 0;
+        }
+        if y < viewport_bottom {
+            let content_bottom_at_zero = (y as i64) + (scroll_y as i64);
+            let max_scroll = (content_bottom_at_zero - (viewport_bottom as i64))
+                .clamp(0, i32::MAX as i64) as i32;
+            requested_scroll.min(max_scroll)
+        } else {
+            requested_scroll
         }
     }
 
@@ -1663,6 +1788,461 @@ mod design_system_tests {
         fb.stroke_circle(60.0, 60.0, 30.0, 2.0, fg);
         let cc_off = (60 * 120 + 60) * 4;
         assert_eq!(&fb.pixels()[cc_off..cc_off + 4], &bg, "circle stroke must not fill interior");
+    }
+
+    #[test]
+    fn render_layout_document_themed_clamps_vertical_overscroll() {
+        let pal = theme::ThemePalette::light();
+        let mut fb = Framebuffer::with_size(320, 240);
+        let mut tt = TrueTypeRenderer::load_default();
+        let mut cache: BoundedByteCache<(u32, u32, Vec<u8>)> = BoundedByteCache::new(1024 * 1024);
+        let media_dir = Path::new(".");
+        let vp_top = 8i32;
+        let vp_bot = 168i32;
+
+        let empty_doc = ultrax_render::parse_html_document("", "", false);
+        assert_eq!(
+            fb.render_layout_document_themed(
+                &empty_doc,
+                media_dir,
+                &mut cache,
+                500,
+                0,
+                1.0,
+                &mut tt,
+                vp_top,
+                vp_bot,
+                &pal,
+                theme::TextScale::Default,
+            ),
+            0
+        );
+
+        let short_doc = ultrax_render::parse_html_document("<p>Short card</p>", "", false);
+        fb.fill_rect(DirtyRect::full(320, 240), pal.bg_canvas);
+        assert_eq!(
+            fb.render_layout_document_themed(
+                &short_doc,
+                media_dir,
+                &mut cache,
+                0,
+                0,
+                1.0,
+                &mut tt,
+                vp_top,
+                vp_bot,
+                &pal,
+                theme::TextScale::Default,
+            ),
+            0
+        );
+        assert_eq!(
+            fb.render_layout_document_themed(
+                &short_doc,
+                media_dir,
+                &mut cache,
+                1008,
+                0,
+                1.0,
+                &mut tt,
+                vp_top,
+                vp_bot,
+                &pal,
+                theme::TextScale::Default,
+            ),
+            0
+        );
+
+        let long_html: String = (0..20)
+            .map(|i| format!("<p>Paragraph {i}: clinical review detail line</p>"))
+            .collect();
+        let long_doc = ultrax_render::parse_html_document(&long_html, "", false);
+        fb.fill_rect(DirtyRect::full(320, 240), pal.bg_canvas);
+        assert_eq!(
+            fb.render_layout_document_themed(
+                &long_doc,
+                media_dir,
+                &mut cache,
+                72,
+                0,
+                1.0,
+                &mut tt,
+                vp_top,
+                vp_bot,
+                &pal,
+                theme::TextScale::Default,
+            ),
+            72
+        );
+        let max_scroll = fb.render_layout_document_themed(
+            &long_doc,
+            media_dir,
+            &mut cache,
+            5000,
+            0,
+            1.0,
+            &mut tt,
+            vp_top,
+            vp_bot,
+            &pal,
+            theme::TextScale::Default,
+        );
+        assert!(max_scroll > 72 && max_scroll < 5000, "unexpected max_scroll={max_scroll}");
+        fb.fill_rect(DirtyRect::full(320, 240), pal.bg_canvas);
+        assert_eq!(
+            fb.render_layout_document_themed(
+                &long_doc,
+                media_dir,
+                &mut cache,
+                max_scroll,
+                0,
+                1.0,
+                &mut tt,
+                vp_top,
+                vp_bot,
+                &pal,
+                theme::TextScale::Default,
+            ),
+            max_scroll
+        );
+        assert!(
+            fb.count_non_bg_pixels(
+                DirtyRect { x: 0, y: vp_top as u32, w: 320, h: (vp_bot - vp_top) as u32 },
+                pal.bg_canvas
+            ) > 0,
+            "clamped bottom of long document must still show content"
+        );
+    }
+}
+
+#[cfg(test)]
+mod themed_layout_regression_tests {
+    use super::*;
+
+    fn basic_answer_doc() -> ultrax_render::LayoutDocument {
+        ultrax_render::LayoutDocument {
+            blocks: vec![
+                ultrax_render::LayoutBlock::Paragraph {
+                    text: "Synthetic Question #0".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+                ultrax_render::LayoutBlock::HorizontalRule,
+                ultrax_render::LayoutBlock::Paragraph {
+                    text: "Synthetic Answer #0".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+            ],
+            has_unsupported: false,
+        }
+    }
+
+    fn front_and_hr_doc() -> ultrax_render::LayoutDocument {
+        ultrax_render::LayoutDocument {
+            blocks: vec![
+                ultrax_render::LayoutBlock::Paragraph {
+                    text: "Synthetic Question #0".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+                ultrax_render::LayoutBlock::HorizontalRule,
+            ],
+            has_unsupported: false,
+        }
+    }
+
+    fn render_doc(
+        w: u32,
+        h: u32,
+        vp_top: i32,
+        vp_bot: i32,
+        scroll_y: i32,
+        zoom: f32,
+        scale: theme::TextScale,
+        doc: &ultrax_render::LayoutDocument,
+    ) -> Framebuffer {
+        let pal = theme::ThemePalette::light();
+        let mut fb = Framebuffer::with_size(w, h);
+        fb.fill_rect(DirtyRect::full(w, h), pal.bg_canvas);
+        let mut tt = TrueTypeRenderer::load_default();
+        let mut cache = BoundedByteCache::new(1024 * 1024);
+        fb.render_layout_document_themed(
+            doc,
+            Path::new("."),
+            &mut cache,
+            scroll_y,
+            0,
+            zoom,
+            &mut tt,
+            vp_top,
+            vp_bot,
+            &pal,
+            scale,
+        );
+        fb
+    }
+
+    fn find_hr_row(fb: &Framebuffer, vp_top: i32, vp_bot: i32, color: [u8; 4]) -> Option<u32> {
+        let w = fb.width() as usize;
+        let min_span = (w * 3) / 4;
+        let y0 = vp_top.max(0) as u32;
+        let y1 = (vp_bot.min(fb.height() as i32)).max(0) as u32;
+        for y in y0..y1 {
+            let row = (y as usize) * w * 4;
+            let mut hits = 0usize;
+            for x in 0..w {
+                let off = row + x * 4;
+                if fb.pixels()[off..off + 4] == color {
+                    hits += 1;
+                }
+            }
+            if hits >= min_span {
+                return Some(y);
+            }
+        }
+        None
+    }
+
+    fn count_diff_pixels(a: &Framebuffer, b: &Framebuffer, rect: DirtyRect) -> usize {
+        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        let x1 = (rect.x + rect.w).min(a.width());
+        let y1 = (rect.y + rect.h).min(a.height());
+        let mut diff = 0usize;
+        for y in rect.y.min(a.height())..y1 {
+            let row = (y as usize) * (a.width() as usize) * 4;
+            for x in rect.x.min(a.width())..x1 {
+                let off = row + (x as usize) * 4;
+                if a.pixels()[off..off + 4] != b.pixels()[off..off + 4] {
+                    diff += 1;
+                }
+            }
+        }
+        diff
+    }
+
+    #[test]
+    fn basic_answer_pair_renders_question_hr_and_answer_pixels_across_small_and_portrait_viewports() {
+        let pal = theme::ThemePalette::light();
+        let full = basic_answer_doc();
+        let front_hr = front_and_hr_doc();
+
+        let cases = [
+            ("320x240 Large 150px", 320u32, 240u32, 8i32, 158i32, theme::TextScale::Large),
+            ("320x240 Large dock", 320, 240, 8, 166, theme::TextScale::Large),
+            ("320x240 Default", 320, 240, 8, 158, theme::TextScale::Default),
+            ("320x240 Small", 320, 240, 8, 158, theme::TextScale::Small),
+            ("480x320 Large", 480, 320, 12, 233, theme::TextScale::Large),
+            ("240x320 portrait Large", 240, 320, 8, 250, theme::TextScale::Large),
+            ("320x480 portrait Large", 320, 480, 8, 406, theme::TextScale::Large),
+            ("240x240 square Large", 240, 240, 8, 158, theme::TextScale::Large),
+        ];
+
+        for (label, w, h, vp_top, vp_bot, scale) in cases {
+            let fb_full = render_doc(w, h, vp_top, vp_bot, 0, 1.0, scale, &full);
+            let fb_front = render_doc(w, h, vp_top, vp_bot, 0, 1.0, scale, &front_hr);
+
+            let hr_y = find_hr_row(&fb_full, vp_top, vp_bot, pal.border_subtle)
+                .unwrap_or_else(|| panic!("{label}: horizontal rule not visible in {vp_top}..{vp_bot}"));
+
+            let q_rect = DirtyRect {
+                x: 0,
+                y: vp_top as u32,
+                w,
+                h: hr_y.saturating_sub(vp_top as u32),
+            };
+            let q_px = fb_full.count_non_bg_pixels(q_rect, pal.bg_canvas);
+            assert!(q_px > 50, "{label}: question pixels too low above hr_y={hr_y}: {q_px}");
+
+            let a_y = hr_y + 1;
+            let a_rect = DirtyRect {
+                x: 0,
+                y: a_y,
+                w,
+                h: (vp_bot as u32).saturating_sub(a_y),
+            };
+            let a_px = fb_full.count_non_bg_pixels(a_rect, pal.bg_canvas);
+            let a_diff = count_diff_pixels(&fb_full, &fb_front, a_rect);
+            assert!(
+                a_px > 50 && a_diff > 50,
+                "{label}: answer pixels missing below hr_y={hr_y} in {vp_top}..{vp_bot} (a_px={a_px}, a_diff={a_diff})"
+            );
+
+            // Must stay strictly inside vertical viewport and horizontal side gutters
+            let above_px = fb_full.count_non_bg_pixels(DirtyRect { x: 0, y: 0, w, h: vp_top as u32 }, pal.bg_canvas);
+            let below_px = fb_full.count_non_bg_pixels(
+                DirtyRect { x: 0, y: vp_bot as u32, w, h: h.saturating_sub(vp_bot as u32) },
+                pal.bg_canvas,
+            );
+            assert_eq!(above_px, 0, "{label}: painted above viewport_top");
+            assert_eq!(below_px, 0, "{label}: painted below viewport_bottom");
+            let left_edge = fb_full.count_non_bg_pixels(DirtyRect { x: 0, y: vp_top as u32, w: 4, h: (vp_bot - vp_top) as u32 }, pal.bg_canvas);
+            let right_edge = fb_full.count_non_bg_pixels(DirtyRect { x: w - 4, y: vp_top as u32, w: 4, h: (vp_bot - vp_top) as u32 }, pal.bg_canvas);
+            assert_eq!(left_edge, 0, "{label}: text overflowed left gutter");
+            assert_eq!(right_edge, 0, "{label}: text overflowed right gutter");
+        }
+    }
+
+    #[test]
+    fn text_scale_remains_distinct_on_tiny_and_desktop_1024_is_not_shrunk() {
+        let pal = theme::ThemePalette::light();
+        let full = basic_answer_doc();
+        let front_hr = front_and_hr_doc();
+
+        let fb_s = render_doc(320, 240, 8, 158, 0, 1.0, theme::TextScale::Small, &full);
+        let fb_d = render_doc(320, 240, 8, 158, 0, 1.0, theme::TextScale::Default, &full);
+        let fb_l = render_doc(320, 240, 8, 158, 0, 1.0, theme::TextScale::Large, &full);
+
+        let hr_s = find_hr_row(&fb_s, 8, 158, pal.border_subtle).expect("small hr");
+        let hr_d = find_hr_row(&fb_d, 8, 158, pal.border_subtle).expect("default hr");
+        let hr_l = find_hr_row(&fb_l, 8, 158, pal.border_subtle).expect("large hr");
+        assert!(hr_s < hr_d && hr_d < hr_l, "expected distinct scale progression: {hr_s} < {hr_d} < {hr_l}");
+
+        let vp = DirtyRect { x: 0, y: 8, w: 320, h: 150 };
+        let ink_s = fb_s.count_non_bg_pixels(vp, pal.bg_canvas);
+        let ink_d = fb_d.count_non_bg_pixels(vp, pal.bg_canvas);
+        let ink_l = fb_l.count_non_bg_pixels(vp, pal.bg_canvas);
+        assert!(ink_s < ink_d && ink_d < ink_l, "expected increasing ink per scale: {ink_s} < {ink_d} < {ink_l}");
+
+        // Desktop 1024x768 must retain unshrunk typography (Prompt Large line_h = 57.2 -> dh=58, hr_y=16+20+58+16=110) and 96px margins
+        let fb_desk = render_doc(1024, 768, 16, 676, 0, 1.0, theme::TextScale::Large, &full);
+        let fb_desk_front = render_doc(1024, 768, 16, 676, 0, 1.0, theme::TextScale::Large, &front_hr);
+        let hr_desk = find_hr_row(&fb_desk, 16, 676, pal.border_subtle).expect("desktop hr");
+        assert!(hr_desk >= 108, "desktop 1024x768 should not be shrunk (hr_y={hr_desk})");
+        let desk_margin_px = fb_desk.count_non_bg_pixels(DirtyRect { x: 0, y: 16, w: 90, h: 660 }, pal.bg_canvas);
+        assert_eq!(desk_margin_px, 0, "desktop 96px left margin should be preserved");
+        let desk_ans_diff = count_diff_pixels(
+            &fb_desk,
+            &fb_desk_front,
+            DirtyRect { x: 0, y: hr_desk + 1, w: 1024, h: 676 - (hr_desk + 1) },
+        );
+        assert!(desk_ans_diff > 300, "desktop answer pixels too low: {desk_ans_diff}");
+    }
+
+    #[test]
+    fn line_wrapping_manual_zoom_scroll_and_all_blocks_work_on_compact_viewports() {
+        let pal = theme::ThemePalette::light();
+
+        // 1. Actual multi-line wrapping on narrow portrait 240x320 (not truncated to 1 line, no right overflow)
+        let wrapped_doc = ultrax_render::LayoutDocument {
+            blocks: vec![
+                ultrax_render::LayoutBlock::Paragraph {
+                    text: "Alpha beta gamma delta epsilon zeta eta theta iota kappa".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+                ultrax_render::LayoutBlock::HorizontalRule,
+                ultrax_render::LayoutBlock::Paragraph {
+                    text: "Synthetic Answer #0".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+            ],
+            has_unsupported: false,
+        };
+        let fb_wrap = render_doc(240, 320, 8, 250, 0, 1.0, theme::TextScale::Large, &wrapped_doc);
+        let hr_wrap = find_hr_row(&fb_wrap, 8, 250, pal.border_subtle).expect("wrapped doc hr");
+        // Single line would put hr at ~8 + 6 + 25 + 7 = 46; multi-line wrap pushes hr well past 65
+        assert!(hr_wrap > 65, "expected wrapped multi-line paragraph before hr, got hr_y={hr_wrap}");
+        let ans_after_wrap = fb_wrap.count_non_bg_pixels(
+            DirtyRect { x: 0, y: hr_wrap + 1, w: 240, h: 250 - (hr_wrap + 1) },
+            pal.bg_canvas,
+        );
+        assert!(ans_after_wrap > 50, "answer missing after wrapped question: {ans_after_wrap}");
+        assert_eq!(
+            fb_wrap.count_non_bg_pixels(DirtyRect { x: 236, y: 8, w: 4, h: 242 }, pal.bg_canvas),
+            0,
+            "wrapped paragraph overflowed right edge"
+        );
+
+        // 2. Manual zoom enlarges text and advances layout on 320x240
+        let basic = basic_answer_doc();
+        let fb_z1 = render_doc(320, 240, 8, 158, 0, 1.0, theme::TextScale::Default, &basic);
+        let fb_z15 = render_doc(320, 240, 8, 158, 0, 1.5, theme::TextScale::Default, &basic);
+        let hr_z1 = find_hr_row(&fb_z1, 8, 158, pal.border_subtle).expect("zoom 1.0 hr");
+        let hr_z15 = find_hr_row(&fb_z15, 8, 158, pal.border_subtle).expect("zoom 1.5 hr");
+        assert!(hr_z15 > hr_z1, "manual zoom should increase rendered height: {hr_z15} <= {hr_z1}");
+
+        // 3. Manual scroll brings offscreen tail content into view on 320x240
+        let mut head_blocks = Vec::new();
+        for i in 0..6 {
+            head_blocks.push(ultrax_render::LayoutBlock::Paragraph {
+                text: format!("Line {i}"),
+                style: ultrax_render::CssStyle::default(),
+            });
+        }
+        let doc_head = ultrax_render::LayoutDocument { blocks: head_blocks.clone(), has_unsupported: false };
+        head_blocks.push(ultrax_render::LayoutBlock::Paragraph {
+            text: "Tail Answer".to_string(),
+            style: ultrax_render::CssStyle::default(),
+        });
+        let doc_tail = ultrax_render::LayoutDocument { blocks: head_blocks, has_unsupported: false };
+        let vp = DirtyRect { x: 0, y: 8, w: 320, h: 150 };
+        let fb_s0_head = render_doc(320, 240, 8, 158, 0, 1.0, theme::TextScale::Large, &doc_head);
+        let fb_s0_tail = render_doc(320, 240, 8, 158, 0, 1.0, theme::TextScale::Large, &doc_tail);
+        assert_eq!(count_diff_pixels(&fb_s0_head, &fb_s0_tail, vp), 0, "tail should start offscreen at scroll_y=0");
+        let fb_sc_head = render_doc(320, 240, 8, 158, 130, 1.0, theme::TextScale::Large, &doc_head);
+        let fb_sc_tail = render_doc(320, 240, 8, 158, 130, 1.0, theme::TextScale::Large, &doc_tail);
+        assert!(
+            count_diff_pixels(&fb_sc_head, &fb_sc_tail, vp) > 50,
+            "manual scroll should reveal offscreen tail answer"
+        );
+
+        // 4. All LayoutBlock variants render cleanly without panic on 320x240
+        let all_blocks_doc = ultrax_render::LayoutDocument {
+            blocks: vec![
+                ultrax_render::LayoutBlock::Heading {
+                    level: 1,
+                    text: "Heading".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+                ultrax_render::LayoutBlock::Paragraph {
+                    text: "Highlighted".to_string(),
+                    style: ultrax_render::CssStyle {
+                        background_color: Some(pal.cloze_bg),
+                        ..ultrax_render::CssStyle::default()
+                    },
+                },
+                ultrax_render::LayoutBlock::HorizontalRule,
+                ultrax_render::LayoutBlock::ListItem {
+                    text: "Bullet item".to_string(),
+                    style: ultrax_render::CssStyle::default(),
+                },
+                ultrax_render::LayoutBlock::Table {
+                    rows: vec![
+                        vec![("A".to_string(), true), ("B".to_string(), true), ("C".to_string(), true), ("D".to_string(), true)],
+                        vec![("1".to_string(), false), ("2".to_string(), false), ("3".to_string(), false), ("4".to_string(), false)],
+                    ],
+                },
+                ultrax_render::LayoutBlock::CollapsibleHint {
+                    summary: "Hint".to_string(),
+                    body: "Detail".to_string(),
+                    expanded: true,
+                },
+                ultrax_render::LayoutBlock::AudioControl { filename: "clip.mp3".to_string() },
+                ultrax_render::LayoutBlock::UnsupportedNotice {
+                    feature: "video".to_string(),
+                    detail: "omitted".to_string(),
+                },
+                ultrax_render::LayoutBlock::Image { src: "nonexistent.png".to_string() },
+                ultrax_render::LayoutBlock::Svg {
+                    raw_xml: r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#20604e"/></svg>"##.to_string(),
+                },
+                ultrax_render::LayoutBlock::ImageOcclusionStack {
+                    base_src: "nonexistent_base.png".to_string(),
+                    mask_svg_src: "nonexistent_mask.svg".to_string(),
+                },
+                ultrax_render::LayoutBlock::Canvas {
+                    ops: vec![ultrax_render::CanvasDrawOp::FillRect {
+                        x: 4.0,
+                        y: 4.0,
+                        w: 24.0,
+                        h: 12.0,
+                        color: pal.accent_solid,
+                    }],
+                },
+            ],
+            has_unsupported: true,
+        };
+        for scroll in [0, 120, 240] {
+            let fb_all = render_doc(320, 240, 8, 158, scroll, 1.0, theme::TextScale::Large, &all_blocks_doc);
+            assert!(fb_all.count_non_bg_pixels(vp, pal.bg_canvas) > 40);
+        }
     }
 }
 

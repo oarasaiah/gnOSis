@@ -87,15 +87,7 @@ impl DeckOptionsUiState {
     }
 
     pub fn row_count(&self) -> usize {
-        match self.tab {
-            DeckOptionsTab::Limits => 8,
-            DeckOptionsTab::Fsrs => 14,
-            DeckOptionsTab::Order => 5,
-            DeckOptionsTab::Bury => 8,
-            DeckOptionsTab::Audio => 2,
-            DeckOptionsTab::Timers => 8,
-            DeckOptionsTab::Presets => 5,
-        }
+        self.rows().len()
     }
 
     pub fn switch_tab(&mut self, next: DeckOptionsTab) {
@@ -420,6 +412,7 @@ impl DeckOptionsUiState {
                 ("Save changes to preset".into(), if self.dirty { "Unsaved *" } else { "Saved" }.into()),
                 ("Save & apply to all subdecks".into(), "Apply >".into()),
                 ("Unbury buried cards in deck".into(), format!("{} buried >", self.buried_count)),
+                ("Reset deck progress".into(), "Reset >".into()),
             ],
         }
     }
@@ -433,74 +426,238 @@ impl DeckOptionsUiState {
     ) {
         let w = fb.width();
         let h = fb.height();
+        let compact = w < 640 || h < 520;
+        let m = if compact {
+            if w <= 360 { 8u32 } else { 16u32 }
+        } else {
+            48u32
+        };
+        let avail_w = w.saturating_sub(m.saturating_mul(2)).max(1);
         let hd = TypeMetrics::for_role(TypeRole::Heading, text_scale);
         let rw = TypeMetrics::for_role(TypeRole::Row, text_scale);
         let mt = TypeMetrics::for_role(TypeRole::Meta, text_scale);
 
-        let title = format!("Deck Options · {}", self.snap.deck_name);
+        let title_y = if compact { 30u32 } else { 52u32 };
+        let title_px = if compact {
+            (hd.px * 0.48).clamp(14.0, 20.0)
+        } else {
+            hd.px * 0.85
+        };
+        let title_lh = (title_px * 1.25).ceil();
+        let save_px = if compact {
+            (mt.px * 0.72).clamp(11.0, 16.0)
+        } else {
+            mt.px
+        };
+        let save_lh = (save_px * 1.25).ceil();
+        let save_w = if compact {
+            (avail_w / 4).clamp(48, 88).min(avail_w)
+        } else {
+            132u32.min(avail_w / 3).max(1)
+        };
+        let title_w = avail_w.saturating_sub(save_w.saturating_add(8)).max(1);
+        let save_x = m.saturating_add(avail_w.saturating_sub(save_w));
+        let save_y = title_y.saturating_add(if compact { 2 } else { 10 });
+
+        let title = format!("Deck Options · {}", crate::app::normalize_deck_name_display(&self.snap.deck_name));
         let _ = tt.draw_text_single_line(
-            fb, 48, 52, (w.saturating_sub(240)) as f32, hd.px * 0.85, hd.line_h, 600,
-            TextAlign::Left, &title, pal.text_primary, 44, 102,
+            fb,
+            m as i32,
+            title_y as i32,
+            title_w as f32,
+            title_px,
+            title_lh,
+            600,
+            TextAlign::Left,
+            &title,
+            pal.text_primary,
+            title_y.saturating_sub(4) as i32,
+            title_y.saturating_add(title_lh as u32).saturating_add(6).min(h) as i32,
         );
         let save_lbl = if self.dirty { "Unsaved" } else { "Saved" };
         let _ = tt.draw_text_single_line(
-            fb, (w.saturating_sub(180)) as i32, 62, 132.0, mt.px, mt.line_h, 600,
-            TextAlign::Right, save_lbl, if self.dirty { pal.accent_solid } else { pal.text_secondary }, 48, 96,
+            fb,
+            save_x as i32,
+            save_y as i32,
+            save_w as f32,
+            save_px,
+            save_lh,
+            600,
+            TextAlign::Right,
+            save_lbl,
+            if self.dirty { pal.accent_solid } else { pal.text_secondary },
+            save_y.saturating_sub(4) as i32,
+            save_y.saturating_add(save_lh as u32).saturating_add(6).min(h) as i32,
         );
 
-        // 7-tab strip (L1 / R1 to switch)
-        let tab_y = 108u32;
-        let tab_h = 40u32;
-        let gap = 8u32;
-        let total_w = w.saturating_sub(96);
-        let tab_w = (total_w - gap * 6) / 7;
+        // 7-tab strip (L1 / R1 to switch) — safe width math across 320x240..1280x720
+        let tab_y = if compact { 56u32 } else { 108u32 };
+        let tab_h = if compact { 24u32 } else { 40u32 };
+        let gap = if compact {
+            if w <= 360 { 2u32 } else { 4u32 }
+        } else {
+            8u32
+        };
+        let tab_count = DeckOptionsTab::ALL.len() as u32;
+        let total_gaps = gap.saturating_mul(tab_count.saturating_sub(1));
+        let tab_w = (avail_w.saturating_sub(total_gaps) / tab_count).max(1);
+        let tab_px = if compact {
+            (mt.px * 0.56).clamp(10.0, 14.0)
+        } else {
+            mt.px * 0.92
+        };
+        let tab_lh = (tab_px * 1.2).ceil();
+        let tab_pad = if tab_w >= 16 {
+            if compact { 2u32 } else { 4u32 }
+        } else {
+            0u32
+        };
+        let tab_text_y = tab_y.saturating_add(tab_h.saturating_sub(tab_lh as u32) / 2);
         for (i, t) in DeckOptionsTab::ALL.iter().enumerate() {
-            let x = 48 + (i as u32) * (tab_w + gap);
+            let x = m.saturating_add((i as u32).saturating_mul(tab_w.saturating_add(gap)));
             let active = *t == self.tab;
             let rect = DirtyRect { x, y: tab_y, w: tab_w, h: tab_h };
             fb.fill_rounded_rect(rect, RADIUS_MD, if active { pal.accent_solid } else { pal.bg_surface });
             let fg = if active { [255, 255, 255, 255] } else { pal.text_secondary };
             let _ = tt.draw_text_single_line(
-                fb, (x + 4) as i32, (tab_y + 8) as i32, (tab_w.saturating_sub(8)) as f32,
-                mt.px * 0.92, mt.line_h, if active { 600 } else { 400 }, TextAlign::Center,
-                t.label(), fg, tab_y as i32, (tab_y + tab_h) as i32,
+                fb,
+                x.saturating_add(tab_pad) as i32,
+                tab_text_y as i32,
+                tab_w.saturating_sub(tab_pad.saturating_mul(2)).max(1) as f32,
+                tab_px,
+                tab_lh,
+                if active { 600 } else { 400 },
+                TextAlign::Center,
+                t.label(),
+                fg,
+                tab_y as i32,
+                tab_y.saturating_add(tab_h).min(h) as i32,
             );
         }
 
-        // Scrollable rows (up to 8 visible)
+        // Scrollable rows (up to 8 visible; clamp focused index so focus is always visible)
         let rows = self.rows();
-        let max_vis = 8usize;
-        let start = if self.row_idx >= max_vis { self.row_idx + 1 - max_vis } else { 0 };
-        let mut y = 166u32;
+        let clamped_idx = if rows.is_empty() { 0 } else { self.row_idx.min(rows.len() - 1) };
+        let row_y0 = tab_y
+            .saturating_add(tab_h)
+            .saturating_add(if compact { 6 } else { 18 });
+        let footer_h = if compact { 22u32 } else { 46u32 };
+        let row_h = if compact {
+            if h <= 280 { 30u32 } else { 44u32 }
+        } else {
+            60u32
+        };
+        let row_gap = if compact { 4u32 } else { 6u32 };
+        let row_step = row_h.saturating_add(row_gap);
+        let rows_avail_h = h.saturating_sub(row_y0.saturating_add(footer_h));
+        let max_vis = (rows_avail_h / row_step.max(1)).clamp(1, 8) as usize;
+        let start = if clamped_idx >= max_vis { clamped_idx + 1 - max_vis } else { 0 };
+
+        let pad_x = if compact { 8u32 } else { 20u32 };
+        let col_gap = if compact { 8u32 } else { 16u32 };
+        let inner_w = avail_w.saturating_sub(pad_x.saturating_mul(2)).max(1);
+        let val_w = if compact {
+            (inner_w.saturating_mul(42) / 100).max(1)
+        } else {
+            290u32.min(inner_w / 2).max(1)
+        };
+        let lbl_w = inner_w.saturating_sub(val_w.saturating_add(col_gap)).max(1);
+        let lbl_x = m.saturating_add(pad_x);
+        let val_x = m.saturating_add(avail_w.saturating_sub(pad_x.saturating_add(val_w)));
+        let lbl_px = if compact {
+            (rw.px * 0.56).clamp(11.0, 17.0)
+        } else {
+            rw.px * 0.92
+        };
+        let lbl_lh = (lbl_px * 1.25).ceil();
+        let val_px = if compact {
+            (mt.px * 0.65).clamp(11.0, 16.0)
+        } else {
+            mt.px
+        };
+        let val_lh = (val_px * 1.25).ceil();
+
+        let mut y = row_y0;
         for i in start..(start + max_vis).min(rows.len()) {
             let (label, value) = &rows[i];
-            let focused = i == self.row_idx;
-            let rect = DirtyRect { x: 48, y, w: w.saturating_sub(96), h: 60 };
+            let focused = i == clamped_idx;
+            let is_destructive = self.tab == DeckOptionsTab::Presets && i == 4;
+            let rect = DirtyRect { x: m, y, w: avail_w, h: row_h };
             fb.fill_rounded_rect(rect, RADIUS_MD, if focused { pal.focus_fill } else { pal.bg_canvas });
             if focused {
                 fb.stroke_rounded_rect_inset(rect, RADIUS_MD, 2.0, pal.focus_ring);
             } else {
-                fb.draw_hline(48, y + 59, w.saturating_sub(96), pal.border_subtle);
+                fb.draw_hline(m, y.saturating_add(row_h.saturating_sub(1)), avail_w, pal.border_subtle);
             }
-            let val_w = 290.0f32;
-            let lbl_w = (w.saturating_sub(96) as f32 - val_w - 44.0).max(200.0);
+            let lbl_col = if is_destructive { pal.status_error } else { pal.text_primary };
+            let val_col = if is_destructive {
+                pal.status_error
+            } else if focused {
+                pal.accent_solid
+            } else {
+                pal.text_secondary
+            };
+            let lbl_ty = y.saturating_add(row_h.saturating_sub(lbl_lh as u32) / 2);
+            let val_ty = y.saturating_add(row_h.saturating_sub(val_lh as u32) / 2);
+            let clip_y1 = y.saturating_add(row_h).min(h) as i32;
             let _ = tt.draw_text_single_line(
-                fb, 68, (y + 15) as i32, lbl_w, rw.px * 0.92, rw.line_h, 400,
-                TextAlign::Left, label, pal.text_primary, y as i32, (y + 60) as i32,
+                fb,
+                lbl_x as i32,
+                lbl_ty as i32,
+                lbl_w as f32,
+                lbl_px,
+                lbl_lh,
+                400,
+                TextAlign::Left,
+                label,
+                lbl_col,
+                y as i32,
+                clip_y1,
             );
             let _ = tt.draw_text_single_line(
-                fb, (w - 48 - 20 - val_w as u32) as i32, (y + 17) as i32, val_w, mt.px, mt.line_h, 600,
-                TextAlign::Right, value, if focused { pal.accent_solid } else { pal.text_secondary }, y as i32, (y + 60) as i32,
+                fb,
+                val_x as i32,
+                val_ty as i32,
+                val_w as f32,
+                val_px,
+                val_lh,
+                600,
+                TextAlign::Right,
+                value,
+                val_col,
+                y as i32,
+                clip_y1,
             );
-            y += 66;
+            y = y.saturating_add(row_step);
         }
 
         // Footer legend
+        let footer_px = if compact {
+            (mt.px * 0.58).clamp(10.0, 14.0)
+        } else {
+            mt.px * 0.9
+        };
+        let footer_lh = (footer_px * 1.25).ceil();
+        let footer_top = h.saturating_sub(footer_h);
+        let footer_y = footer_top.saturating_add(footer_h.saturating_sub(footer_lh as u32) / 2);
+        let footer_txt = if w < 540 {
+            "[L1/R1] Tab · [</>] Adj · [A] Edit · [B] Save"
+        } else {
+            "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit / Run   [B] Save & Back"
+        };
         let _ = tt.draw_text_single_line(
-            fb, 48, (h.saturating_sub(42)) as i32, (w.saturating_sub(96)) as f32,
-            mt.px * 0.9, mt.line_h, 400, TextAlign::Center,
-            "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit / Run   [B] Save & Back",
-            pal.text_secondary, (h.saturating_sub(48)) as i32, h as i32,
+            fb,
+            m as i32,
+            footer_y as i32,
+            avail_w as f32,
+            footer_px,
+            footer_lh,
+            400,
+            TextAlign::Center,
+            footer_txt,
+            pal.text_secondary,
+            footer_top as i32,
+            h as i32,
         );
     }
 }

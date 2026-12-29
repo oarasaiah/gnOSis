@@ -1,0 +1,30 @@
+id: REV-000009
+kind: review
+started_utc: "2026-12-29T16:07:44Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Integrated Reader, file safety, control parity and display diagnostics"
+environment:
+  hardware: "R36 alpha.3 unchanged, offline diagnostic in RAM, generated media, simulated panel"
+  host: "Offline NAS builds, synthetic data, separate X11 video capture"
+expected: "Both players use the same controls, file operations preserve content, and every key action is legible."
+actual: |
+  Rechecked GitHub, NAS and installed launcher identity. Reconnected handheld at 99 percent.
+  First manual merge put Reader initialization in Notebooks. Restored separate implementations.
+  Two assertions then failed due to a persisted value and a soft wrap within a word.
+  Revised independent checks for persisted settings and byte continuity. The isolated cache
+  and timestamp refresh prevent reuse of earlier test-only glyph logging in routine tests.
+  162 workspace and 112 desktop preview tests passed with overlapping coverage.
+  Reader displayed line 5002, row 2001 and wrapped final marker, but CJK glyphs were missing.
+  Protected default folders, duplicate Inbox, media visibility and keyboard partial paints passed.
+  Both active players accepted nine rate choices, sought to bounds, and closed their children.
+  Negative transient position after seek and overlapping player labels still need repair.
+  R36 stalled at 4.125 seconds under injected delay and cancellation returned in 45 ms.
+  Separate recovery reached 12.875 seconds. X11 frames changed through second six and after wake.
+  Harder 480p fixture dropped 493 frames with one decoder thread at 3x. Do not adopt that tuning.
+  No flash, collection modification, or live account testing. Hold release.

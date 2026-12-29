@@ -1,0 +1,28 @@
+id: REV-000003
+kind: review
+started_utc: "2026-12-29T06:06:00Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R03, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Follow-up validation of control, layout, persistence and playback repairs"
+environment:
+  hardware: "R36, offline fixtures and public spoken lesson over Wi-Fi, no audio or display output"
+  synthetic: "Offline x86_64 NAS container and unprivileged ARM64 tmpfs"
+expected: "No offscreen controls or inaccessible text. Accurate playback state and cancellation."
+actual: |
+  Shared control and responsive layout changes passed 100 workspace tests and ARM ABI checks.
+  The ARM vertical slice used disposable data. Seven deck options views still failed at 320x240.
+  Extended fixtures show the focused keyboard row missing and warnings clipped on small panels.
+  The 10000-review x86 debug soak persisted equal grade counts, no missing card references.
+  A sidecar transcript occupied the first lecture slot before the video.
+  Both clocks stalled at 12 s on Wi-Fi even when the main cache exceeded 90 s.
+  Four-second initial prebuffer did not prevent a second stall. Single-file fallback unavailable.
+  Switching to audio as primary stream lost video. Reject both workarounds.
+  Intermediate player integration failed E0308, then compiled with 106 tests passing.
+  Additional fault probes failed on early success exit, missing position and long title.
+  First additional UI test had a nonexistent text scale. Keep release on hold.
+  Electrical buttons, physical display and speaker output remain unverified.

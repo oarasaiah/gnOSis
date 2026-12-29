@@ -61,12 +61,20 @@ fn run_vertical_slice(dir: PathBuf) -> Result<(), String> {
     let mut mapper = InputMapper::candidate_r36_ultra_x(20);
     mapper.set_answer_revealed(true);
     let act = mapper.handle_event(RawInputEvent {
-        code: 0x137,
+        code: 0x139,
         state: KeyState::Pressed,
         timestamp_ms: 100,
     });
     if act != Some(StudyAction::GradeGood) {
-        return Err("InputMapper did not produce GradeGood".into());
+        return Err("InputMapper did not produce GradeGood for R2 (0x139)".into());
+    }
+    let act_easy = mapper.handle_event(RawInputEvent {
+        code: 0x137,
+        state: KeyState::Pressed,
+        timestamp_ms: 160,
+    });
+    if act_easy != Some(StudyAction::GradeEasy) {
+        return Err("InputMapper did not produce GradeEasy for R1 (0x137)".into());
     }
 
     let c1 = backend
@@ -361,19 +369,16 @@ fn run_handheld(
     let mut running = true;
     let mut was_fullscreen_video = false;
     while running {
-        let poll_ms = if evdev.sticks().is_active() {
-            33
-        } else if app.has_active_hud_timer() {
-            250
-        } else {
-            1000
-        };
+        let poll_ms = app.next_wake_timeout_ms(evdev.sticks().is_active());
         let (events, sticks) = evdev.poll_events_and_sticks(poll_ms)?;
         let mut dirty = false;
 
         // Drain all queued button events before presenting (coalesces rapid slide skips!)
         for ev in events {
-            mapper.set_grade_guard(app.activity == app::Activity::AnkiReview && !app.revealed);
+            let grade_guard = app.activity == app::Activity::AnkiReview
+                && app.display_state == app::DisplayPowerState::Active
+                && !app.is_grade_eligible();
+            mapper.set_grade_guard(grade_guard);
             let Some(act) = mapper.handle_event(ev) else { continue };
             let app_act = match act {
                 StudyAction::EmergencyExit => {
@@ -436,8 +441,9 @@ fn run_handheld(
             dirty = true;
         }
 
+        let screen_off = app.display_state == app::DisplayPowerState::ScreenOff;
         let now_fullscreen_video = app.is_fullscreen_video_active();
-        if was_fullscreen_video && !now_fullscreen_video {
+        if was_fullscreen_video && !now_fullscreen_video && !screen_off {
             dirty = true;
             let fw = app.fb.width();
             let fh = app.fb.height();
@@ -445,7 +451,7 @@ fn run_handheld(
         }
         was_fullscreen_video = now_fullscreen_video;
 
-        if dirty && !now_fullscreen_video {
+        if dirty && !screen_off && !now_fullscreen_video {
             app.render_frame();
             presenter.present(&mut app.fb)?;
             app.mark_frame_presented();

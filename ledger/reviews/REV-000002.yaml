@@ -1,0 +1,24 @@
+id: REV-000002
+kind: review
+started_utc: "2026-12-28T15:55:35Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R03, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "232e9ae95a5a1c7b050edeed651202b9b61f3710"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Post-deployment independent handheld control and screen review"
+environment:
+  baseline: "R36, 1024x768 charcoal large, alpha.3 slot A"
+  synthetic: "Isolated x86_64 Docker, network disabled, disposable Anki data"
+expected: "Visible commands and input agree, rating requires a presented answer, and pages fit."
+actual: |
+  The installed launcher matched the ARM build. All 91 workspace tests passed.
+  Of 612 synthetic render attempts on nine sizes, 22 triggered debug arithmetic overflow.
+  1080 input probes, 338 navigation steps and 147 directly selected row probes exposed
+  stale grading on modal exit, unexpected saved-network deletion, and mismatched controls.
+  The native Home clipping and deck separator issue were also observed in the live framebuffer.
+  No physical input walkthrough or live study data mutation was performed.
+  The on-device vertical-slice fixture failed the legacy Good button expectation.
+  Release remains on hold. Local screenshots and private device evidence excluded.
