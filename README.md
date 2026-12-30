@@ -5,15 +5,32 @@
 <h1 align="center">gnOSis</h1>
 <p align="center"><strong>General Noetic Operating System for Independent Study</strong><br/>by <a href="https://github.com/oarasaiah">oarasaiah</a></p>
 
-A standalone, distraction-free, offline-first study operating system written in native Rust for any Linux single-board computer or handheld with **>= 1 GiB RAM** (ARM64 / x86_64). Designed around the **R36 Ultra X** (`1024×768` 4:3 IPS, RK3326, 1 GiB RAM) as the reference handheld.
+gnOSis is an offline-first study environment written in Rust for Linux handhelds and single-board computers. The reference device is an R36 Ultra X with a 1024×768 display and 1 GiB of RAM. Other ARM64 and x86_64 devices are portability targets. Support depends on display, input, audio and power drivers.
 
-> **Status**: Active early development (not yet a general end-user release). Core native study apps, PDF slides, audio routing, Wi-Fi, and power telemetry are running live on physical R36 Ultra X hardware.
+> **Developer preview · Shared alpha on hold.** The review branch contains work under test. Keep a separate backup of your study data before experimenting.
+
+## Handheld checkpoint · 30 December 2026
+
+One R36 is running [`0.2.0-review.76cd2ae`](https://github.com/oarasaiah/gnOSis/commit/76cd2ae1ec82c5ab9c0062617864009d9c78e9f8) in slot B. The launcher restarted without rebooting Linux. The running binary matched the tested ARM64 build. The collection passed its integrity check, and note, card and review counts were unchanged. The previous review build and alpha.3 are recoverable.
+
+| Area | Verified at this checkpoint |
+|---|---|
+| Home | The clock and battery reading updated without a button press. |
+| Quick Controls | SELECT opened the panel. Both brightness hints fit at native resolution with Large text. Render checks covered all seven rows. |
+| YouTube | A on empty Downloads opened Search. B cancelled the keyboard. A second B returned to the same Home tile. No query was submitted. |
+| Automated checks | 200 workspace tests and 144 overlapping desktop preview tests passed. The ARM64 build passed ABI checks and a four-grade test with backward-clock protection on a disposable collection. |
+
+The device checks used injected Linux gamepad events and framebuffer captures. Physical button feel, reading comfort, audible playback, battery life and recovery after an interrupted update still need verification.
+
+**Known playback issue.** YouTube picture and sound can freeze after playback starts. A spoken-video diagnostic on the previous build stalled for at least 8.2 seconds despite buffered video. The new 60-second timeout covers search, feeds and stream lookup only. Playback reliability remains a release blocker.
+
+See the [handheld controls and verification guide](docs/handheld-recovery.md) and [review record](ledger/reviews/REV-000016.yaml) for test scope and remaining checks.
 
 ---
 
 ## Core Features
 
-### Implemented & Running on Hardware
+### Features under test
 - **Native Rust UI & Branding**: Boots via an animated `gnOSis` splash screen directly into Home, rendering straight to `/dev/fb0` with zero WebKit/Chromium/Qt/Electron overhead (`Atkinson Hyperlegible Next` + DejaVu fallback, Warm Paper / Charcoal themes, **7 selectable accent colors** across Light & Dark modes).
 - **Anki (`26.11` `rslib` + FSRS)**: Official Anki backend with FSRS scheduling, hierarchical deck tree, Cloze/CSS/table/SVG/Canvas card rendering, `.apkg` import, AnkiWeb sync client (`ultrax-sync`), dual-stick image zoom & pan, and pre-reveal grading protection.
 - **PDF Lecture Slides**: Native `poppler-utils` renderer with background page prefetch, input coalescing, instant in-RAM smooth joystick zoom & pan, rear-button fractional jumps (`L1`/`L2`/`R2`/`R1` → 0% / 33% / 67% / 100%), night invert, 2.6s auto-hiding HUD, and automatic last-page resume.
@@ -23,7 +40,7 @@ A standalone, distraction-free, offline-first study operating system written in 
 
 ### In Progress & Planned
 - **Lecture Recordings & Synced Transcripts**: Audio/video playback with Canvas/Kaltura JSON→SRT interactive transcripts and background audio handoff.
-- **Standalone YouTube**: Native 5-tab UI ready; integrating low-memory `rustypipe` + `yt-dlp` + `mpv` backend for sign-in, streaming, and offline downloads.
+- **Standalone YouTube**: The optional five-tab interface uses local `yt-dlp` and `mpv` tools for search, streaming and downloads. Signed-in feeds and sustained playback need further testing.
 - **NotebookLM Offline & Quizlet**: Offline study guides, flashcards, quizzes, and Audio Overview playback.
 - **Wireless Transfers**: Tailscale / Taildrop and LocalSend into `/data/study/Inbox`.
 - **Clean Option B Kernel & A/B OTA**: Custom RK3326 kernel (`CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_PSTORE_RAM=y`) and verified A/B slot installation.

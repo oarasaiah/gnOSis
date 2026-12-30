@@ -40,7 +40,11 @@ The owner authorized a side-by-side launcher update on one R36. The device boote
 
 Injected Linux input events opened Help, Quick Controls, Quick Switcher and YouTube on that installation. The checks exposed a stale clock and connection icon, cut-off Quick Controls hints and a Play prompt with nothing to play. Physical button feel, text at reading distance and speaker output still need a person at the device.
 
-### What to check in the next build
+### Follow-up installation
+
+On 30 December 2026, after the checks recorded in `REV-000016`, the owner device switched to `76cd2ae` with a launcher restart. The boot ID stayed the same. The running executable matched the ARM64 build, the study backup verified and collection counts stayed unchanged. The idle clock and battery updated, the brightness hints fit, and A opened Search from empty Downloads. Two Back presses returned to Home.
+
+### Checks for repeat runs
 
 1. Leave Home untouched across a minute boundary with the display on. Check that the clock advances and the network icon follows a connection change. Stable values should cause no new redraws.
 2. Press SELECT and visit all seven rows. Left and Right adjust brightness or volume. A closes either slider. On output, theme and network rows, A changes the setting. On Home and Power, A opens the indicated destination. B closes Quick Controls.
@@ -88,7 +92,7 @@ Injected Linux input events opened Help, Quick Controls, Quick Switcher and YouT
 - **Shortened labels:** Some long labels still shorten in tight layouts (`REV-000013`, `REV-000014`).
 - **External CJK font & memory residency:** No CJK font is bundled; `/data/fonts/DroidSansFallbackFull.ttf` or `ULTRAX_CJK_FONT_PATH` (`<= 8 MiB`) requires a restart after adding. The `+3746 KiB` font increment stayed resident after leaving Reader in the `320x240` diagnostic; long-term memory policy and other scripts need review (`REV-000013`).
 - **Power, idle, and full material coverage:** Real-device power draw, suspend/resume, and broad collection/document coverage remain open.
-- **Deployment scope.** The preceding revision was installed on one owner device. The changes in `REV-000016` have no installed-device sign-off. Signed updates and unattended recovery still need testing.
+- **Deployment scope.** One R36 has received a manual launcher update through `76cd2ae`. Signed updates and unattended recovery still need testing.
 
 ---
 
