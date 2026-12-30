@@ -1,0 +1,38 @@
+id: REV-000014
+kind: review
+started_utc: "2026-12-29T21:35:23Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "caeb8036a6707a99efe8c8daf8ea94e0d2e97f30"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Deck edits survive errors, console playback and real driver tests"
+environment:
+  hardware: "R36 RAM fixtures, 1024x768 DRM, ALSA, mpv 0.35.1, no install"
+  host: "Offline workspace and desktop preview with external font fixture"
+expected: "Truthful controls, preserved edits, bounded memory and uninterrupted playback."
+actual: |
+  Deck save failure and retry, unsaved preset switching and action-specific footer checks passed.
+  1824 draws across six geometries, 1200 row selections and 48 focus checks passed.
+  No glyph clips detected in these draws. Long labels still shorten in some views.
+  Host tests passed 191 workspace and 135 overlapping desktop preview tests.
+  ARM64 release 65d731b3c1f1cd5ec85dc83b68d698af738fc810f4d883a362bdf2a5b8576bd2
+  passed ABI validation and the temporary four-grade and backward-clock checks.
+  The old DRM fallback could decode invisible video when display access failed.
+  The first diagnostic missed output errors printed to stdout on R36. After merging
+  child output into one bounded private reader, the same denied-display test reported
+  video output unavailable, suggested audio-only and reaped the child.
+  Direct mpv trials used a silent 10s H.264 fixture at 854x480 30fps. With faster
+  conversion the last sampled frame drops went from 149 to 0 at normal speed and
+  from 183 to 44 at 1.25x. These are short trials with slightly different sample times.
+  An instrumented launcher with mixer writes suppressed opened a repeated fixture
+  through Media and YouTube Downloads. Both passed 22s, changed to 1.25x, released
+  video during task switching and restored DRM. Back took 645 and 633 ms.
+  Combined sampled PSS peaked at 143230 KiB. Audible and optical quality unverified.
+  Separate Wi-Fi Search diagnostic before stdout capture fix, with mpv volume zero,
+  reached 95.47s but stopped advancing at 5.797s for at least 38.1s after speed change,
+  28.645s for 10.3s after returning from switcher, and 91s for 14.5s without a menu.
+  First two had empty video cache and absent audio timestamps. Last had 65s cached.
+  Peak 164440 KiB exceeded 150 MiB. Exact owner incident unresolved. Hold release.

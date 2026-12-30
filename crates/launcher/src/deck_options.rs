@@ -54,10 +54,14 @@ impl DeckOptionsTab {
     }
 }
 
+pub const DIRTY_PRESET_SWITCH_MSG: &str =
+    "Unsaved edits: use 'Save changes to preset' first";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeckOptionsEffect {
     None,
     Changed(String),
+    Blocked(String),
     OpenStepsOsk { is_relearn: bool, initial: String },
     OptimizeFsrs,
     SwitchPreset(i64),
@@ -316,6 +320,9 @@ impl DeckOptionsUiState {
 
             // Presets
             (DeckOptionsTab::Presets, 0) if s.all_presets.len() > 1 => {
+                if self.dirty {
+                    return DeckOptionsEffect::Blocked(DIRTY_PRESET_SWITCH_MSG.into());
+                }
                 let pos = s.all_presets.iter().position(|(id, _, _)| *id == s.preset_id).unwrap_or(0);
                 let next = (pos as i32 + dir).rem_euclid(s.all_presets.len() as i32) as usize;
                 DeckOptionsEffect::SwitchPreset(s.all_presets[next].0)
@@ -415,6 +422,32 @@ impl DeckOptionsUiState {
                 ("Reset deck progress".into(), "Reset >".into()),
             ],
         }
+    }
+
+    fn focused_action_kind(&self) -> RowActionKind {
+        match (self.tab, self.row_idx) {
+            (DeckOptionsTab::Fsrs, 5) => RowActionKind::OptimizeFsrs,
+            (DeckOptionsTab::Fsrs, 6) => RowActionKind::ResetFsrs,
+            (DeckOptionsTab::Bury, 3) | (DeckOptionsTab::Bury, 4) => RowActionKind::EditSteps,
+            (DeckOptionsTab::Presets, 0) => {
+                if self.snap.all_presets.len() <= 1 {
+                    RowActionKind::SinglePreset
+                } else if self.dirty {
+                    RowActionKind::SwitchPresetDirty
+                } else {
+                    RowActionKind::SwitchPreset
+                }
+            }
+            (DeckOptionsTab::Presets, 1) => RowActionKind::SavePreset,
+            (DeckOptionsTab::Presets, 2) => RowActionKind::ApplySubdecks,
+            (DeckOptionsTab::Presets, 3) => RowActionKind::UnburyDeck,
+            (DeckOptionsTab::Presets, 4) => RowActionKind::ResetDeckConfirm,
+            _ => RowActionKind::Adjust,
+        }
+    }
+
+    pub fn footer_text(&self, tt: &mut TrueTypeRenderer, max_w: f32, px: f32) -> &'static str {
+        fit_footer_text(tt, max_w, px, footer_candidates(self.focused_action_kind(), self.dirty))
     }
 
     pub fn render(
@@ -671,9 +704,9 @@ impl DeckOptionsUiState {
             y = y.saturating_add(cur_h).saturating_add(dm.row_gap);
         }
 
-        // Footer legend (measured so [B] Save stays visible and unobstructed)
+        // Footer legend (contextual & measured so [A]/[B] stay truthful and unobstructed)
         let footer_y = dm.footer_top.saturating_add(dm.footer_h.saturating_sub(dm.footer_lh as u32) / 2);
-        let footer_txt = fit_footer_text(tt, dm.avail_w as f32, dm.footer_px, &FOOTER_CANDIDATES);
+        let footer_txt = self.footer_text(tt, dm.avail_w as f32, dm.footer_px);
         let _ = tt.draw_text_single_line(
             fb,
             dm.m as i32,
@@ -802,12 +835,155 @@ fn a_action_label(v: i32) -> &'static str {
     }
 }
 
-const FOOTER_CANDIDATES: [&str; 4] = [
-    "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit / Run   [B] Save & Back",
-    "[L1/R1] Tab · [</>] Adj · [A] Edit · [B] Save",
-    "L1/R1 Tab · </> Adj · A Edit · B Save",
-    "</> Adj · A Edit · B Save",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowActionKind {
+    Adjust,
+    EditSteps,
+    OptimizeFsrs,
+    ResetFsrs,
+    SwitchPreset,
+    SwitchPresetDirty,
+    SinglePreset,
+    SavePreset,
+    ApplySubdecks,
+    UnburyDeck,
+    ResetDeckConfirm,
+}
+
+fn footer_candidates(kind: RowActionKind, dirty: bool) -> &'static [&'static str] {
+    match (kind, dirty) {
+        (RowActionKind::Adjust, false) => &[
+            "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit   [B] Back",
+            "[L1/R1] Tab · [</>] Adj · [A] Edit · [B] Back",
+            "L1/R1 Tab · </> Adj · A Edit · B Back",
+            "</> Adj · A Edit · B Back",
+        ],
+        (RowActionKind::Adjust, true) => &[
+            "[L1/R1] Switch tab   [Left/Right] Adjust   [A] Edit   [B] Save & Back",
+            "[L1/R1] Tab · [</>] Adj · [A] Edit · [B] Save",
+            "L1/R1 Tab · </> Adj · A Edit · B Save",
+            "</> Adj · A Edit · B Save",
+        ],
+        (RowActionKind::EditSteps, false) => &[
+            "[L1/R1] Switch tab   [A] Edit steps   [B] Back",
+            "[L1/R1] Tab · [A] Edit steps · [B] Back",
+            "L1/R1 Tab · A Edit steps · B Back",
+            "A Edit steps · B Back",
+        ],
+        (RowActionKind::EditSteps, true) => &[
+            "[L1/R1] Switch tab   [A] Edit steps   [B] Save & Back",
+            "[L1/R1] Tab · [A] Edit steps · [B] Save & Back",
+            "L1/R1 Tab · A Edit steps · B Save",
+            "A Edit steps · B Save",
+        ],
+        (RowActionKind::OptimizeFsrs, false) => &[
+            "[L1/R1] Switch tab   [A] Optimize FSRS   [B] Back",
+            "[L1/R1] Tab · [A] Optimize FSRS · [B] Back",
+            "L1/R1 Tab · A Optimize · B Back",
+            "A Optimize FSRS · B Back",
+            "A Optimize · B Back",
+        ],
+        (RowActionKind::OptimizeFsrs, true) => &[
+            "[L1/R1] Switch tab   [A] Optimize FSRS   [B] Save & Back",
+            "[L1/R1] Tab · [A] Optimize FSRS · [B] Save",
+            "L1/R1 Tab · A Optimize · B Save",
+            "A Optimize FSRS · B Save",
+            "A Optimize · B Save",
+        ],
+        (RowActionKind::ResetFsrs, false) => &[
+            "[L1/R1] Switch tab   [A] Reset FSRS params   [B] Back",
+            "[L1/R1] Tab · [A] Reset FSRS · [B] Back",
+            "L1/R1 Tab · A Reset FSRS · B Back",
+            "A Reset FSRS · B Back",
+        ],
+        (RowActionKind::ResetFsrs, true) => &[
+            "[L1/R1] Switch tab   [A] Reset FSRS params   [B] Save & Back",
+            "[L1/R1] Tab · [A] Reset FSRS · [B] Save",
+            "L1/R1 Tab · A Reset FSRS · B Save",
+            "A Reset FSRS · B Save",
+        ],
+        (RowActionKind::SwitchPreset, _) => &[
+            "[L1/R1] Switch tab   [Left/Right] Preset   [A] Next preset   [B] Back",
+            "[L1/R1] Tab · [</>] Preset · [A] Next · [B] Back",
+            "L1/R1 Tab · </> Preset · A Next · B Back",
+            "</> Preset · A Next · B Back",
+        ],
+        (RowActionKind::SwitchPresetDirty, _) => &[
+            "[L1/R1] Switch tab   Save preset first to switch   [B] Save & Back",
+            "[L1/R1] Tab · Save preset first · [B] Save & Back",
+            "L1/R1 Tab · Save first · B Save",
+            "Save preset first · B Save",
+            "Save first · B Save",
+        ],
+        (RowActionKind::SinglePreset, false) => &[
+            "[L1/R1] Switch tab   Only 1 preset   [B] Back",
+            "[L1/R1] Tab · Only 1 preset · [B] Back",
+            "L1/R1 Tab · 1 preset · B Back",
+            "1 preset · B Back",
+        ],
+        (RowActionKind::SinglePreset, true) => &[
+            "[L1/R1] Switch tab   Only 1 preset   [B] Save & Back",
+            "[L1/R1] Tab · Only 1 preset · [B] Save",
+            "L1/R1 Tab · 1 preset · B Save",
+            "1 preset · B Save",
+        ],
+        (RowActionKind::SavePreset, false) => &[
+            "[L1/R1] Switch tab   [A] Save preset   [B] Back",
+            "[L1/R1] Tab · [A] Save preset · [B] Back",
+            "L1/R1 Tab · A Save · B Back",
+            "A Save preset · B Back",
+            "A Save · B Back",
+        ],
+        (RowActionKind::SavePreset, true) => &[
+            "[L1/R1] Switch tab   [A] Save preset   [B] Save & Back",
+            "[L1/R1] Tab · [A] Save preset · [B] Save & Back",
+            "L1/R1 Tab · A Save · B Save & Back",
+            "A Save · B Save & Back",
+        ],
+        (RowActionKind::ApplySubdecks, false) => &[
+            "[L1/R1] Switch tab   [A] Apply to subdecks   [B] Back",
+            "[L1/R1] Tab · [A] Apply subdecks · [B] Back",
+            "L1/R1 Tab · A Apply subdecks · B Back",
+            "A Apply subdecks · B Back",
+            "A Apply · B Back",
+        ],
+        (RowActionKind::ApplySubdecks, true) => &[
+            "[L1/R1] Switch tab   [A] Save & apply subdecks   [B] Save & Back",
+            "[L1/R1] Tab · [A] Apply subdecks · [B] Save & Back",
+            "L1/R1 Tab · A Apply · B Save & Back",
+            "A Apply subdecks · B Save",
+            "A Apply · B Save",
+        ],
+        (RowActionKind::UnburyDeck, false) => &[
+            "[L1/R1] Switch tab   [A] Unbury deck   [B] Back",
+            "[L1/R1] Tab · [A] Unbury deck · [B] Back",
+            "L1/R1 Tab · A Unbury · B Back",
+            "A Unbury deck · B Back",
+            "A Unbury · B Back",
+        ],
+        (RowActionKind::UnburyDeck, true) => &[
+            "[L1/R1] Switch tab   [A] Unbury deck   [B] Save & Back",
+            "[L1/R1] Tab · [A] Unbury deck · [B] Save",
+            "L1/R1 Tab · A Unbury · B Save",
+            "A Unbury deck · B Save",
+            "A Unbury · B Save",
+        ],
+        (RowActionKind::ResetDeckConfirm, false) => &[
+            "[L1/R1] Switch tab   [A] Open reset confirm   [B] Back",
+            "[L1/R1] Tab · [A] Reset confirm · [B] Back",
+            "L1/R1 Tab · A Reset confirm · B Back",
+            "A Reset confirm · B Back",
+            "A Confirm... · B Back",
+        ],
+        (RowActionKind::ResetDeckConfirm, true) => &[
+            "[L1/R1] Switch tab   [A] Open reset confirm   [B] Save & Back",
+            "[L1/R1] Tab · [A] Reset confirm · [B] Save & Back",
+            "L1/R1 Tab · A Reset confirm · B Save",
+            "A Reset confirm · B Save",
+            "A Confirm... · B Save",
+        ],
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct DeckOptionsMetrics {
@@ -1285,12 +1461,17 @@ mod tests {
             TabStripPlan::All(ref slots) if slots.len() == DeckOptionsTab::ALL.len()
         ));
 
-        let footer = fit_footer_text(&mut tt, dm.avail_w as f32, dm.footer_px, &FOOTER_CANDIDATES);
-        assert!(footer.contains("Save"), "footer missing Save: {footer}");
-        assert!(tt.measure_text_width(dm.footer_px, 400, footer) <= dm.avail_w as f32);
+        let mut ui = DeckOptionsUiState::new(sample_snapshot(), 0);
+        let clean_footer = ui.footer_text(&mut tt, dm.avail_w as f32, dm.footer_px);
+        assert!(clean_footer.contains("Back"), "clean footer missing Back: {clean_footer}");
+        assert!(tt.measure_text_width(dm.footer_px, 400, clean_footer) <= dm.avail_w as f32);
+        ui.dirty = true;
+        let dirty_footer = ui.footer_text(&mut tt, dm.avail_w as f32, dm.footer_px);
+        assert!(dirty_footer.contains("Save"), "dirty footer missing Save: {dirty_footer}");
+        assert!(tt.measure_text_width(dm.footer_px, 400, dirty_footer) <= dm.avail_w as f32);
+        ui.dirty = false;
         let footer_rect = DirtyRect { x: dm.m, y: dm.footer_top, w: dm.avail_w, h: dm.footer_h };
 
-        let mut ui = DeckOptionsUiState::new(sample_snapshot(), 0);
         let mut fb = Framebuffer::with_size(320, 240);
         let pal = ThemePalette::for_mode(ThemeMode::Dark);
         for tab in DeckOptionsTab::ALL {
@@ -1320,5 +1501,123 @@ mod tests {
                 ui.render(&mut fb, &mut tt, &pal, TextScale::Large);
             }
         }
+    }
+
+    #[test]
+    fn preset_switch_guard_blocks_dirty_left_right_confirm_and_allows_clean() {
+        let mut snap = sample_snapshot();
+        snap.all_presets = vec![(1, "Default".into(), 2), (2, "Exam".into(), 1)];
+        let mut ui = DeckOptionsUiState::new(snap, 0);
+        ui.switch_tab(DeckOptionsTab::Presets);
+        ui.row_idx = 0;
+
+        // Clean: Left, Right, and Confirm all emit SwitchPreset(2)
+        assert_eq!(ui.adjust(-1), DeckOptionsEffect::SwitchPreset(2));
+        assert_eq!(ui.adjust(1), DeckOptionsEffect::SwitchPreset(2));
+        assert_eq!(ui.confirm(), DeckOptionsEffect::SwitchPreset(2));
+
+        // Dirty: Left, Right, and Confirm are blocked with actionable guidance and preserve edits
+        ui.snap.new_per_day = 35;
+        ui.dirty = true;
+        for eff in [ui.adjust(-1), ui.adjust(1), ui.confirm()] {
+            match eff {
+                DeckOptionsEffect::Blocked(msg) => {
+                    assert!(msg.contains("Save changes to preset"), "missing guidance: {msg}");
+                }
+                other => panic!("expected Blocked while dirty, got {other:?}"),
+            }
+        }
+        assert!(ui.dirty);
+        assert_eq!(ui.snap.preset_id, 1);
+        assert_eq!(ui.snap.new_per_day, 35);
+    }
+
+    #[test]
+    fn contextual_footer_captions_are_truthful_and_fit_narrow_widths() {
+        let mut tt = TrueTypeRenderer::load_default();
+        let mut snap = sample_snapshot();
+        snap.all_presets = vec![(1, "Default".into(), 2), (2, "Exam".into(), 1)];
+        let mut ui = DeckOptionsUiState::new(snap, 3);
+
+        for &(w, h) in &[(240u32, 320u32), (320, 240), (480, 320), (1024, 768)] {
+            for &scale in &[TextScale::Default, TextScale::Large] {
+                let dm = DeckOptionsMetrics::compute(w, h, scale);
+                for dirty in [false, true] {
+                    ui.dirty = dirty;
+                    let check_fit = |tt: &mut TrueTypeRenderer, txt: &str, ctx: &str| {
+                        assert!(
+                            tt.measure_text_width(dm.footer_px, 400, txt) <= dm.avail_w as f32,
+                            "footer overflow at {w}x{h} {scale:?} {ctx}: {txt}"
+                        );
+                        if dirty {
+                            assert!(txt.contains("Save"), "dirty footer missing Save ({ctx}): {txt}");
+                        } else {
+                            assert!(txt.ends_with("Back"), "clean footer must end with Back ({ctx}): {txt}");
+                        }
+                    };
+
+                    // Special action rows without Left/Right adjust
+                    let special_cases: &[(DeckOptionsTab, usize, &str, &str)] = &[
+                        (DeckOptionsTab::Presets, 4, "confirm", "ResetDeckConfirm"),
+                        (DeckOptionsTab::Presets, 1, "Save", "SavePreset"),
+                        (DeckOptionsTab::Presets, 2, "Apply", "ApplySubdecks"),
+                        (DeckOptionsTab::Presets, 3, "Unbury", "UnburyDeck"),
+                        (DeckOptionsTab::Fsrs, 5, "Optimize", "OptimizeFsrs"),
+                        (DeckOptionsTab::Fsrs, 6, "Reset FSRS", "ResetFsrs"),
+                        (DeckOptionsTab::Bury, 3, "Edit steps", "LearnSteps"),
+                        (DeckOptionsTab::Bury, 4, "Edit steps", "RelearnSteps"),
+                    ];
+                    for &(tab, row, must_contain, ctx) in special_cases {
+                        ui.switch_tab(tab);
+                        ui.row_idx = row;
+                        let txt = ui.footer_text(&mut tt, dm.avail_w as f32, dm.footer_px);
+                        check_fit(&mut tt, txt, ctx);
+                        assert!(
+                            !txt.contains("Left/Right") && !txt.contains("</>") && !txt.contains("Adj"),
+                            "unsupported Left/Right claimed on {ctx}: {txt}"
+                        );
+                        assert!(
+                            txt.to_ascii_lowercase().contains(&must_contain.to_ascii_lowercase()),
+                            "missing '{must_contain}' on {ctx}: {txt}"
+                        );
+                        if ctx != "LearnSteps" && ctx != "RelearnSteps" {
+                            assert!(!txt.contains("Edit"), "misleading Edit on {ctx}: {txt}");
+                        }
+                        if ctx == "SavePreset" && dirty {
+                            assert!(txt.contains("Save & Back"), "SavePreset dirty B must distinguish Save & Back: {txt}");
+                        }
+                    }
+
+                    // Active preset row: multi-preset clean vs dirty, and single-preset
+                    ui.switch_tab(DeckOptionsTab::Presets);
+                    ui.row_idx = 0;
+                    let txt = ui.footer_text(&mut tt, dm.avail_w as f32, dm.footer_px);
+                    check_fit(&mut tt, txt, "ActivePresetMulti");
+                    if dirty {
+                        assert!(!txt.contains("Left/Right") && !txt.contains("</>") && !txt.contains("Adj"));
+                        assert!(txt.contains("Save"));
+                    } else {
+                        assert!(txt.contains("Preset"));
+                    }
+
+                    // Normal adjustable row retains Adjust + Edit
+                    ui.switch_tab(DeckOptionsTab::Limits);
+                    ui.row_idx = 0;
+                    let adj = ui.footer_text(&mut tt, dm.avail_w as f32, dm.footer_px);
+                    check_fit(&mut tt, adj, "LimitsAdjust");
+                    assert!(adj.contains("Adj") && adj.contains("Edit"), "expected Adj+Edit: {adj}");
+                }
+            }
+        }
+
+        // Single-preset row never claims Left/Right or Edit
+        let mut single = DeckOptionsUiState::new(sample_snapshot(), 0);
+        single.switch_tab(DeckOptionsTab::Presets);
+        single.row_idx = 0;
+        let dm = DeckOptionsMetrics::compute(240, 320, TextScale::Large);
+        let txt = single.footer_text(&mut tt, dm.avail_w as f32, dm.footer_px);
+        assert!(tt.measure_text_width(dm.footer_px, 400, txt) <= dm.avail_w as f32);
+        assert!(!txt.contains("Left/Right") && !txt.contains("</>") && !txt.contains("Adj") && !txt.contains("Edit"));
+        assert!(txt.ends_with("Back"));
     }
 }

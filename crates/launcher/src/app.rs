@@ -2301,12 +2301,17 @@ impl StudyApp {
     }
 
     fn save_and_close_deck_options(&mut self) -> Result<String, String> {
-        if let Some(ui) = self.deck_options_ui.take() {
+        if let Some(ui) = self.deck_options_ui.as_ref() {
             if ui.dirty {
-                self.backend.save_deck_options(&ui.snap, false)?;
+                if let Err(e) = self.backend.save_deck_options(&ui.snap, false) {
+                    let msg = format!("Save failed (retry [B]): {e}");
+                    self.toast = Some(msg.clone());
+                    return Err(msg);
+                }
                 self.toast = Some("Saved deck options".into());
             }
         }
+        self.deck_options_ui = None;
         self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
         self.refresh_active_deck_options();
         let _ = self.refresh_current_card();
@@ -2320,6 +2325,10 @@ impl StudyApp {
         match eff {
             DeckOptionsEffect::None => Ok("".into()),
             DeckOptionsEffect::Changed(msg) => Ok(msg),
+            DeckOptionsEffect::Blocked(msg) => {
+                self.toast = Some(msg.clone());
+                Err(msg)
+            }
             DeckOptionsEffect::OpenStepsOsk { is_relearn, initial } => {
                 let title = if is_relearn { "Relearning steps (e.g. 10m)" } else { "Learning steps (e.g. 1m 10m)" };
                 self.osk = Some(crate::osk::OskState::new(
@@ -2352,18 +2361,36 @@ impl StudyApp {
                 let Some(ui) = self.deck_options_ui.as_mut() else {
                     return Ok("".into());
                 };
+                if ui.dirty {
+                    let msg = crate::deck_options::DIRTY_PRESET_SWITCH_MSG.to_string();
+                    self.toast = Some(msg.clone());
+                    return Err(msg);
+                }
                 let did = ui.snap.deck_id;
-                let snap = self.backend.switch_deck_preset(did, new_id)?;
+                let snap = match self.backend.switch_deck_preset(did, new_id) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("Preset switch failed: {e}");
+                        self.toast = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
                 ui.snap = snap;
                 ui.dirty = false;
-                self.toast = Some(format!("Switched preset: {}", ui.snap.preset_name));
-                Ok(format!("Preset: {}", ui.snap.preset_name))
+                let preset_name = ui.snap.preset_name.clone();
+                self.refresh_active_deck_options();
+                self.toast = Some(format!("Switched preset: {preset_name}"));
+                Ok(format!("Preset: {preset_name}"))
             }
             DeckOptionsEffect::SavePreset { apply_to_children } => {
                 let Some(ui) = self.deck_options_ui.as_mut() else {
                     return Ok("".into());
                 };
-                self.backend.save_deck_options(&ui.snap, apply_to_children)?;
+                if let Err(e) = self.backend.save_deck_options(&ui.snap, apply_to_children) {
+                    let msg = format!("Save failed (retry [A]): {e}");
+                    self.toast = Some(msg.clone());
+                    return Err(msg);
+                }
                 ui.dirty = false;
                 self.refresh_active_deck_options();
                 self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
@@ -2380,7 +2407,11 @@ impl StudyApp {
                     return Ok("".into());
                 };
                 let did = ui.snap.deck_id;
-                self.backend.unbury_deck(did)?;
+                if let Err(e) = self.backend.unbury_deck(did) {
+                    let msg = format!("Unbury failed: {e}");
+                    self.toast = Some(msg.clone());
+                    return Err(msg);
+                }
                 ui.buried_count = self.backend.buried_count_for_deck(did);
                 self.deck_rows = self.backend.deck_tree_rows_at(self.effective_wall_secs()).unwrap_or_default();
                 self.toast = Some("Unburied cards in deck".into());
@@ -20341,6 +20372,123 @@ mod deck_tree_and_reset_ui_tests {
         let r1 = row_px_bytes(&app.fb, sw.content_top + sw.row_step);
         assert_ne!(r0, r1, "shared-prefix SavedWifi SSIDs must render distinctly");
         assert!(app.fb.count_non_bg_pixels(DirtyRect { x: sw.margin_x, y: sw.content_top + 3 * sw.row_step, w: sw.avail_w, h: sw.row_h }, pal.bg_canvas) > 0);
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deck_options_back_save_failure_preserves_dirty_ui_and_permits_retry() {
+        let dir = std::env::temp_dir().join(format!("gnosis_deck_opts_save_retry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemStudyClock::new().wall_unix_secs();
+        let mut app = StudyApp::open_with_size(&dir, Box::new(DeterministicClock::new(now, 1)), 480, 320).unwrap();
+        let did = app.backend.seed_synthetic_deck("SaveRetryDeck", 2).unwrap();
+        app.open_deck_options_for(did, Activity::DeckSelect).unwrap();
+
+        let (orig_pid, orig_new) = {
+            let ui = app.deck_options_ui.as_ref().unwrap();
+            (ui.snap.preset_id, ui.snap.new_per_day)
+        };
+        assert!(app.handle_action(AppAction::NavRight).ok);
+        let edited_new = orig_new + 5;
+        {
+            let ui = app.deck_options_ui.as_mut().unwrap();
+            assert!(ui.dirty);
+            assert_eq!(ui.snap.new_per_day, edited_new);
+            ui.switch_tab(crate::deck_options::DeckOptionsTab::Fsrs);
+            ui.row_idx = 2;
+            // Force deterministic save error (nonexistent preset id)
+            ui.snap.preset_id = 999_999;
+        }
+
+        let fail = app.handle_action(AppAction::Back);
+        assert!(!fail.ok, "B with broken preset id must fail");
+        assert!(fail.message.contains("Save failed") && fail.message.contains("[B]"));
+        assert_eq!(app.toast.as_deref(), Some(fail.message.as_str()));
+        assert_eq!(app.activity, Activity::DeckOptions, "must stay in DeckOptions on save failure");
+        {
+            let ui = app.deck_options_ui.as_ref().expect("dirty UI must not be lost on save failure");
+            assert!(ui.dirty);
+            assert_eq!(ui.tab, crate::deck_options::DeckOptionsTab::Fsrs);
+            assert_eq!(ui.row_idx, 2);
+            assert_eq!(ui.snap.new_per_day, edited_new);
+        }
+
+        // Resolve fault and retry [B]: must persist edits and close cleanly
+        app.deck_options_ui.as_mut().unwrap().snap.preset_id = orig_pid;
+        let retry = app.handle_action(AppAction::Back);
+        assert!(retry.ok, "retry [B] should succeed: {}", retry.message);
+        assert_eq!(app.activity, Activity::DeckSelect);
+        assert!(app.deck_options_ui.is_none());
+        assert_eq!(app.toast.as_deref(), Some("Saved deck options"));
+        assert_eq!(app.backend.get_deck_options(did).unwrap().new_per_day, edited_new);
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deck_options_dirty_preset_switch_blocked_without_auto_saving_shared_preset() {
+        let dir = std::env::temp_dir().join(format!("gnosis_deck_opts_switch_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemStudyClock::new().wall_unix_secs();
+        let mut app = StudyApp::open_with_size(&dir, Box::new(DeterministicClock::new(now, 1)), 480, 320).unwrap();
+        let did = app.backend.seed_synthetic_deck("SwitchGuardDeck", 2).unwrap();
+        app.open_deck_options_for(did, Activity::DeckSelect).unwrap();
+
+        let (orig_pid, orig_new) = {
+            let ui = app.deck_options_ui.as_ref().unwrap();
+            (ui.snap.preset_id, ui.snap.new_per_day)
+        };
+        let other_pid = orig_pid + 100;
+        {
+            let ui = app.deck_options_ui.as_mut().unwrap();
+            ui.snap.preset_use_count = 2;
+            ui.snap.all_presets.push((other_pid, "AltPreset".into(), 1));
+        }
+
+        // Dirty an option, then move to Presets -> Active preset (row 0)
+        assert!(app.handle_action(AppAction::NavRight).ok);
+        let edited_new = orig_new + 5;
+        {
+            let ui = app.deck_options_ui.as_mut().unwrap();
+            ui.switch_tab(crate::deck_options::DeckOptionsTab::Presets);
+            ui.row_idx = 0;
+        }
+
+        for act in [AppAction::NavLeft, AppAction::NavRight, AppAction::Confirm] {
+            let out = app.handle_action(act);
+            assert!(!out.ok, "{act:?} must be blocked while dirty");
+            assert!(out.message.contains("Save changes to preset"), "missing guidance: {}", out.message);
+            assert_eq!(app.toast.as_deref(), Some(out.message.as_str()));
+            let ui = app.deck_options_ui.as_ref().unwrap();
+            assert!(ui.dirty);
+            assert_eq!(ui.snap.preset_id, orig_pid);
+            assert_eq!(ui.snap.new_per_day, edited_new);
+            assert_eq!(
+                app.backend.get_deck_options(did).unwrap().new_per_day,
+                orig_new,
+                "must not auto-save dirty edits to shared preset"
+            );
+        }
+
+        // Defense-in-depth: direct SwitchPreset effect is also blocked while dirty
+        let direct = app.handle_deck_options_effect(crate::deck_options::DeckOptionsEffect::SwitchPreset(other_pid));
+        assert!(direct.is_err());
+        assert!(app.deck_options_ui.as_ref().unwrap().dirty);
+        assert_eq!(app.backend.get_deck_options(did).unwrap().new_per_day, orig_new);
+
+        // Save via row 1 ("Save changes to preset"), then clean switch succeeds
+        assert!(app.handle_action(AppAction::NavDown).ok);
+        let saved = app.handle_action(AppAction::Confirm);
+        assert!(saved.ok, "explicit save should succeed: {}", saved.message);
+        assert!(!app.deck_options_ui.as_ref().unwrap().dirty);
+        assert_eq!(app.backend.get_deck_options(did).unwrap().new_per_day, edited_new);
+        let clean_sw = app.handle_deck_options_effect(crate::deck_options::DeckOptionsEffect::SwitchPreset(orig_pid));
+        assert!(clean_sw.is_ok(), "clean preset switch should succeed: {clean_sw:?}");
+
         let _ = app.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

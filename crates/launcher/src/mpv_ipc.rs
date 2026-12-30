@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use crate::transcript::{step_speed, PLAYBACK_SPEEDS};
 
 static MPV_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static MPV_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
+static MPV_FAST_DRM_SCALE_CACHE: OnceLock<bool> = OnceLock::new();
 
 pub const PLAYBACK_STALL_THRESHOLD: Duration = Duration::from_secs(4);
 pub const PLAYBACK_EARLY_EXIT_WINDOW: Duration = Duration::from_secs(4);
@@ -100,18 +101,116 @@ impl MpvClockSnapshot {
     }
 }
 
+const REASON_VIDEO_OUTPUT_UNAVAILABLE: &str = "video output unavailable";
+const AUDIO_ONLY_HINT: &str = " — try audio-only";
+const FAST_DRM_SCALE_ARGS: [&str; 3] = [
+    "--sws-allow-zimg=no",
+    "--sws-scaler=fast-bilinear",
+    "--sws-fast=yes",
+];
+
+fn is_benign_vt_line(line: &str) -> bool {
+    line.contains("vt-switcher")
+        || line.contains("vt switcher")
+        || line.contains("vt control")
+        || line.contains("vt_getmode")
+        || line.contains("vt_setmode")
+        || line.contains("terminal switching")
+}
+
+fn is_video_output_init_failure(low: &str) -> bool {
+    low.lines().any(|line| {
+        !is_benign_vt_line(line)
+            && (line.contains("error opening/initializing the selected video_out")
+                || line.contains("failed to initialize a video output")
+                || line.contains("could not initialize video chain")
+                || line.contains("no primary drm device")
+                || line.contains("failed to open drm")
+                || line.contains("cannot open drm")
+                || line.contains("can't open drm")
+                || line.contains("failed to acquire drm")
+                || line.contains("failed to find a usable drm")
+                || line.contains("failed to create kms")
+                || line.contains("failed to set crtc")
+                || line.contains("drmmodesetcrtc failed")
+                || line.contains("drmsetmaster")
+                || line.contains("failed to open x11 display")
+                || line.contains("can't open display")
+                || line.contains("cannot open display")
+                || line.contains("failed to connect to wayland"))
+    })
+}
+
+fn has_graphical_session_in(display: Option<&str>, wayland_display: Option<&str>) -> bool {
+    display.map_or(false, |v| !v.trim().is_empty())
+        || wayland_display.map_or(false, |v| !v.trim().is_empty())
+}
+
+fn has_graphical_session_env() -> bool {
+    let display = std::env::var_os("DISPLAY").map(|v| v.to_string_lossy().into_owned());
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").map(|v| v.to_string_lossy().into_owned());
+    has_graphical_session_in(display.as_deref(), wayland.as_deref())
+}
+
+fn supports_fast_drm_scale() -> bool {
+    *MPV_FAST_DRM_SCALE_CACHE.get_or_init(|| {
+        Command::new("mpv")
+            .arg("--no-config")
+            .args(FAST_DRM_SCALE_ARGS)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+fn video_output_args(
+    audio_only: bool,
+    vo_override: Option<&str>,
+    is_linux: bool,
+    has_graphical_session: bool,
+    probe_fast_scale: impl FnOnce() -> bool,
+) -> Vec<String> {
+    if audio_only {
+        return vec!["--vid=no".into(), "--vo=null".into()];
+    }
+    if let Some(vo) = vo_override.map(str::trim).filter(|v| !v.is_empty()) {
+        return vec![format!("--vo={vo}")];
+    }
+    let mut args = Vec::with_capacity(5);
+    if is_linux && !has_graphical_session {
+        // Linux console (e.g. RK3326 handheld): require real DRM output, never silent null fallback.
+        args.push("--vo=drm".into());
+        args.push("--hwdec=auto-safe".into());
+        if probe_fast_scale() {
+            args.extend(FAST_DRM_SCALE_ARGS.iter().copied().map(String::from));
+        }
+        return args;
+    }
+    args.push("--hwdec=auto-safe".into());
+    args
+}
+
 /// Maps raw `mpv` stderr to a short, fixed, safe diagnostic reason.
 /// Never echoes raw URLs, cookies, paths, or command-line arguments.
 pub fn classify_mpv_stderr_reason(stderr: &str) -> Option<&'static str> {
-    let low = stderr.to_ascii_lowercase();
-    if low.contains("403") || low.contains("forbidden") {
+    let low = stderr
+        .lines()
+        .map(str::to_ascii_lowercase)
+        .filter(|line| !is_benign_vt_line(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if is_video_output_init_failure(&low) {
+        Some(REASON_VIDEO_OUTPUT_UNAVAILABLE)
+    } else if low.contains("403") || low.contains("forbidden") {
         Some("stream access denied (HTTP 403)")
     } else if low.contains("404") || low.contains("no such file") || low.contains("not found") {
         Some("media or stream not found")
     } else if low.contains("audio device") || low.contains("alsa") || low.contains("no audio") {
         Some("audio output unavailable")
-    } else if low.contains("vo/drm") || low.contains("error opening/initializing the selected video_out") {
-        Some("video output unavailable")
     } else if low.contains("timed out")
         || low.contains("timeout")
         || low.contains("network")
@@ -265,6 +364,15 @@ pub fn compute_clamped_seek_target(
     }
 }
 
+fn with_video_hint(msg: String, add_hint: bool) -> String {
+    if add_hint {
+        truncate_bounded(&format!("{msg}{AUDIO_ONLY_HINT}"), MAX_DIAG_ERROR_LEN)
+    } else {
+        truncate_bounded(&msg, MAX_DIAG_ERROR_LEN)
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn classify_process_exit(
     success: bool,
@@ -278,7 +386,37 @@ fn classify_process_exit(
     speed: f64,
     title: &str,
 ) -> (PlaybackExitKind, PlaybackDiagState, String) {
+    classify_process_exit_for_mode(
+        success,
+        code,
+        stderr,
+        elapsed,
+        clock_has_advanced,
+        eof_reached,
+        time_pos_secs,
+        duration_secs,
+        speed,
+        title,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_process_exit_for_mode(
+    success: bool,
+    code: Option<i32>,
+    stderr: &str,
+    elapsed: Duration,
+    clock_has_advanced: bool,
+    eof_reached: bool,
+    time_pos_secs: f64,
+    duration_secs: f64,
+    speed: f64,
+    title: &str,
+    video_requested: bool,
+) -> (PlaybackExitKind, PlaybackDiagState, String) {
     let reason = classify_mpv_stderr_reason(stderr);
+    let video_output_failed = video_requested && reason == Some(REASON_VIDEO_OUTPUT_UNAVAILABLE);
     let code_lbl = code
         .map(|c| format!("code {c}"))
         .unwrap_or_else(|| "signal".into());
@@ -298,6 +436,27 @@ fn classify_process_exit(
     });
     let clearly_before_end = remaining.map_or(false, |rem| !eof_reached && rem > eof_tol);
 
+    if video_output_failed {
+        let (kind, state, prefix) = if !clock_has_advanced || clearly_before_end {
+            (
+                PlaybackExitKind::EarlyExit,
+                PlaybackDiagState::EarlyExit,
+                "Playback exited early",
+            )
+        } else {
+            (
+                PlaybackExitKind::Error,
+                PlaybackDiagState::Error,
+                "Playback error",
+            )
+        };
+        return (
+            kind,
+            state,
+            with_video_hint(format!("{prefix}: {REASON_VIDEO_OUTPUT_UNAVAILABLE}"), true),
+        );
+    }
+
     if !success {
         let (kind, state, prefix) = if !clock_has_advanced {
             (
@@ -310,7 +469,10 @@ fn classify_process_exit(
         };
         let msg = match reason {
             Some(r) => format!("{prefix}: {r}"),
-            None => format!("{prefix} ({code_lbl})"),
+            None => with_video_hint(
+                format!("{prefix} ({code_lbl})"),
+                video_requested && !clock_has_advanced,
+            ),
         };
         (kind, state, msg)
     } else if eof_reached {
@@ -323,13 +485,19 @@ fn classify_process_exit(
     } else if clearly_before_end {
         let msg = match reason {
             Some(r) => format!("Playback exited early: {r}"),
-            None => "Playback exited early before end".to_string(),
+            None => with_video_hint(
+                "Playback exited early before end".to_string(),
+                video_requested && !clock_has_advanced,
+            ),
         };
         (PlaybackExitKind::EarlyExit, PlaybackDiagState::EarlyExit, msg)
     } else if !clock_has_advanced && !near_known_end {
         let msg = match reason {
             Some(r) => format!("Playback exited early: {r}"),
-            None => "Playback exited early before starting".to_string(),
+            None => with_video_hint(
+                "Playback exited early before starting".to_string(),
+                video_requested,
+            ),
         };
         (PlaybackExitKind::EarlyExit, PlaybackDiagState::EarlyExit, msg)
     } else if let Some(r) = reason.filter(|_| !near_known_end) {
@@ -352,6 +520,7 @@ pub struct MpvController {
     child: Option<Child>,
     sock_path: Option<PathBuf>,
     stderr_tail: Arc<Mutex<String>>,
+    stderr_done: Arc<AtomicBool>,
     pub title: String,
     pub source: String,
     pub audio_only: bool,
@@ -379,6 +548,7 @@ impl MpvController {
             child: None,
             sock_path: None,
             stderr_tail: Arc::new(Mutex::new(String::new())),
+            stderr_done: Arc::new(AtomicBool::new(true)),
             title: String::new(),
             source: String::new(),
             audio_only: false,
@@ -408,7 +578,7 @@ impl MpvController {
         })
     }
 
-    pub fn last_stderr_tail(&self) -> String {
+    fn last_stderr_tail(&self) -> String {
         self.stderr_tail
             .lock()
             .map(|s| s.clone())
@@ -505,8 +675,14 @@ impl MpvController {
                         .started_at
                         .map(|t| t.elapsed())
                         .unwrap_or(PLAYBACK_EARLY_EXIT_WINDOW);
+                    let stderr_deadline = Instant::now() + Duration::from_millis(40);
+                    while !self.stderr_done.load(Ordering::Acquire)
+                        && Instant::now() < stderr_deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                     let tail = self.last_stderr_tail();
-                    let (kind, diag_state, msg) = classify_process_exit(
+                    let (kind, diag_state, msg) = classify_process_exit_for_mode(
                         status.success(),
                         status.code(),
                         &tail,
@@ -517,6 +693,7 @@ impl MpvController {
                         self.snapshot.duration_secs,
                         self.snapshot.speed,
                         &self.title,
+                        !self.audio_only,
                     );
                     self.stall_osd_active = false;
                     self.snapshot.running = false;
@@ -630,7 +807,8 @@ impl MpvController {
         cmd.arg("--no-config")
             .arg("--ytdl=no")
             .arg("--idle=no")
-            .arg("--no-terminal")
+            .arg("--no-input-terminal")
+            .arg("--msg-level=all=error")
             .arg("--aid=auto")
             .arg("--mute=no")
             // Force 2ch stereo downmix so 5.1 YouTube tracks (e.g. itag 258/328) never fail on
@@ -654,15 +832,14 @@ impl MpvController {
         if start_secs > 0.5 {
             cmd.arg(format!("--start={start_secs:.2}"));
         }
-        if audio_only {
-            cmd.arg("--vid=no");
-            cmd.arg("--vo=null");
-        } else if let Some(vo) = vo_override {
-            cmd.arg(format!("--vo={vo}"));
-        } else {
-            // Prefer DRM on RK3326 handheld; mpv falls back gracefully if unavailable
-            cmd.arg("--vo=drm,null");
-            cmd.arg("--hwdec=auto-safe");
+        for arg in video_output_args(
+            audio_only,
+            vo_override,
+            cfg!(target_os = "linux"),
+            has_graphical_session_env(),
+            supports_fast_drm_scale,
+        ) {
+            cmd.arg(arg);
         }
 
         // Prefer ALSA on Linux handhelds; allow fallback in Docker/desktop
@@ -682,12 +859,13 @@ impl MpvController {
         {
             use std::os::unix::process::CommandExt;
             // Put mpv in its own process group so stop()/disable() reaps the entire tree (§15),
-            // and apply umask(0077) so the IPC socket is owner-only (0600) from creation.
+            // apply umask(0077) for owner-only IPC sockets, and merge stdout into piped stderr
+            // because R36 mpv 0.35 emits VO init errors on stdout.
             unsafe {
                 cmd.pre_exec(|| {
                     libc_setsid();
                     libc_umask(0o077);
-                    Ok(())
+                    redirect_stdout_to_stderr()
                 });
             }
         }
@@ -706,9 +884,12 @@ impl MpvController {
         };
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_done = Arc::new(AtomicBool::new(true));
         if let Some(mut err_pipe) = child.stderr.take() {
+            stderr_done.store(false, Ordering::Release);
             let sink = Arc::clone(&stderr_buf);
-            let _ = std::thread::Builder::new()
+            let done_flag = Arc::clone(&stderr_done);
+            if std::thread::Builder::new()
                 .name("mpv-stderr".into())
                 .spawn(move || {
                     let mut chunk = [0u8; 1024];
@@ -731,13 +912,19 @@ impl MpvController {
                             }
                         }
                     }
-                });
+                    done_flag.store(true, Ordering::Release);
+                })
+                .is_err()
+            {
+                stderr_done.store(true, Ordering::Release);
+            }
         }
 
         let now = Instant::now();
         self.child = Some(child);
         self.sock_path = Some(sock.clone());
         self.stderr_tail = stderr_buf;
+        self.stderr_done = stderr_done;
         self.title = title.to_string();
         self.source = source.to_string();
         self.audio_only = audio_only;
@@ -1403,6 +1590,7 @@ impl MpvController {
         self.last_clock_pos = 0.0;
         self.last_clock_advance_at = None;
         self.stall_osd_active = false;
+        self.stderr_done = Arc::new(AtomicBool::new(true));
         set_audio_idle();
     }
 
@@ -1433,6 +1621,17 @@ unsafe fn libc_umask(mask: u32) {
         fn umask(mask: u32) -> u32;
     }
     let _ = umask(mask);
+}
+
+#[cfg(unix)]
+unsafe fn redirect_stdout_to_stderr() -> std::io::Result<()> {
+    extern "C" {
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+    if dup2(2, 1) < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2152,5 +2351,176 @@ mod tests {
         let _ = srv.join();
         ctrl.stop();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn video_output_args_require_real_output_and_preserve_overrides() {
+        let mut probes = 0u32;
+        assert_eq!(
+            video_output_args(false, None, true, false, || {
+                probes += 1;
+                true
+            }),
+            vec![
+                "--vo=drm",
+                "--hwdec=auto-safe",
+                "--sws-allow-zimg=no",
+                "--sws-scaler=fast-bilinear",
+                "--sws-fast=yes",
+            ]
+        );
+        assert_eq!(probes, 1);
+        // Unsupported fast-scale flags fall back to DRM without optional flags
+        assert_eq!(
+            video_output_args(false, None, true, false, || false),
+            vec!["--vo=drm", "--hwdec=auto-safe"]
+        );
+        assert_eq!(
+            video_output_args(false, Some("  "), true, false, || false),
+            vec!["--vo=drm", "--hwdec=auto-safe"]
+        );
+
+        fn no_probe() -> bool {
+            panic!("probe must only run on default console DRM video")
+        }
+        // Desktop, non-Linux, explicit overrides, and audio-only preserve defaults and never probe
+        assert_eq!(video_output_args(false, None, true, true, no_probe), vec!["--hwdec=auto-safe"]);
+        assert_eq!(video_output_args(false, None, false, false, no_probe), vec!["--hwdec=auto-safe"]);
+        assert_eq!(video_output_args(false, None, false, true, no_probe), vec!["--hwdec=auto-safe"]);
+        assert_eq!(video_output_args(false, Some("null"), true, false, no_probe), vec!["--vo=null"]);
+        assert_eq!(video_output_args(false, Some("drm"), true, true, no_probe), vec!["--vo=drm"]);
+        assert_eq!(video_output_args(false, Some("drm"), true, false, no_probe), vec!["--vo=drm"]);
+        assert_eq!(video_output_args(true, None, true, false, no_probe), vec!["--vid=no", "--vo=null"]);
+        assert_eq!(video_output_args(true, Some("drm"), true, false, no_probe), vec!["--vid=no", "--vo=null"]);
+
+        assert!(!has_graphical_session_in(None, None));
+        assert!(!has_graphical_session_in(Some(""), Some("  ")));
+        assert!(has_graphical_session_in(Some(":0"), None));
+        assert!(has_graphical_session_in(None, Some("wayland-0")));
+    }
+
+    #[test]
+    fn video_output_init_failure_diagnostics_avoid_clean_eof_false_claims_and_leaks() {
+        let drm_err = "Playing: https://rr1.googlevideo.com/videoplayback?expire=403999&sig=SECRET_VO_SIG\n\
+            [vo/drm] Failed to open DRM device /dev/dri/card0: No such file or directory\n\
+            Error opening/initializing the selected video_out (--vo) device.\n";
+
+        // Definitive VO failures (non-zero, exit 0 short, exit 0 after audio EOF) never report clean EOF or leak
+        let (k1, s1, m1) = classify_process_exit_for_mode(
+            false, Some(2), drm_err, Duration::from_millis(120), false, false, 0.0, 0.0, 1.0, "Lecture", true,
+        );
+        assert_eq!((k1, s1), (PlaybackExitKind::EarlyExit, PlaybackDiagState::EarlyExit));
+        assert!(m1.contains("video output unavailable") && m1.contains("audio-only"));
+        assert!(!m1.contains("SECRET_VO_SIG") && !m1.contains("https://") && !m1.contains("/dev/dri"));
+
+        let (k2, s2, m2) = classify_process_exit_for_mode(
+            true, Some(0), drm_err, Duration::from_millis(200), false, true, 0.0, 2.0, 1.0, "Short", true,
+        );
+        assert_eq!((k2, s2), (PlaybackExitKind::EarlyExit, PlaybackDiagState::EarlyExit));
+        assert!(m2.contains("video output unavailable") && m2.contains("audio-only"));
+
+        let (k3, s3, m3) = classify_process_exit_for_mode(
+            true, Some(0), drm_err, Duration::from_secs(10), true, true, 10.0, 10.0, 1.0, "AudioFallback", true,
+        );
+        assert_eq!((k3, s3), (PlaybackExitKind::Error, PlaybackDiagState::Error));
+        assert!(m3.contains("video output unavailable") && m3.contains("audio-only"));
+
+        // Unknown early failures: safe hint for video, no false VO claim, no audio-only hint when already audio-only
+        let (k4, _, m4) = classify_process_exit_for_mode(
+            false, Some(2), "Exiting... (Errors when loading file)\n", Duration::from_millis(120), false, false, 0.0, 0.0, 1.0, "Lecture", true,
+        );
+        assert_eq!(k4, PlaybackExitKind::EarlyExit);
+        assert!(!m4.contains("video output unavailable") && m4.contains("code 2") && m4.contains("audio-only"));
+
+        let (k5, _, m5) = classify_process_exit_for_mode(
+            true, Some(0), "", Duration::from_millis(150), false, false, 0.0, 0.0, 1.0, "Lecture", true,
+        );
+        assert_eq!(k5, PlaybackExitKind::EarlyExit);
+        assert!(!m5.contains("video output unavailable") && m5.contains("audio-only"));
+
+        let (k6, _, m6) = classify_process_exit_for_mode(
+            false, Some(2), "", Duration::from_millis(120), false, false, 0.0, 0.0, 1.0, "Podcast", false,
+        );
+        assert_eq!(k6, PlaybackExitKind::EarlyExit);
+        assert!(!m6.contains("audio-only"));
+
+        // Benign VT lines and generic [vo/...] warnings must not turn completed playback into a fatal VO error
+        let vt_warn = "[vo/drm/vt-switcher] Can't open TTY for VT control: No such file or directory\n\
+            [vo/drm] Failed to set up VT switcher. Terminal switching will be unavailable.\n";
+        assert_eq!(classify_mpv_stderr_reason(vt_warn), None);
+        let (k7, s7, _) = classify_process_exit_for_mode(
+            true, Some(0), vt_warn, Duration::from_secs(60), true, true, 59.5, 60.0, 1.0, "Lecture", true,
+        );
+        assert_eq!((k7, s7), (PlaybackExitKind::Eof, PlaybackDiagState::Eof));
+
+        let generic_vo_warn = "[vo/drm] Failed to set property 'Colorspace': Permission denied\n\
+            [vo/gpu] Warning: shader cache not found\n";
+        assert_ne!(classify_mpv_stderr_reason(generic_vo_warn), Some(REASON_VIDEO_OUTPUT_UNAVAILABLE));
+        let (k8, s8, _) = classify_process_exit_for_mode(
+            true, Some(0), generic_vo_warn, Duration::from_secs(60), true, true, 59.5, 60.0, 1.0, "Lecture", true,
+        );
+        assert_eq!((k8, s8), (PlaybackExitKind::Eof, PlaybackDiagState::Eof));
+        let (k9, s9, _) = classify_process_exit_for_mode(
+            true, Some(0), generic_vo_warn, Duration::from_secs(60), true, false, 59.0, 60.0, 1.0, "Lecture", true,
+        );
+        assert_eq!((k9, s9), (PlaybackExitKind::Eof, PlaybackDiagState::Eof));
+    }
+
+    #[test]
+    fn poll_status_reports_vo_init_failure_without_misleading_eof() {
+        let mut ctrl = MpvController::new();
+        ctrl.title = "DRM Video".into();
+        ctrl.started_at = Some(Instant::now());
+        ctrl.snapshot.running = true;
+        ctrl.snapshot.eof_reached = true;
+        ctrl.stderr_tail = Arc::new(Mutex::new(
+            "Playing: https://cdn.example/video?token=TOPSECRET_URL\n\
+             Error opening/initializing the selected video_out (--vo) device.\n"
+                .into(),
+        ));
+        ctrl.child = Some(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap());
+        let mut upd = MpvPollUpdate::default();
+        for _ in 0..25 {
+            upd = ctrl.poll_status(Duration::from_secs(1));
+            if upd.exit.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(upd.changed);
+        let rep = upd.exit.expect("expected EarlyExit report");
+        assert_eq!(rep.kind, PlaybackExitKind::EarlyExit);
+        assert!(rep.message.contains("video output unavailable"));
+        assert!(rep.message.contains("audio-only"));
+        assert!(!rep.message.contains("TOPSECRET_URL") && !rep.message.contains("https://"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirect_stdout_to_stderr_merges_both_streams_into_piped_stderr() {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf 'Error opening/initializing the selected video_out (--vo) device.\\n'; \
+             printf 'stderr-marker\\n' >&2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| redirect_stdout_to_stderr());
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut combined = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut combined).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(combined.contains("selected video_out"), "stdout missing: {combined}");
+        assert!(combined.contains("stderr-marker"), "stderr missing: {combined}");
+        assert_eq!(
+            classify_mpv_stderr_reason(&combined),
+            Some(REASON_VIDEO_OUTPUT_UNAVAILABLE)
+        );
     }
 }

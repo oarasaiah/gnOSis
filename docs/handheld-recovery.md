@@ -2,7 +2,7 @@
 
 > **Status: Approved integration and review branch only — NOT alpha-ready.**
 >
-> Branch `ws/ui/iss-061-handheld-recovery` (`ISS-061`, requirements `R02`, `R05`, `R06`, `R08`, `R10`, `G3`) holds handheld UI recovery fixes and review evidence for validation. The release criterion remains failed (`REV-000010`–`REV-000013`). Do not treat this branch as an alpha release or install it over live user data.
+> Branch `ws/ui/iss-061-handheld-recovery` (`ISS-061`, requirements `R02`, `R05`, `R06`, `R08`, `R10`, `R18`, `R19`, `G3`) holds handheld UI recovery fixes and review evidence for validation. The release criterion remains failed (`REV-000010`–`REV-000014`). Do not treat this branch as an alpha release or install it over live user data.
 
 ## Handheld Controls (Default R36 Preset: `r36_right_a_confirm`)
 
@@ -36,13 +36,16 @@
 
 ## Tested Scope & Real Results
 
-- **183 workspace tests** passed with CJK fixture (`REV-000013`; earlier checkpoint: 178 in `REV-000011`, `REV-000012`).
-- **127 overlapping desktop tests** passed (`REV-000013`; earlier checkpoint: 124 in `REV-000011`, `REV-000012`).
-- **1104 draws** across six geometries passed, including **all 1200 targeted option indices** (`REV-000013`), with frames containing ellipses reduced from 526 to 125.
-- **160 portrait rerun** (`240x320`) after the narrow-only adjustment passed with 200 indices and 8 focus checks (`REV-000013`).
-- **720 rerendered affected states** across 10 geometries, 3 type sizes, and 4 palettes passed with no trapped arithmetic errors, no clipped glyph runs, and verified target strings — including first and last selection in a **19 PDF list** (`REV-000012`).
-- **ARM64 release synthetic 4-grade smoke in RAM** passed: binary SHA-256 `c68e8f7c0e9b67d6570257631a3676354a6b4ff2f9bd078fc471d84a553c8552` passed its ABI check, recorded four fixture grades in RAM, and blocked a backward clock transition without altering the installed launcher or live user data (`REV-000013`; earlier checkpoints in `REV-000011`, `REV-000012`).
-- **Separate earlier diagnostic with null outputs** reached **65.87s** on the spoken test (including speed change and task switching) with no physical audio/video check (`REV-000010`, `REV-000011`).
+- **191 workspace tests** and **135 overlapping desktop preview tests** passed (`REV-000014`; earlier checkpoints: 183 / 127 in `REV-000013`, 178 / 124 in `REV-000011`–`REV-000012`).
+- **Deck Options recovery & truthful prompts:** Deck save failure and retry (`[B]`/`[A]` preserving dirty edits), unsaved preset switch guard, and action-specific footer prompts passed (`REV-000014`).
+- **1824 draws** across six geometries, **1200 row selections**, and **48 focus checks** passed with no glyph clips (`REV-000014`; earlier checkpoints: 1104 draws / 1200 indices in `REV-000013`, 160 portrait rerun in `REV-000013`, 720 rerendered affected states including 19 PDF list in `REV-000012`).
+- **ARM64 release synthetic 4-grade smoke in RAM** passed: binary SHA-256 `65d731b3c1f1cd5ec85dc83b68d698af738fc810f4d883a362bdf2a5b8576bd2` passed ABI validation, temporary four-grade smoke, and backward clock guard in RAM without altering the installed launcher or live user data (`REV-000014`; earlier checkpoints: `c68e8f7c0e9b67d6570257631a3676354a6b4ff2f9bd078fc471d84a553c8552` in `REV-000013`, plus `REV-000011`–`REV-000012`).
+- **Direct `mpv` trials (silent track):** Silent 10s H.264 `854x480` 30fps fixture with faster conversion lowered last sampled frame drops from 149 to 0 at normal speed and from 183 to 44 at 1.25x (short trials with slightly different sample times; `REV-000014`).
+- **RAM diagnostics with real DRM (`1024x768`) and ALSA (`mpv 0.35.1`):**
+  - Merged child stdout/stderr into one bounded private reader; denied-display test reported video output unavailable, suggested audio-only, and reaped the child (`REV-000014`).
+  - Instrumented launcher (mixer writes suppressed) opened a repeated fixture through Media and YouTube Downloads: both passed 22s, changed to 1.25x, released video during task switching, and restored DRM (`Back` 645 ms and 633 ms; combined sampled PSS peak `143230 KiB`; `REV-000014`).
+  - Separate Wi-Fi Search spoken lesson diagnostic (before stdout capture fix, `mpv` volume zero) reached 95.47s but stalled three times: at `5.797s` for at least `38.1s` after speed change, at `28.645s` for `10.3s` after returning from switcher, and at `91s` for `14.5s` without a menu (first two had empty video cache and absent audio timestamps; last had 65s cached). Peak PSS reached **`164440 KiB`** (over the 150 MiB budget; `REV-000014`).
+- **Earlier null-output diagnostics (`REV-000010`, `REV-000011`):** Separate earlier spoken lesson diagnostic with null media outputs reached **65.87s** (including speed change and task switching) with no physical audio/video check.
 - **Optional external CJK fallback font:** Reads a trusted regular non-symlink file at `/data/fonts/DroidSansFallbackFull.ttf` or `ULTRAX_CJK_FONT_PATH` (`<= 8 MiB`). No CJK font is bundled; restart is required after adding the file. In a separate `320x240` temporary diagnostic before the narrow-only adjustment, first use with the font added **`+3746 KiB`** PSS and stayed resident after leaving Reader (`REV-000013`).
 
 ---
@@ -53,15 +56,17 @@
 - **`REV-000011` (`failed`, G3):** Fixed raw SVG test delimiter, replaced truncated-label test with distinctness check, ran 178 workspace + 124 overlapping desktop tests, ARM64 RAM smoke, and broader render matrix. Flagged 40 partial clipping frames across Home, Battery, Slides, and Clock Recovery; held release.
 - **`REV-000012` (`failed`, G3):** Initial 720-case run caught 24 arithmetic errors on `240x320` populated Slides. Fixed viewport subtraction, list focus, Home subtitle, Battery metrics, and clock recovery display. Rerun passed 720 draws including first/last of a 19-item PDF list, 178 workspace + 124 overlapping desktop tests, and ARM64 RAM smoke. Failed release criterion retained; review branch only.
 - **`REV-000013` (`failed`, G3):** Readable Deck Options, menus, saved Wi-Fi networks, and optional external CJK fallback (using locked `libc` flags). Passed 183 workspace tests (with CJK fixture), 127 overlapping desktop tests, 1104 draws including all 1200 targeted option indices, and 160 portrait rerun (200 indices, 8 focus checks). ARM64 release `c68e8f7c0e9b67d6570257631a3676354a6b4ff2f9bd078fc471d84a553c8552` passed ABI and RAM 4-grade smoke + backward clock guard. Separate `320x240` diagnostic before narrow-only adjustment showed `+3746 KiB` PSS after first font use, remaining resident after leaving Reader. Release HOLD retained pending physical playback, rollback, power, and account tests.
+- **`REV-000014` (`failed`, G3):** Deck save failure/retry, dirty preset switch guard, truthful action-specific footer prompts, and merged bounded child stdout/stderr reader in `mpv_ipc`. Passed 191 workspace tests, 135 overlapping desktop preview tests, 1824 draws (1200 row selections, 48 focus checks, no glyph clips), and ARM64 release `65d731b3c1f1cd5ec85dc83b68d698af738fc810f4d883a362bdf2a5b8576bd2` ABI + RAM 4-grade and backward-clock smoke. Direct silent-fixture `mpv` trials and RAM real DRM/ALSA fixture runs passed, but a separate Wi-Fi Search spoken lesson diagnostic (volume zero, before stdout capture fix) stalled three times and peaked at `164440 KiB` PSS (>150 MiB). Audible/optical perception unverified; original 4s case unresolved. Hold release.
 
 ---
 
 ## Known Limits
 
 - **Not fully verified:** This is an integration/review branch only, not a complete verification pass or alpha sign-off.
-- **Exact 4s issue remains open:** The spoken test diagnostic reached 65.87s with null outputs; the exact 4s issue has not been resolved or ruled out on real playback hardware.
-- **No physical A/V proof yet:** Diagnostics used null media outputs; real speaker audio, video output, and long-session stability on hardware remain unproven.
-- **Truncated option labels:** Some option labels remain truncated in tight layouts (ellipses reduced from 526 to 125 frames in `REV-000013`).
+- **Original 4s issue remains open:** Earlier null-output diagnostics (`REV-000010`/`REV-000011`) reached 65.87s; newer `REV-000014` runs tested silent fixtures and real DRM/ALSA streams with volume zero, but the separate spoken Wi-Fi stream stalled three times (`5.797s` for >=`38.1s`, `28.645s` for `10.3s`, `91s` for `14.5s`). The exact owner 4s case remains unresolved.
+- **Real user perception unverified:** `REV-000014` ran with real DRM (`1024x768`) and ALSA drivers, either with mixer writes suppressed or `mpv` volume set to zero (and earlier `REV-000010`/`REV-000011` diagnostics used null outputs). Audible speaker output and visible screen quality remain unverified by a human viewer.
+- **Memory budget exceeded on Wi-Fi stream:** The spoken Wi-Fi Search diagnostic peaked at `164440 KiB` PSS, exceeding the 150 MiB budget (`REV-000014`).
+- **Shortened labels:** Some long labels still shorten in tight layouts (`REV-000013`, `REV-000014`).
 - **External CJK font & memory residency:** No CJK font is bundled; `/data/fonts/DroidSansFallbackFull.ttf` or `ULTRAX_CJK_FONT_PATH` (`<= 8 MiB`) requires a restart after adding. The `+3746 KiB` font increment stayed resident after leaving Reader in the `320x240` diagnostic; long-term memory policy and other scripts need review (`REV-000013`).
 - **Power, idle, and full material coverage:** Real-device power draw, suspend/resume, and broad collection/document coverage remain open.
 - **Uninstalled:** R36 installed build was left untouched during RAM-only checks.
