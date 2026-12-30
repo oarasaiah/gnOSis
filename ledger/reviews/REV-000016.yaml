@@ -1,0 +1,40 @@
+id: REV-000016
+kind: review
+started_utc: "2026-12-30T07:22:28Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "38de665eeea4baad63eb452067e0cac63e4f8d37"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Refresh idle status, align controller hints and bound YouTube lookups"
+environment:
+  hardware: "One R36, 1024x768, previous revision installed, candidate RAM fixture"
+  host: "Isolated workspace, desktop preview, renderer probes and ARM64 build"
+expected: "Visible indicators refresh on change. Menus describe available actions. Hung lookups release the UI and helper processes."
+actual: |
+  The preceding revision booted from slot B after backup, rollback to slot A
+  and a manual activation. The running ARM64 executable matched REV-000015.
+  Database quick check passed and note, card and review counts stayed the same.
+  Another boot was apparent on reconnection. Its cause remains unknown.
+  Injected gamepad inputs opened Help, Quick Controls, Quick Switcher and YouTube.
+  Empty Downloads advertised playback. Status stayed stale until input.
+  Two footer hints shortened on each of the seven Quick Controls rows.
+  Matched probes exercised 360 frames per revision across six geometries and
+  four theme/scale combinations. All 24 baseline profiles missed a minute,
+  Wi-Fi icon and battery change. All 24 candidate profiles requested a redraw
+  for each change and stayed quiet on unchanged ticks. At 1024x768 Dark Large
+  the seven Quick Controls footers went from 14 shortened strings to zero.
+  Across all 360 candidate frames there were zero clipped glyph runs, with
+  some long labels still shortened. Empty Downloads opened Search in all
+  profiles and cancellation started no job and preserved history.
+  Metadata helpers now use a 12-second socket timeout and one retry.
+  A simulated 60-second deadline exercised cancellation of blocking lookup
+  process groups, retry, ready and late results, and a concurrent download.
+  This limits search, feed and stream lookup jobs only. Playback stalls remain open.
+  200 workspace tests and 144 overlapping desktop preview tests passed.
+  ARM64 release 8db4778ba59987d1d3eaf90b609ca815d695b94ea6013ab9cf779d4b6e199191
+  passed ABI checks and the temporary four-grade and backward-clock checks.
+  The new changes have not been activated on the device. Physical inputs,
+  playback, battery life and unattended recovery still require verification.

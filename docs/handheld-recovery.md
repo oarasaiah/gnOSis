@@ -2,7 +2,7 @@
 
 > **Status: Approved integration and review branch only — NOT alpha-ready.**
 >
-> Branch `ws/ui/iss-061-handheld-recovery` (`ISS-061`, requirements `R02`, `R05`, `R06`, `R08`, `R10`, `R18`, `R19`, `G3`) holds handheld UI recovery fixes and review evidence for validation. The release criterion remains failed (`REV-000010`–`REV-000015`). Do not treat this branch as an alpha release or install it over live user data.
+> Branch `ws/ui/iss-061-handheld-recovery` (`ISS-061`, requirements `R02`, `R05`, `R06`, `R08`, `R10`, `R18`, `R19`, `G3`) holds handheld UI recovery fixes and review evidence for validation. The release criterion remains failed (`REV-000010`–`REV-000016`). Do not treat this branch as an alpha release or install it over live user data.
 
 ## Handheld Controls (Default R36 Preset: `r36_right_a_confirm`)
 
@@ -34,8 +34,22 @@
 
 ---
 
+## Owner device and review branch
+
+The owner authorized a side-by-side launcher update on one R36. The device booted slot B at `38de665` after a study backup and rollback drill. The running executable matched the ARM64 build recorded in `REV-000015`. The collection check passed and note, card and review counts stayed the same. The previous launcher remains in slot A. This procedure kept the existing Linux installation and partitions. Backups on the same card do not protect against card failure.
+
+Injected Linux input events opened Help, Quick Controls, Quick Switcher and YouTube on that installation. The checks exposed a stale clock and connection icon, cut-off Quick Controls hints and a Play prompt with nothing to play. Physical button feel, text at reading distance and speaker output still need a person at the device.
+
+### What to check in the next build
+
+1. Leave Home untouched across a minute boundary with the display on. Check that the clock advances and the network icon follows a connection change. Stable values should cause no new redraws.
+2. Press SELECT and visit all seven rows. Left and Right adjust brightness or volume. A closes either slider. On output, theme and network rows, A changes the setting. On Home and Power, A opens the indicated destination. B closes Quick Controls.
+3. With an empty YouTube Downloads list, A should open the Search keyboard. B cancels without submitting. With a saved video selected, A should still play it.
+4. On a test network, check that a stuck search, feed or stream lookup gives a retry message at the first poll after 60 seconds. Previously shown results should survive. This deadline excludes downloads and playback. Log any stall after playback begins separately.
+
 ## Tested Scope & Real Results
 
+- **REV-000016** passed 200 workspace tests and 144 overlapping preview tests. The ARM64 release passed ABI checks and a disposable four-grade and backward-clock test on the R36. In 360 synthetic frames across 24 display and theme profiles, no glyph runs clipped. The two shortened hints on each of seven Quick Controls rows at 1024×768 Dark Large now fit. Other labels can still shorten. Offline tests simulated the deadline for hung helpers.
 - **192 workspace tests** and **136 overlapping preview tests** passed (`REV-000015`; earlier checkpoints: 191 / 135 in `REV-000014`, 183 / 127 in `REV-000013`, 178 / 124 in `REV-000011`–`REV-000012`).
 - **Source cache limits & child-only allocator in `mpv_ipc` (`REV-000015`):** HTTP(S) streams (including split sources) set `--cache-secs=25`, `--demuxer-max-bytes=6MiB`, `--demuxer-max-back-bytes=2MiB`, and `--network-timeout=12` (timeout does not bound total stall time). Linux GNU allocator defaults (`MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=262144`) apply only to the streaming `mpv` child when not overridden by inherited env vars or non-empty `GLIBC_TUNABLES`. Local files keep previous cache defaults (`16MiB` forward / `4MiB` back).
 - **Deck Options recovery & truthful prompts:** Deck save failure and retry (`[B]`/`[A]` preserving dirty edits), unsaved preset switch guard, and action-specific footer prompts passed (`REV-000014`).
@@ -74,7 +88,7 @@
 - **Shortened labels:** Some long labels still shorten in tight layouts (`REV-000013`, `REV-000014`).
 - **External CJK font & memory residency:** No CJK font is bundled; `/data/fonts/DroidSansFallbackFull.ttf` or `ULTRAX_CJK_FONT_PATH` (`<= 8 MiB`) requires a restart after adding. The `+3746 KiB` font increment stayed resident after leaving Reader in the `320x240` diagnostic; long-term memory policy and other scripts need review (`REV-000013`).
 - **Power, idle, and full material coverage:** Real-device power draw, suspend/resume, and broad collection/document coverage remain open.
-- **Uninstalled:** R36 installed build was left untouched during RAM-only checks.
+- **Deployment scope.** The preceding revision was installed on one owner device. The changes in `REV-000016` have no installed-device sign-off. Signed updates and unattended recovery still need testing.
 
 ---
 

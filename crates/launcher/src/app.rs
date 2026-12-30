@@ -619,6 +619,7 @@ pub struct StudyApp {
     pub toast_until: Option<Instant>,
     osk_render_cache: Option<OskRenderCache>,
     osk_nav_only_pending: bool,
+    last_rendered_top_status: Option<TopStatusSnapshot>,
     pub osk_partial_renders: u64,
     pub last_action_us: u64,
     pub latencies_us: Vec<u64>,
@@ -629,6 +630,47 @@ pub struct StudyApp {
 }
 
 pub const TOAST_DURATION: Duration = Duration::from_millis(2600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopStatusWifiIcon {
+    Off,
+    Online,
+    Local,
+    Connecting,
+    Attention,
+}
+
+impl TopStatusWifiIcon {
+    fn from_state(state: &crate::sys_tools::WifiConnectionState) -> Self {
+        match state {
+            crate::sys_tools::WifiConnectionState::Off => Self::Off,
+            crate::sys_tools::WifiConnectionState::Online => Self::Online,
+            crate::sys_tools::WifiConnectionState::LocalOnly
+            | crate::sys_tools::WifiConnectionState::AddressAcquired => Self::Local,
+            crate::sys_tools::WifiConnectionState::Scanning
+            | crate::sys_tools::WifiConnectionState::Joining { .. } => Self::Connecting,
+            crate::sys_tools::WifiConnectionState::SignInRequired { .. }
+            | crate::sys_tools::WifiConnectionState::Failed(_) => Self::Attention,
+        }
+    }
+
+    fn icon_and_tint(self, pal: &ThemePalette) -> (&'static str, [u8; 4]) {
+        match self {
+            Self::Off => ("plane", pal.text_muted),
+            Self::Online => ("wifi", pal.status_ok),
+            Self::Local => ("wifi", pal.status_warn),
+            Self::Connecting => ("signal_1", pal.text_secondary),
+            Self::Attention => ("wifi_lock", pal.anki_learn),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TopStatusSnapshot {
+    local_minute: i64,
+    battery_pct: Option<i32>,
+    wifi_icon: TopStatusWifiIcon,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OskRenderCache {
@@ -1072,6 +1114,7 @@ impl StudyApp {
             toast_until: None,
             osk_render_cache: None,
             osk_nav_only_pending: false,
+            last_rendered_top_status: None,
             osk_partial_renders: 0,
             last_action_us: 0,
             latencies_us: Vec::new(),
@@ -1883,6 +1926,68 @@ impl StudyApp {
         self.pending_grade_arm = false;
     }
 
+    fn displayed_local_secs(&self) -> i64 {
+        let tz_off = TIMEZONES.get(self.timezone_idx).map(|t| t.2).unwrap_or(0);
+        self.effective_wall_secs().saturating_add(tz_off as i64)
+    }
+
+    fn current_top_status_wifi_icon(&self) -> TopStatusWifiIcon {
+        self.wifi_state
+            .lock()
+            .map(|g| TopStatusWifiIcon::from_state(&g))
+            .unwrap_or(TopStatusWifiIcon::Off)
+    }
+
+    fn current_top_status_snapshot(&self) -> TopStatusSnapshot {
+        TopStatusSnapshot {
+            local_minute: self.displayed_local_secs().div_euclid(60),
+            battery_pct: self.last_telemetry.battery_capacity_pct,
+            wifi_icon: self.current_top_status_wifi_icon(),
+        }
+    }
+
+    fn is_fullscreen_video_snapshot(&self) -> bool {
+        if self.display_state == DisplayPowerState::ScreenOff || self.overlay != Overlay::None {
+            return false;
+        }
+        let media_vid = self.activity == Activity::Media
+            && self.media_lib.active.is_some()
+            && self.media_lib.player.snapshot.running
+            && self.media_lib.player.snapshot.vid_enabled;
+        let yt_vid = self.activity == Activity::YouTube
+            && self.youtube.player.snapshot.running
+            && self.youtube.player.snapshot.vid_enabled;
+        media_vid || yt_vid
+    }
+
+    fn has_visible_top_status_strip(&self) -> bool {
+        if self.display_state == DisplayPowerState::ScreenOff {
+            return false;
+        }
+        if self.overlay == Overlay::Osk && self.osk.is_some() {
+            return false;
+        }
+        if self.is_fullscreen_video_snapshot() {
+            return false;
+        }
+        match self.activity {
+            Activity::AnkiReview => false,
+            Activity::Slides => self.slides.open_doc.is_none(),
+            Activity::Home
+            | Activity::DeckSelect
+            | Activity::DeckOptions
+            | Activity::Media
+            | Activity::Notebooks
+            | Activity::Reader
+            | Activity::Inbox
+            | Activity::Files
+            | Activity::YouTube
+            | Activity::Stats
+            | Activity::PowerHud
+            | Activity::Settings => true,
+        }
+    }
+
     /// Dynamic event-driven poll timeout in milliseconds (§06, §12, P1 08).
     /// While `ScreenOff`, suppresses high-rate visual/stick polling while preserving
     /// status polling for background audio/sync/jobs/inbox and instant evdev wake on keypress.
@@ -1896,7 +2001,7 @@ impl StudyApp {
         if self.display_state == DisplayPowerState::ScreenOff {
             return if has_bg_status { 1000 } else { 5000 };
         }
-        let base_ms = if sticks_active {
+        let mut wake_ms = if sticks_active {
             33
         } else if self.has_active_hud_timer() {
             250
@@ -1911,12 +2016,16 @@ impl StudyApp {
         } else {
             5000
         };
+        if self.has_visible_top_status_strip() {
+            let secs_to_next_min = (60 - self.displayed_local_secs().rem_euclid(60)) as i32;
+            wake_ms = wake_ms.min(secs_to_next_min.saturating_mul(1000));
+        }
         if self.toast.is_some() {
             let toast_ms = toast_remaining_ms(self.toast_until, Instant::now())
                 .unwrap_or(TOAST_DURATION.as_millis() as i32);
-            base_ms.min(toast_ms)
+            wake_ms.min(toast_ms)
         } else {
-            base_ms
+            wake_ms
         }
     }
 
@@ -2188,6 +2297,19 @@ impl StudyApp {
         }
     }
 
+    fn open_youtube_search_osk(&mut self) -> Result<String, String> {
+        self.youtube.tab = crate::youtube::YouTubeTab::Search;
+        self.youtube.selected_idx = 0;
+        self.osk = Some(crate::osk::OskState::new(
+            "Search YouTube",
+            crate::osk::OskPurpose::YouTubeSearch,
+            &self.youtube.search_query,
+            false,
+        ));
+        self.overlay = Overlay::Osk;
+        Ok("Search YouTube".into())
+    }
+
     fn poll_active_players(&mut self) -> bool {
         let mut dirty = false;
         let media_upd = self.media_lib.poll_player();
@@ -2275,6 +2397,12 @@ impl StudyApp {
         }
         if self.display_state == DisplayPowerState::ScreenOff {
             return false;
+        }
+        if !dirty
+            && self.has_visible_top_status_strip()
+            && self.last_rendered_top_status != Some(self.current_top_status_snapshot())
+        {
+            dirty = true;
         }
         dirty
     }
@@ -4522,14 +4650,7 @@ impl StudyApp {
                         match self.youtube.tab {
                             crate::youtube::YouTubeTab::Search => {
                                 if self.youtube.selected_idx == 0 {
-                                    self.osk = Some(crate::osk::OskState::new(
-                                        "Search YouTube",
-                                        crate::osk::OskPurpose::YouTubeSearch,
-                                        &self.youtube.search_query,
-                                        false,
-                                    ));
-                                    self.overlay = Overlay::Osk;
-                                    Ok("Search YouTube".into())
+                                    self.open_youtube_search_osk()
                                 } else if !self.youtube.search_results.is_empty() {
                                     let res = self.youtube.start_play_selected_async(false, self.audio_output);
                                     match &res {
@@ -4673,11 +4794,15 @@ impl StudyApp {
                                 }
                             }
                             crate::youtube::YouTubeTab::Downloads => {
-                                let res = self.youtube.start_play_selected_async(false, self.audio_output);
-                                match &res {
-                                    Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                if self.youtube.downloads.is_empty() {
+                                    self.open_youtube_search_osk()
+                                } else {
+                                    let res = self.youtube.start_play_selected_async(false, self.audio_output);
+                                    match &res {
+                                        Ok(m) | Err(m) => self.toast = Some(m.clone()),
+                                    }
+                                    res
                                 }
-                                res
                             }
                         }
                     }
@@ -5633,13 +5758,20 @@ impl StudyApp {
         let y = if compact { 6i32 } else { 16i32 };
         let clip_b = if compact { 30i32 } else { 56i32 };
         let ic_sz = if compact { 16u32 } else { 24u32 };
+        let wall_secs = self.effective_wall_secs();
         let tz_off = TIMEZONES.get(self.timezone_idx).map(|t| t.2).unwrap_or(0);
-        let (time_s, _) = format_local_clock(self.effective_wall_secs(), tz_off);
+        let snap = TopStatusSnapshot {
+            local_minute: wall_secs.saturating_add(tz_off as i64).div_euclid(60),
+            battery_pct: self.last_telemetry.battery_capacity_pct,
+            wifi_icon: self.current_top_status_wifi_icon(),
+        };
+        self.last_rendered_top_status = Some(snap);
+        let (time_s, _) = format_local_clock(wall_secs, tz_off);
         let _ = self.tt.draw_text_styled(
             &mut self.fb, margin as i32, y, if compact { 110.0 } else { 160.0 }, px, lh, 400, false, TextAlign::Left,
             &time_s, pal.text_secondary, 0, clip_b,
         );
-        let batt_s = match self.last_telemetry.battery_capacity_pct {
+        let batt_s = match snap.battery_pct {
             Some(batt) => format!("{batt}%"),
             None => "--".to_string(),
         };
@@ -5651,14 +5783,7 @@ impl StudyApp {
             &mut self.fb, batt_x, y, batt_w, px, lh, 400, false, TextAlign::Right,
             &batt_s, pal.text_secondary, 0, clip_b,
         );
-        let live_wifi = self.wifi_state.lock().map(|g| g.clone()).unwrap_or(crate::sys_tools::WifiConnectionState::Off);
-        let (net_icon, net_tint) = match live_wifi {
-            crate::sys_tools::WifiConnectionState::Off => ("plane", pal.text_muted),
-            crate::sys_tools::WifiConnectionState::Online => ("wifi", pal.status_ok),
-            crate::sys_tools::WifiConnectionState::LocalOnly | crate::sys_tools::WifiConnectionState::AddressAcquired => ("wifi", pal.status_warn),
-            crate::sys_tools::WifiConnectionState::Scanning | crate::sys_tools::WifiConnectionState::Joining { .. } => ("signal_1", pal.text_secondary),
-            crate::sys_tools::WifiConnectionState::SignInRequired { .. } | crate::sys_tools::WifiConnectionState::Failed(_) => ("wifi_lock", pal.anki_learn),
-        };
+        let (net_icon, net_tint) = snap.wifi_icon.icon_and_tint(pal);
         let net_sz = if compact { 16u32 } else { 22u32 };
         self.fb.draw_icon(&mut self.icon_cache, net_icon, batt_x - net_sz as i32 - 6, y, net_sz, Some(net_tint));
     }
@@ -5692,6 +5817,7 @@ impl StudyApp {
         // translucent scrim, and uses bounded 2-key redraw for pure OSK D-pad moves.
         if self.overlay == Overlay::Osk && self.osk.is_some() {
             self.rendered_answer_token = None;
+            self.last_rendered_top_status = None;
             let toast_active = self.toast.is_some();
             let volume_hud_active = self.volume_hud_until.is_some();
             let can_partial = self.osk_nav_only_pending
@@ -5786,6 +5912,7 @@ impl StudyApp {
 
         self.osk_render_cache = None;
         self.osk_nav_only_pending = false;
+        self.last_rendered_top_status = None;
         self.full_frame_renders = self.full_frame_renders.saturating_add(1);
         self.fb.fill_rect(DirtyRect::full(w, h), pal.bg_canvas);
 
@@ -9569,11 +9696,7 @@ impl StudyApp {
             crate::youtube::YouTubeTab::Downloads => {
                 if youtube.downloads.is_empty() {
                     if body_avail_h >= lay.meta_lh.ceil() as u32 {
-                        let msg = if lay.tiny {
-                            "No offline videos in /data/study/Videos yet.\nUse Search and press Y to download."
-                        } else {
-                            "No offline videos in /data/study/Videos yet.\nSearch on the Search tab and press Y to Download Video or Audio."
-                        };
+                        let msg = youtube_empty_downloads_message(lay.tiny);
                         let px = if lay.tiny { lay.meta_px } else { lay.row_px * 0.9 };
                         let lh = if lay.tiny { lay.meta_lh } else { lay.row_lh };
                         let top_pad = if lay.tiny {
@@ -9709,11 +9832,7 @@ impl StudyApp {
                 } else if !youtube.search_history.is_empty() && results_avail_h > 0 {
                     let lbl_h = lay.meta_lh.ceil() as u32;
                     if y + lbl_h <= lay.content_bottom {
-                        let hist_hdr = if w < 480 {
-                            "History (A Search · Y Clear)"
-                        } else {
-                            "Offline Search History (A Search / Filter Downloads · Y Clear)"
-                        };
+                        let hist_hdr = youtube_search_history_heading(w);
                         let _ = tt.draw_text_single_line(
                             fb,
                             lay.margin_x as i32,
@@ -9893,29 +10012,29 @@ impl StudyApp {
             crate::youtube::YouTubeTab::Account => {}
         }
 
-        let scr_state = if youtube.keep_screen_on_video { "ON" } else { "OFF" };
-        let (foot_full, foot_med, foot_short) = if youtube.player.is_active() {
-            let full = media_active_hint_with_screen_on(
+        if youtube.player.is_active() {
+            let scr_state = if youtube.keep_screen_on_video { "ON" } else { "OFF" };
+            let foot_full = media_active_hint_with_screen_on(
                 false,
                 youtube.player.audio_only,
                 youtube.keep_screen_on_video,
             );
-            let med = if youtube.player.audio_only {
+            let foot_med = if youtube.player.audio_only {
                 "A Play · L/R Seek · Y Actions · B Stop".to_string()
             } else {
                 format!("A Play · Y Actions (Scr:{scr_state}) · B Stop")
             };
-            (full, med, "A Play · Y Actions · B Stop".to_string())
+            draw_footer_on_fb(
+                fb,
+                tt,
+                &lay,
+                &[&foot_full, &foot_med, "A Play · Y Actions · B Stop"],
+                pal,
+            );
         } else {
-            (
-                format!(
-                    "A Open/Play · B Back/Stop · Y Actions (Screen On: {scr_state}) · L1/R1 Tabs"
-                ),
-                format!("A Open · Y Actions (Scr:{scr_state}) · L1/R1 · B Back"),
-                "A Open · Y Actions · B Back".to_string(),
-            )
-        };
-        draw_footer_on_fb(fb, tt, &lay, &[&foot_full, &foot_med, &foot_short], pal);
+            let foot = youtube_idle_footer_candidates(youtube);
+            draw_footer_on_fb(fb, tt, &lay, &foot, pal);
+        }
     }
 
     fn render_youtube_account(&mut self, pal: &ThemePalette) {
@@ -11130,19 +11249,19 @@ impl StudyApp {
                 let lay = compute_modal_viewport_layout(
                     w, h, self.text_scale, 760, 54, 4, items.len(), false, false, false,
                 );
-                let footer_h = 112u32;
-                let show_footer = !lay.compact && lay.panel.h + footer_h <= h.saturating_sub(32);
-                let panel = if show_footer {
-                    let ph = lay.panel.h + footer_h;
-                    DirtyRect { x: lay.panel.x, y: h.saturating_sub(ph) / 2, w: lay.panel.w, h: ph }
-                } else {
-                    lay.panel
-                };
-                let title_y = panel.y + lay.title_y.saturating_sub(lay.panel.y);
-                let list_y = panel.y + lay.list_y.saturating_sub(lay.panel.y);
+                let clamped_idx = if items.is_empty() { 0 } else { self.overlay_idx.min(items.len() - 1) };
+                let focused_kind = items.get(clamped_idx).map(|r| r.kind).unwrap_or(QuickControlKind::Brightness);
+                let qfoot = compute_quick_controls_footer_layout(
+                    h,
+                    &lay,
+                    focused_kind,
+                    |px, wt, s| self.tt.measure_text_width(px, wt, s),
+                );
+                let panel = qfoot.panel;
+                let title_y = qfoot.title_y;
+                let list_y = qfoot.list_y;
                 self.fb.fill_rounded_rect(panel, lay.panel_radius, pal.bg_elevated);
                 self.fb.stroke_rounded_rect_inset(panel, lay.panel_radius, 1.0, pal.border_subtle);
-                let clamped_idx = if items.is_empty() { 0 } else { self.overlay_idx.min(items.len() - 1) };
                 let (start, end) = compute_visible_window(items.len(), clamped_idx, lay.max_vis);
                 let hdr_inset = if lay.compact { 2u32 } else { 8u32 };
                 let title_x = panel.x + lay.pad_x + hdr_inset;
@@ -11275,18 +11394,26 @@ impl StudyApp {
                     }
                     ry += lay.row_step;
                 }
-                // Concise controller reference footer matching current layout (A confirm, B back, X undo, Y actions, FN help)
-                if show_footer {
-                    let foot_y = panel.y + panel.h.saturating_sub(footer_h);
-                    self.fb.draw_hline(panel.x + 32, foot_y + 4, panel.w.saturating_sub(64), pal.border_subtle);
-                    let left_ref = ["A (Right) - Confirm / Reveal", "B (Bottom) - Back / Cancel", "X (Top) - Undo · Y (Left) - Actions"];
-                    let right_ref = ["L1 Again · L2 Hard · R2 Good · R1 Easy", "SELECT Controls · START Switcher · FN Help", "Left/Right Adjust · R3 Reset Zoom"];
-                    let half_w = panel.w.saturating_sub(80) / 2;
-                    for i in 0..3 {
-                        let ly = (foot_y + 14 + (i as u32) * 30) as i32;
-                        let _ = self.tt.draw_text_single_line(&mut self.fb, (panel.x + 36) as i32, ly, half_w as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Left, left_ref[i], pal.text_secondary, ly, ly + 28);
-                        let _ = self.tt.draw_text_single_line(&mut self.fb, (panel.x + panel.w / 2) as i32, ly, half_w as f32, mt.px * 0.85, mt.line_h, 400, TextAlign::Left, right_ref[i], pal.text_secondary, ly, ly + 28);
-                    }
+                self.fb.draw_hline(panel.x + lay.pad_x, qfoot.divider_y, lay.inner_w, pal.border_subtle);
+                let foot_x = (panel.x + lay.pad_x) as i32;
+                let foot_clip_b = (panel.y + panel.h).min(h) as i32;
+                for (i, line) in qfoot.lines.iter().enumerate() {
+                    let ly = (qfoot.foot_y + (i as u32) * qfoot.line_step) as i32;
+                    let clip_b = (ly + qfoot.foot_lh.ceil() as i32 + 1).min(foot_clip_b);
+                    let _ = self.tt.draw_text_single_line(
+                        &mut self.fb,
+                        foot_x,
+                        ly,
+                        lay.inner_w as f32,
+                        qfoot.foot_px,
+                        qfoot.foot_lh,
+                        400,
+                        TextAlign::Center,
+                        *line,
+                        pal.text_secondary,
+                        ly,
+                        clip_b,
+                    );
                 }
             }
             Overlay::PowerConfirm => {
@@ -12571,6 +12698,156 @@ pub(crate) fn compute_modal_viewport_layout(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct QuickControlsFooterLayout {
+    pub panel: DirtyRect,
+    pub title_y: u32,
+    pub list_y: u32,
+    pub divider_y: u32,
+    pub foot_y: u32,
+    pub foot_px: f32,
+    pub foot_lh: f32,
+    pub line_step: u32,
+    pub lines: Vec<&'static str>,
+}
+
+pub(crate) fn quick_controls_footer_two_line(kind: QuickControlKind) -> [&'static str; 2] {
+    match kind {
+        QuickControlKind::Brightness => ["Left/Right Adjust brightness", "Up/Down Move · A/B/SELECT Close"],
+        QuickControlKind::Volume => ["Left/Right Adjust volume", "Up/Down Move · A/B/SELECT Close"],
+        QuickControlKind::AudioOutput => ["Left/Right or A Switch audio output", "Up/Down Move · B/SELECT Close"],
+        QuickControlKind::Theme => ["Left/Right or A Switch theme", "Up/Down Move · B/SELECT Close"],
+        QuickControlKind::Network => ["Left/Right or A Toggle Wi-Fi", "Up/Down Move · B/SELECT Close"],
+        QuickControlKind::Home => ["A Return to Home", "Up/Down Move · B/SELECT Close"],
+        QuickControlKind::Power => ["A Open power menu", "Up/Down Move · B/SELECT Close"],
+    }
+}
+
+pub(crate) fn quick_controls_footer_one_line_candidates(kind: QuickControlKind) -> &'static [&'static str] {
+    match kind {
+        QuickControlKind::Brightness => &[
+            "Up/Down Move · Left/Right Adjust brightness · A/B/SELECT Close",
+            "Up/Dn Move · L/R Brightness · A/B/SELECT Close",
+            "Up/Dn · L/R Brightness · A/B/SELECT Close",
+            "Up/Dn · L/R Bright · A/B/SEL Close",
+        ],
+        QuickControlKind::Volume => &[
+            "Up/Down Move · Left/Right Adjust volume · A/B/SELECT Close",
+            "Up/Dn Move · L/R Volume · A/B/SELECT Close",
+            "Up/Dn · L/R Volume · A/B/SELECT Close",
+            "Up/Dn · L/R Vol · A/B/SEL Close",
+        ],
+        QuickControlKind::AudioOutput => &[
+            "Up/Down Move · Left/Right or A Switch audio · B/SELECT Close",
+            "Up/Dn Move · L/R or A Audio · B/SELECT Close",
+            "Up/Dn · L/R or A Audio · B/SELECT Close",
+            "Up/Dn · L/R,A Audio · B/SEL Close",
+        ],
+        QuickControlKind::Theme => &[
+            "Up/Down Move · Left/Right or A Switch theme · B/SELECT Close",
+            "Up/Dn Move · L/R or A Theme · B/SELECT Close",
+            "Up/Dn · L/R or A Theme · B/SELECT Close",
+            "Up/Dn · L/R,A Theme · B/SEL Close",
+        ],
+        QuickControlKind::Network => &[
+            "Up/Down Move · Left/Right or A Toggle Wi-Fi · B/SELECT Close",
+            "Up/Dn Move · L/R or A Wi-Fi · B/SELECT Close",
+            "Up/Dn · L/R or A Wi-Fi · B/SELECT Close",
+            "Up/Dn · L/R,A Wi-Fi · B/SEL Close",
+        ],
+        QuickControlKind::Home => &[
+            "Up/Down Move · A Return to Home · B/SELECT Close",
+            "Up/Dn Move · A Return Home · B/SELECT Close",
+            "Up/Dn · A Return Home · B/SELECT Close",
+            "Up/Dn · A Home · B/SEL Close",
+        ],
+        QuickControlKind::Power => &[
+            "Up/Down Move · A Open power menu · B/SELECT Close",
+            "Up/Dn Move · A Power menu · B/SELECT Close",
+            "Up/Dn · A Power menu · B/SELECT Close",
+            "Up/Dn · A Power · B/SEL Close",
+        ],
+    }
+}
+
+pub(crate) fn compute_quick_controls_footer_layout<F>(
+    h: u32,
+    lay: &ModalViewportLayout,
+    kind: QuickControlKind,
+    mut measure: F,
+) -> QuickControlsFooterLayout
+where
+    F: FnMut(f32, u16, &str) -> f32,
+{
+    let title_rel_y = lay.title_y.saturating_sub(lay.panel.y);
+    let list_rel_y = lay.list_y.saturating_sub(lay.panel.y);
+    let vis_rows_h = if lay.max_vis == 0 {
+        0
+    } else {
+        (lay.max_vis as u32 - 1) * lay.row_step + lay.row_h
+    };
+    let rows_rel_bottom = list_rel_y + vis_rows_h;
+
+    let base_px = if !lay.compact { (lay.foot_px * 0.85).max(16.0) } else { lay.foot_px };
+    let min_px = if lay.tiny { 10.5 } else if lay.compact { 12.0 } else { 15.0 };
+    let avail_w = (lay.inner_w as f32 - 1.0).max(16.0);
+
+    let (div_gap_top, div_gap_bot, line_gap, bot_pad, outer_y_min) = if lay.tiny {
+        (2u32, 2u32, 1u32, 3u32, 2u32)
+    } else if lay.compact {
+        (6u32, 5u32, 3u32, 8u32, 8u32)
+    } else {
+        (10u32, 10u32, 6u32, 16u32, 16u32)
+    };
+    let max_panel_h = h.saturating_sub(outer_y_min * 2);
+
+    let base_lh = (base_px * 1.22).ceil();
+    let two_lines = quick_controls_footer_two_line(kind);
+    let two_text_h = (base_lh as u32) * 2 + line_gap;
+    let two_block_h = div_gap_top + 1 + div_gap_bot + two_text_h + bot_pad;
+
+    let (foot_px, foot_lh, lines) = if rows_rel_bottom + two_block_h <= max_panel_h
+        && measure(base_px, 400, two_lines[0]) <= avail_w
+        && measure(base_px, 400, two_lines[1]) <= avail_w
+    {
+        (base_px, base_lh, vec![two_lines[0], two_lines[1]])
+    } else {
+        let cands = quick_controls_footer_one_line_candidates(kind);
+        if let Some(&fit) = cands.iter().find(|&&c| measure(base_px, 400, c) <= avail_w) {
+            (base_px, base_lh, vec![fit])
+        } else {
+            let shortest = *cands.last().unwrap_or(&"B/SELECT Close");
+            let mut px = base_px;
+            while px > min_px && measure(px, 400, shortest) > avail_w {
+                px = (px - 0.5).max(min_px);
+            }
+            (px, (px * 1.22).ceil(), vec![shortest])
+        }
+    };
+
+    let line_step = (foot_lh as u32) + line_gap;
+    let n = lines.len() as u32;
+    let text_h = n * (foot_lh as u32) + n.saturating_sub(1) * line_gap;
+    let foot_block_h = div_gap_top + 1 + div_gap_bot + text_h + bot_pad;
+    let ph = (rows_rel_bottom + foot_block_h).max(lay.panel.h).min(h);
+    let py = h.saturating_sub(ph) / 2;
+    let panel = DirtyRect { x: lay.panel.x, y: py, w: lay.panel.w, h: ph };
+    let foot_y = (py + ph).saturating_sub(bot_pad + text_h);
+    let divider_y = foot_y.saturating_sub(1 + div_gap_bot);
+
+    QuickControlsFooterLayout {
+        panel,
+        title_y: py + title_rel_y,
+        list_y: py + list_rel_y,
+        divider_y,
+        foot_y,
+        foot_px,
+        foot_lh,
+        line_step,
+        lines,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SavedWifiLayout {
     pub compact: bool,
@@ -13483,6 +13760,104 @@ pub fn youtube_player_banner_text(
         }
     } else {
         base
+    }
+}
+
+fn youtube_empty_downloads_message(tiny: bool) -> &'static str {
+    if tiny {
+        "No downloads yet.\nPress A to Search, then Y on a result to download."
+    } else {
+        "No downloaded videos yet.\nPress A to Search, then press Y on a result to download video or audio."
+    }
+}
+
+fn youtube_search_history_heading(w: u32) -> &'static str {
+    if w < 480 {
+        "Search History (A Search)"
+    } else {
+        "Search History (A Search · Y Actions)"
+    }
+}
+
+fn youtube_idle_footer_candidates(youtube: &crate::youtube::YouTubeState) -> [&'static str; 3] {
+    match youtube.tab {
+        crate::youtube::YouTubeTab::Downloads => {
+            if youtube.downloads.is_empty() {
+                [
+                    "A Search · L1/R1 Tabs · Y Actions · B Back",
+                    "A Search · L1/R1 Tabs · B Back",
+                    "A Search · B Back",
+                ]
+            } else {
+                [
+                    "A Play · Y Actions · L1/R1 Tabs · B Back",
+                    "A Play · Y Actions · L1/R1 · B Back",
+                    "A Play · Y Actions · B Back",
+                ]
+            }
+        }
+        crate::youtube::YouTubeTab::Search => {
+            if !youtube.search_results.is_empty() {
+                if youtube.selected_idx == 0 {
+                    [
+                        "A New Search · Y Actions · L1/R1 Tabs · B Back",
+                        "A Search · Y Actions · L1/R1 · B Back",
+                        "A Search · B Back",
+                    ]
+                } else {
+                    [
+                        "A Play · Y Download/Actions · L1/R1 Tabs · B Back",
+                        "A Play · Y Actions · L1/R1 · B Back",
+                        "A Play · Y Actions · B Back",
+                    ]
+                }
+            } else if !youtube.search_history.is_empty() {
+                if youtube.selected_idx == 0 {
+                    [
+                        "A New Search · Y Actions · L1/R1 Tabs · B Back",
+                        "A Search · Y Actions · L1/R1 · B Back",
+                        "A Search · B Back",
+                    ]
+                } else {
+                    [
+                        "A Search Again · Y Actions · L1/R1 Tabs · B Back",
+                        "A Search · Y Actions · L1/R1 · B Back",
+                        "A Search · Y Actions · B Back",
+                    ]
+                }
+            } else {
+                [
+                    "A Search · L1/R1 Tabs · Y Actions · B Back",
+                    "A Search · L1/R1 Tabs · B Back",
+                    "A Search · B Back",
+                ]
+            }
+        }
+        crate::youtube::YouTubeTab::Home | crate::youtube::YouTubeTab::Subscriptions => {
+            let empty = if youtube.tab == crate::youtube::YouTubeTab::Home {
+                youtube.home_results.is_empty()
+            } else {
+                youtube.subs_results.is_empty()
+            };
+            if empty {
+                [
+                    "A Load Feed · Y Actions · L1/R1 Tabs · B Back",
+                    "A Load · Y Actions · L1/R1 · B Back",
+                    "A Load · B Back",
+                ]
+            } else {
+                [
+                    "A Play · Y Download/Actions · L1/R1 Tabs · B Back",
+                    "A Play · Y Actions · L1/R1 · B Back",
+                    "A Play · Y Actions · B Back",
+                ]
+            }
+        }
+        crate::youtube::YouTubeTab::Account => [
+            "A Select · B Back · L1/R1 Tabs",
+            "A Select · L1/R1 · B Back",
+            "A Select · B Back",
+        ],
     }
 }
 
@@ -20490,6 +20865,507 @@ mod deck_tree_and_reset_ui_tests {
         assert!(clean_sw.is_ok(), "clean preset switch should succeed: {clean_sw:?}");
 
         let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_empty_downloads_confirm_cancel_non_empty_and_footers() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_empty_dl_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = StudyApp::open_with_size(
+            &dir,
+            Box::new(DeterministicClock::new(1_760_005_000, 100)),
+            320,
+            240,
+        )
+        .unwrap();
+        app.youtube.cookies_path = dir.join("private_secrets/youtube/cookies.txt");
+        app.youtube.record_search_history("cardiology");
+
+        // Entry stays on empty Downloads with opt-in keep_screen_on=false and zero network jobs
+        app.transition_activity(Activity::YouTube);
+        assert_eq!(app.youtube.tab, crate::youtube::YouTubeTab::Downloads);
+        assert!(app.youtube.downloads.is_empty());
+        assert!(!app.youtube.keep_screen_on_video);
+        assert!(app.youtube.active_job.is_none());
+
+        // Confirm on empty Downloads opens the normal Search keyboard
+        let confirm = app.handle_action(AppAction::Confirm);
+        assert!(confirm.ok, "empty Downloads Confirm should open Search: {}", confirm.message);
+        assert_ne!(confirm.message, "No offline video selected");
+        assert_eq!(app.overlay, Overlay::Osk);
+        assert_eq!(
+            app.osk.as_ref().map(|o| &o.purpose),
+            Some(&crate::osk::OskPurpose::YouTubeSearch)
+        );
+        assert_eq!(app.youtube.tab, crate::youtube::YouTubeTab::Search);
+        assert_eq!(app.youtube.selected_idx, 0);
+        assert!(app.youtube.active_job.is_none());
+
+        // Cancel leaves Search available without submitting or clearing history
+        let cancel = app.handle_action(AppAction::Back);
+        assert!(cancel.ok);
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.osk.is_none());
+        assert_eq!(app.activity, Activity::YouTube);
+        assert_eq!(app.youtube.tab, crate::youtube::YouTubeTab::Search);
+        assert_eq!(app.youtube.selected_idx, 0);
+        assert!(app.youtube.active_job.is_none());
+        assert_eq!(app.youtube.search_history, vec!["cardiology".to_string()]);
+
+        // Tab controls and B Back from empty Downloads still work
+        assert!(app.handle_action(AppAction::NavRight).ok);
+        assert_eq!(app.youtube.tab, crate::youtube::YouTubeTab::Downloads);
+        assert!(app.handle_action(AppAction::Back).ok);
+        assert_eq!(app.activity, Activity::Home);
+
+        // Non-empty Downloads still attempts playback instead of opening Search OSK
+        app.transition_activity(Activity::YouTube);
+        app.youtube.tab = crate::youtube::YouTubeTab::Downloads;
+        app.youtube.downloads.push(crate::youtube::LocalVideoEntry {
+            title: "Offline Lecture".into(),
+            path: dir.join("Videos/offline_lecture.mp4"),
+            size_bytes: 1024,
+        });
+        let play = app.handle_action(AppAction::Confirm);
+        assert_ne!(app.overlay, Overlay::Osk);
+        assert!(app.osk.is_none());
+        assert_eq!(app.youtube.tab, crate::youtube::YouTubeTab::Downloads);
+        assert_ne!(play.message, "No offline video selected");
+        app.youtube.player.stop();
+
+        // Copy & footer invariants (no hardcoded paths, no Screen On: OFF, no misleading history heading)
+        for tiny in [true, false] {
+            let msg = youtube_empty_downloads_message(tiny);
+            assert!(msg.contains("Search") && msg.contains("Y") && msg.to_ascii_lowercase().contains("download"));
+            assert!(!msg.contains("/data/") && !msg.contains("/Videos"));
+        }
+        for w in [320u32, 640u32] {
+            let hdr = youtube_search_history_heading(w);
+            assert!(!hdr.contains("Filter Downloads") && !hdr.contains("Y Clear"));
+        }
+
+        // Check idle footers for empty Downloads, populated Downloads, and Search states
+        app.youtube.tab = crate::youtube::YouTubeTab::Downloads;
+        let pop_dl_foot = youtube_idle_footer_candidates(&app.youtube);
+        assert!(pop_dl_foot[0].contains("A Play") && pop_dl_foot[0].contains("Y Actions"));
+        app.youtube.downloads.clear();
+        let empty_dl_foot = youtube_idle_footer_candidates(&app.youtube);
+        assert!(empty_dl_foot[0].contains("A Search") && !empty_dl_foot[0].contains("Open/Play"));
+
+        app.youtube.tab = crate::youtube::YouTubeTab::Search;
+        app.youtube.selected_idx = 0;
+        let hist_row0_foot = youtube_idle_footer_candidates(&app.youtube);
+        assert!(hist_row0_foot[0].contains("A New Search"));
+        app.youtube.selected_idx = 1;
+        let hist_row1_foot = youtube_idle_footer_candidates(&app.youtube);
+        assert!(hist_row1_foot[0].contains("A Search Again"));
+
+        app.youtube.search_results.push(crate::youtube::YouTubeSearchResult {
+            video_id: "abc123".into(),
+            title: "ECG Basics".into(),
+            channel: "Med".into(),
+            duration_secs: 120,
+            url: "https://www.youtube.com/watch?v=abc123".into(),
+        });
+        let res_row1_foot = youtube_idle_footer_candidates(&app.youtube);
+        assert!(res_row1_foot[0].contains("A Play") && res_row1_foot[0].contains("Download"));
+        app.youtube.search_results.clear();
+        app.youtube.search_history.clear();
+        app.youtube.selected_idx = 0;
+        let empty_search_foot = youtube_idle_footer_candidates(&app.youtube);
+        assert!(empty_search_foot[0].contains("A Search"));
+
+        for cands in [
+            empty_dl_foot,
+            pop_dl_foot,
+            hist_row0_foot,
+            hist_row1_foot,
+            res_row1_foot,
+            empty_search_foot,
+        ] {
+            for c in cands {
+                assert!(!c.contains("Screen On") && !c.contains("Scr:"), "ambiguous footer: {c}");
+            }
+        }
+
+        // Compact readability on 320x240 (Normal & Large): footer fits without overflow or overlap
+        app.youtube.record_search_history("cardiology");
+        let pal = ThemePalette::for_mode_and_accent(app.theme_mode, app.accent_color);
+        for scale in [TextScale::Default, TextScale::Large] {
+            app.text_scale = scale;
+            let lay = compute_browse_screen_layout(320, 240, scale, true);
+            for tab in [crate::youtube::YouTubeTab::Downloads, crate::youtube::YouTubeTab::Search] {
+                app.youtube.tab = tab;
+                app.youtube.selected_idx = 0;
+                app.toast = None;
+                app.render_frame();
+                let cands = youtube_idle_footer_candidates(&app.youtube);
+                let chosen = fit_concise_footer_text(&mut app.tt, lay.avail_w as f32, lay.foot_px, &cands);
+                assert!(
+                    app.tt.measure_text_width(lay.foot_px, 400, chosen) <= lay.avail_w as f32 + 1.0,
+                    "footer overflowed at 320x240 {scale:?} {tab:?}: {chosen}"
+                );
+                assert!(
+                    app.fb.count_non_bg_pixels(
+                        DirtyRect {
+                            x: lay.margin_x,
+                            y: lay.content_y,
+                            w: lay.avail_w,
+                            h: lay.content_bottom.saturating_sub(lay.content_y),
+                        },
+                        pal.bg_canvas
+                    ) > 20
+                );
+                assert_eq!(
+                    app.fb.count_non_bg_pixels(
+                        DirtyRect {
+                            x: lay.margin_x,
+                            y: lay.content_bottom,
+                            w: lay.avail_w,
+                            h: lay.foot_y.saturating_sub(lay.content_bottom),
+                        },
+                        pal.bg_canvas
+                    ),
+                    0
+                );
+            }
+        }
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SharedTestClock(Arc<DeterministicClock>);
+
+    impl StudyClock for SharedTestClock {
+        fn wall_unix_secs(&self) -> i64 {
+            self.0.wall_unix_secs()
+        }
+        fn mono_secs(&self) -> u64 {
+            self.0.mono_secs()
+        }
+    }
+
+    #[test]
+    fn top_status_refresh_time_battery_and_minute_edge_wake() {
+        let dir = std::env::temp_dir().join(format!("gnosis_status_time_batt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1_760_000_000 % 60 == 20 (40s to next minute)
+        let clk = Arc::new(DeterministicClock::new(1_760_000_000, 100));
+        let mut app = StudyApp::open_with_size(&dir, Box::new(SharedTestClock(Arc::clone(&clk))), 320, 240).unwrap();
+        app.display_timeout_mins = 5;
+        app.last_input_at = Instant::now();
+        app.timezone_idx = 0;
+        app.last_telemetry.battery_capacity_pct = Some(60);
+        app.transition_activity(Activity::Home);
+        app.render_frame();
+
+        // Same minute: no dirty redraw, idle 5000ms wake
+        clk.advance(25); // ss = 45
+        assert!(!app.tick_periodic());
+        assert_eq!(app.next_wake_timeout_ms(false), 5000);
+
+        // Near minute edge (ss = 58): bound once to 2000ms, preserving shorter toast deadlines
+        clk.advance(13); // ss = 58
+        assert!(!app.tick_periodic());
+        assert_eq!(app.next_wake_timeout_ms(false), 2000);
+        app.toast = Some("Notice".into());
+        app.toast_until = Some(Instant::now() + Duration::from_millis(120));
+        let toast_wake = app.next_wake_timeout_ms(false);
+        assert!((1..=130).contains(&toast_wake), "toast deadline must win: {toast_wake}ms");
+        app.clear_toast();
+
+        // Minute rollover triggers one dirty refresh then returns to idle 5000ms
+        clk.advance(2); // ss = 00 (next minute)
+        assert!(app.tick_periodic(), "minute rollover must mark visible Home dirty");
+        app.render_frame();
+        assert!(!app.tick_periodic(), "must not busy-loop after render");
+        assert_eq!(app.next_wake_timeout_ms(false), 5000);
+
+        // Clock edit (backward) and timezone edit both mark visible bar dirty once
+        app.manual_clock_anchor = Some((clk.wall_unix_secs() - 120, clk.mono_secs()));
+        assert!(app.tick_periodic(), "backward manual clock edit must refresh status bar");
+        app.render_frame();
+        assert!(!app.tick_periodic());
+        app.timezone_idx = 1;
+        assert!(app.tick_periodic(), "timezone edit must refresh status bar");
+        app.render_frame();
+        assert!(!app.tick_periodic());
+
+        // Cached telemetry update without battery % change must not redraw Home; % drop must
+        app.last_telemetry.battery_power_mw = Some(1450);
+        assert!(!app.tick_periodic(), "unchanged battery % must not redraw Home");
+        app.last_telemetry.battery_capacity_pct = Some(59);
+        assert!(app.tick_periodic(), "battery % change must refresh visible Home");
+        app.render_frame();
+        assert!(!app.tick_periodic());
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_status_refresh_wifi_icons_hidden_surfaces_and_screen_idle() {
+        use crate::sys_tools::WifiConnectionState;
+
+        let dir = std::env::temp_dir().join(format!("gnosis_status_wifi_idle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1_760_000_038 % 60 == 58 (2s to next minute)
+        let clk = Arc::new(DeterministicClock::new(1_760_000_038, 100));
+        let mut app = StudyApp::open_with_size(&dir, Box::new(SharedTestClock(Arc::clone(&clk))), 320, 240).unwrap();
+        app.display_timeout_mins = 5;
+        app.last_input_at = Instant::now();
+        app.last_telemetry.battery_capacity_pct = Some(60);
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Scanning;
+        app.transition_activity(Activity::Home);
+        app.render_frame();
+        assert_eq!(app.next_wake_timeout_ms(false), 2000);
+
+        // Same-icon transient Wi-Fi transitions must not redraw; visual icon transitions must
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Joining { ssid: "saved network".into() };
+        assert!(!app.tick_periodic());
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Joining { ssid: "Lab".into() };
+        assert!(!app.tick_periodic());
+
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Online;
+        assert!(app.tick_periodic(), "Joining -> Online icon change must refresh");
+        app.render_frame();
+        assert!(!app.tick_periodic());
+
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::AddressAcquired;
+        assert!(app.tick_periodic(), "Online -> Local icon change must refresh");
+        app.render_frame();
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::LocalOnly;
+        assert!(!app.tick_periodic(), "AddressAcquired -> LocalOnly shares icon");
+
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::SignInRequired { portal_url: None };
+        assert!(app.tick_periodic(), "Local -> Attention icon change must refresh");
+        app.render_frame();
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Failed("timeout".into());
+        assert!(!app.tick_periodic(), "SignInRequired -> Failed shares icon");
+
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Off;
+        assert!(app.tick_periodic(), "Attention -> Off icon change must refresh");
+        app.render_frame();
+        assert!(!app.tick_periodic());
+
+        // Hidden/fullscreen surfaces keep 5000ms/1000ms wake, no redraws, OSK cache & review arm intact
+        app.osk = Some(crate::osk::OskState::new(
+            "Wi-Fi Password",
+            crate::osk::OskPurpose::WifiPassphrase { ssid: "Lab".into() },
+            "abc",
+            true,
+        ));
+        app.overlay = Overlay::Osk;
+        app.render_frame();
+        assert_eq!(app.next_wake_timeout_ms(false), 5000);
+        clk.advance(60);
+        app.last_telemetry.battery_capacity_pct = Some(55);
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Online;
+        assert!(!app.tick_periodic(), "OSK must ignore hidden status bar changes");
+        let full_before = app.full_frame_renders;
+        let partial_before = app.osk_partial_renders;
+        assert!(app.handle_action(AppAction::NavRight).ok);
+        assert_eq!(app.full_frame_renders, full_before);
+        assert_eq!(app.osk_partial_renders, partial_before + 1);
+        app.overlay = Overlay::None;
+        app.osk = None;
+
+        // AnkiReview (no status strip): preserves armed grading and 5000ms idle wake
+        let did = app.backend.seed_synthetic_deck("StatusReview", 1).unwrap();
+        app.backend.select_deck(did).unwrap();
+        app.refresh_current_card().unwrap();
+        app.transition_activity(Activity::AnkiReview);
+        assert!(app.handle_action(AppAction::Reveal).ok);
+        app.render_frame();
+        app.mark_frame_presented();
+        assert!(app.is_grade_eligible());
+        assert_eq!(app.next_wake_timeout_ms(false), 5000);
+        clk.advance(60);
+        app.last_telemetry.battery_capacity_pct = Some(54);
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Off;
+        assert!(!app.tick_periodic());
+        assert!(app.is_grade_eligible());
+
+        // Fullscreen Slides & fullscreen YouTube video suppress status wakes/redraws
+        app.transition_activity(Activity::Slides);
+        app.slides.open_doc = Some(crate::slides::OpenPdfDoc {
+            path: dir.join("s.pdf"),
+            rel_key: "s.pdf".into(),
+            title: "Deck".into(),
+            page_count: 3,
+            current_page: 1,
+            aspect: 1.5,
+            zoom: 1.0,
+            pan_x: 0,
+            pan_y: 0,
+            night_invert: false,
+            show_hud: false,
+            hud_deadline: None,
+        });
+        assert_eq!(app.next_wake_timeout_ms(false), 5000);
+        clk.advance(60);
+        app.last_telemetry.battery_capacity_pct = Some(53);
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Online;
+        assert!(!app.tick_periodic());
+        app.slides.open_doc = None;
+
+        app.transition_activity(Activity::YouTube);
+        app.youtube.player.snapshot.running = true;
+        app.youtube.player.snapshot.vid_enabled = true;
+        assert_eq!(app.next_wake_timeout_ms(false), 1000);
+        clk.advance(60);
+        app.last_telemetry.battery_capacity_pct = Some(52);
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Off;
+        assert!(!app.tick_periodic());
+        app.youtube.player.snapshot.running = false;
+        app.youtube.player.snapshot.vid_enabled = false;
+
+        // ScreenOff on Home: no redraws and 5000ms idle wake
+        app.transition_activity(Activity::Home);
+        app.render_frame();
+        app.display_state = DisplayPowerState::ScreenOff;
+        let renders_before = app.full_frame_renders;
+        clk.advance(60);
+        app.last_telemetry.battery_capacity_pct = Some(51);
+        *app.wifi_state.lock().unwrap() = WifiConnectionState::Online;
+        assert_eq!(app.next_wake_timeout_ms(false), 5000);
+        assert!(!app.tick_periodic());
+        assert_eq!(app.full_frame_renders, renders_before);
+
+        let _ = app.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_controls_footer_context_hints_and_metrics_all_profiles() {
+        let mut tt = TrueTypeRenderer::load_default();
+        let kinds = [
+            QuickControlKind::Brightness,
+            QuickControlKind::Volume,
+            QuickControlKind::AudioOutput,
+            QuickControlKind::Theme,
+            QuickControlKind::Network,
+            QuickControlKind::Home,
+            QuickControlKind::Power,
+        ];
+        let profiles = [
+            (240u32, 320u32),
+            (320, 240),
+            (480, 320),
+            (480, 800),
+            (640, 480),
+            (1024, 768),
+            (1280, 720),
+        ];
+        for &(w, h) in &profiles {
+            for &scale in &[TextScale::Small, TextScale::Default, TextScale::Large] {
+                let lay = compute_modal_viewport_layout(w, h, scale, 760, 54, 4, kinds.len(), false, false, false);
+                assert!(lay.max_vis >= 5, "lost visible rows at {w}x{h} {scale:?}");
+                for &kind in &kinds {
+                    let qf = compute_quick_controls_footer_layout(h, &lay, kind, |px, wt, s| {
+                        tt.measure_text_width(px, wt, s)
+                    });
+                    assert!(!qf.lines.is_empty(), "hidden footer at {w}x{h} {scale:?} {kind:?}");
+                    assert!(qf.foot_px >= 10.5 && (!lay.compact || qf.foot_px <= 16.0));
+                    if !lay.compact {
+                        assert!(qf.foot_px >= 16.0, "footer too small at {w}x{h} {scale:?}");
+                    }
+                    assert!(qf.panel.x + qf.panel.w <= w && qf.panel.y + qf.panel.h <= h);
+                    let last_row_bot = qf.list_y + (lay.max_vis as u32 - 1) * lay.row_step + lay.row_h;
+                    assert!(last_row_bot < qf.divider_y, "row overlaps divider at {w}x{h} {scale:?} {kind:?}");
+                    assert!(qf.divider_y < qf.foot_y, "divider overlaps footer at {w}x{h} {scale:?} {kind:?}");
+                    let foot_bot = qf.foot_y + (qf.lines.len() as u32 - 1) * qf.line_step + qf.foot_lh.ceil() as u32;
+                    assert!(foot_bot <= qf.panel.y + qf.panel.h, "footer clips panel at {w}x{h} {scale:?} {kind:?}");
+                    for &line in &qf.lines {
+                        let mw = tt.measure_text_width(qf.foot_px, 400, line);
+                        assert!(mw <= lay.inner_w as f32, "overflow '{line}' ({mw:.1} > {}) at {w}x{h} {scale:?}", lay.inner_w);
+                        assert_eq!(
+                            tt.ellipsize_to_width(lay.inner_w as f32, qf.foot_px, 400, line),
+                            line,
+                            "ellipsized '{line}' at {w}x{h} {scale:?} {kind:?}"
+                        );
+                    }
+                    let joined = qf.lines.join(" ");
+                    assert!(
+                        !joined.contains("L1") && !joined.contains("START") && !joined.contains("FN") && !joined.contains("Reset Zoom"),
+                        "unrelated shortcut leaked: {joined}"
+                    );
+                    assert!(joined.contains("Close") && joined.contains("B/") && (joined.contains("SELECT") || joined.contains("SEL")));
+                    match kind {
+                        QuickControlKind::Brightness | QuickControlKind::Volume => {
+                            assert!(joined.contains("Left/Right") || joined.contains("L/R"));
+                            assert!(joined.contains("A/B/"), "A closes slider rows, must not claim A adjusts: {joined}");
+                            assert!(!joined.contains("A Adjust") && !joined.contains("A Toggle") && !joined.contains("A Confirm"));
+                        }
+                        QuickControlKind::AudioOutput | QuickControlKind::Theme | QuickControlKind::Network => {
+                            assert!((joined.contains("Left/Right") || joined.contains("L/R")) && joined.contains("A "));
+                        }
+                        QuickControlKind::Home | QuickControlKind::Power => {
+                            assert!(joined.contains("A "));
+                            assert!(!joined.contains("Left/Right") && !joined.contains("L/R"), "no-op L/R leaked: {joined}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Smoke-render across themes at 1024x768 Large and 320x240 Large + verify A behavior on Brightness
+        let dir = std::env::temp_dir().join(format!("gnosis_qc_footer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = StudyApp::open_with_size(&dir, Box::new(DeterministicClock::new(1_760_004_100, 100)), 1024, 768).unwrap();
+        app.text_scale = TextScale::Large;
+        for &mode in &[ThemeMode::Light, ThemeMode::Dark, ThemeMode::PureLight, ThemeMode::TrueBlack] {
+            app.theme_mode = mode;
+            let pal = ThemePalette::for_mode_and_accent(app.theme_mode, app.accent_color);
+            let lay = compute_modal_viewport_layout(1024, 768, TextScale::Large, 760, 54, 4, 7, false, false, false);
+            for idx in 0..7 {
+                app.overlay = Overlay::QuickControls;
+                app.overlay_idx = idx;
+                app.render_frame();
+                let kind = app.quick_controls_items()[idx].kind;
+                let qf = compute_quick_controls_footer_layout(768, &lay, kind, |px, wt, s| tt.measure_text_width(px, wt, s));
+                let foot_r = DirtyRect {
+                    x: qf.panel.x + lay.pad_x,
+                    y: qf.foot_y,
+                    w: lay.inner_w,
+                    h: (qf.panel.y + qf.panel.h).saturating_sub(qf.foot_y),
+                };
+                assert!(app.fb.count_non_bg_pixels(foot_r, pal.bg_elevated) > 0, "empty footer at 1024x768 {mode:?} row {idx}");
+            }
+        }
+        app.overlay = Overlay::QuickControls;
+        app.overlay_idx = 0;
+        let b_before = app.brightness_pct;
+        assert!(app.handle_action(AppAction::Confirm).ok);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.brightness_pct, b_before);
+        let _ = app.close();
+
+        let mut small = StudyApp::open_with_size(&dir, Box::new(DeterministicClock::new(1_760_004_200, 100)), 320, 240).unwrap();
+        small.text_scale = TextScale::Large;
+        small.overlay = Overlay::QuickControls;
+        small.overlay_idx = 4;
+        small.render_frame();
+        let pal_s = ThemePalette::for_mode_and_accent(small.theme_mode, small.accent_color);
+        let lay_s = compute_modal_viewport_layout(320, 240, TextScale::Large, 760, 54, 4, 7, false, false, false);
+        let qf_s = compute_quick_controls_footer_layout(240, &lay_s, QuickControlKind::Network, |px, wt, s| tt.measure_text_width(px, wt, s));
+        let foot_s = DirtyRect {
+            x: qf_s.panel.x + lay_s.pad_x,
+            y: qf_s.foot_y,
+            w: lay_s.inner_w,
+            h: (qf_s.panel.y + qf_s.panel.h).saturating_sub(qf_s.foot_y),
+        };
+        assert!(small.fb.count_non_bg_pixels(foot_s, pal_s.bg_elevated) > 0, "empty footer on 320x240 Large");
+        let _ = small.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

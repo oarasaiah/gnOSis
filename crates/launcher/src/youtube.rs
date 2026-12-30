@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::mpv_ipc::{classify_ytdlp_stderr_reason, MpvController, MpvPollUpdate};
 use crate::sys_tools::AudioOutput;
@@ -132,6 +133,16 @@ impl Drop for UniqueStagingDir {
 pub const DEFAULT_YOUTUBE_COOKIES_PATH: &str = "/data/secrets/youtube/cookies.txt";
 pub const MAX_SEARCH_HISTORY: usize = 50;
 pub const MAX_COOKIES_BYTES: usize = 512 * 1024;
+pub const METADATA_JOB_TIMEOUT: Duration = Duration::from_secs(60);
+
+const YTDLP_METADATA_TIMEOUT_ARGS: &[&str] = &[
+    "--socket-timeout",
+    "12",
+    "--retries",
+    "1",
+    "--extractor-retries",
+    "1",
+];
 
 /// Prefer H.264 (`avc1`) <=480p + 2-channel stereo AAC (`mp4a`) for smooth RK3326 playback
 /// and native 2ch ALSA output, falling back gracefully to muxed mp4 or generic <=480p.
@@ -236,8 +247,35 @@ pub enum YouTubeBgOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YouTubeMetadataJobKind {
+    Search,
+    Feed,
+    Resolve,
+}
+
+impl YouTubeMetadataJobKind {
+    fn timeout_message(self) -> &'static str {
+        match self {
+            Self::Search => "YouTube search timed out — check Wi-Fi and retry",
+            Self::Feed => "YouTube feed timed out — check Wi-Fi and retry",
+            Self::Resolve => "YouTube stream lookup timed out — check Wi-Fi and retry",
+        }
+    }
+
+    fn disconnected_message(self) -> &'static str {
+        match self {
+            Self::Search => "YouTube search stopped unexpectedly — retry",
+            Self::Feed => "YouTube feed stopped unexpectedly — retry",
+            Self::Resolve => "YouTube stream lookup stopped unexpectedly — retry",
+        }
+    }
+}
+
 pub struct YouTubeBgJob {
     pub label: String,
+    pub kind: YouTubeMetadataJobKind,
+    pub deadline: Instant,
     pub cancel: Arc<AtomicBool>,
     pub child_pid: Arc<Mutex<Option<u32>>>,
     pub rx: mpsc::Receiver<YouTubeBgOutcome>,
@@ -604,6 +642,10 @@ impl YouTubeState {
 
     /// Cancels any active background search / resolve / feed job and reaps its `yt-dlp` process group.
     pub fn cancel_active_job(&mut self) -> bool {
+        self.cancel_active_job_with_message("Cancelled YouTube request".into())
+    }
+
+    fn cancel_active_job_with_message(&mut self, msg: String) -> bool {
         let gate = self.active_job_gate.take();
         let job = self.active_job.take();
         if gate.is_none() && job.is_none() {
@@ -618,7 +660,7 @@ impl YouTubeState {
             kill_pid_slot(&j.child_pid);
         }
         self.busy_status = None;
-        self.status_message = "Cancelled YouTube request".into();
+        self.status_message = msg;
         true
     }
 
@@ -702,6 +744,8 @@ impl YouTubeState {
         self.status_message = msg.clone();
         self.active_job = Some(YouTubeBgJob {
             label: msg.clone(),
+            kind: YouTubeMetadataJobKind::Search,
+            deadline: Instant::now() + METADATA_JOB_TIMEOUT,
             cancel: Arc::clone(&gate.cancel_flag),
             child_pid: Arc::clone(&gate.legacy_pid_slot),
             rx,
@@ -740,6 +784,8 @@ impl YouTubeState {
         self.status_message = msg.clone();
         self.active_job = Some(YouTubeBgJob {
             label: msg.clone(),
+            kind: YouTubeMetadataJobKind::Feed,
+            deadline: Instant::now() + METADATA_JOB_TIMEOUT,
             cancel: Arc::clone(&gate.cancel_flag),
             child_pid: Arc::clone(&gate.legacy_pid_slot),
             rx,
@@ -811,6 +857,8 @@ impl YouTubeState {
         self.status_message = msg.clone();
         self.active_job = Some(YouTubeBgJob {
             label: msg.clone(),
+            kind: YouTubeMetadataJobKind::Resolve,
+            deadline: Instant::now() + METADATA_JOB_TIMEOUT,
             cancel: Arc::clone(&gate.cancel_flag),
             child_pid: Arc::clone(&gate.legacy_pid_slot),
             rx,
@@ -897,10 +945,18 @@ impl YouTubeState {
     /// Polls any completed async YouTube job (search, feed, resolve-and-play, download).
     /// Returns `Some(toast_msg)` when state changed and UI should redraw.
     pub fn poll_bg_jobs(&mut self) -> Option<String> {
+        self.poll_bg_jobs_at(Instant::now())
+    }
+
+    fn poll_bg_jobs_at(&mut self, now: Instant) -> Option<String> {
         let mut toast_out = None;
 
-        if let Some(job) = self.active_job.as_ref() {
-            match job.rx.try_recv() {
+        let active_poll = self
+            .active_job
+            .as_ref()
+            .map(|job| (job.rx.try_recv(), job.deadline, job.kind));
+        if let Some((res, deadline, kind)) = active_poll {
+            match res {
                 Ok(outcome) => {
                     self.active_job = None;
                     self.active_job_gate = None;
@@ -979,11 +1035,17 @@ impl YouTubeState {
                         YouTubeBgOutcome::DownloadDone { .. } => {}
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    if now >= deadline {
+                        let msg = kind.timeout_message().to_string();
+                        self.cancel_active_job_with_message(msg.clone());
+                        toast_out = Some(msg);
+                    }
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.active_job = None;
-                    self.active_job_gate = None;
-                    self.busy_status = None;
+                    let msg = kind.disconnected_message().to_string();
+                    self.cancel_active_job_with_message(msg.clone());
+                    toast_out = Some(msg);
                 }
             }
         }
@@ -1501,6 +1563,7 @@ fn run_ytdlp_flat_list_controlled(
         "--flat-playlist",
         "--dump-single-json",
     ]);
+    cmd.args(YTDLP_METADATA_TIMEOUT_ARGS);
     if let Some(lim) = playlist_end {
         cmd.arg("--playlist-end").arg(lim.to_string());
     }
@@ -1556,6 +1619,7 @@ fn resolve_stream_info_controlled(
         fmt,
         "--dump-single-json",
     ]);
+    cmd.args(YTDLP_METADATA_TIMEOUT_ARGS);
     if let Some(cpath) = cookies {
         cmd.arg("--cookies").arg(cpath);
     }
@@ -2522,6 +2586,474 @@ exit 0\n",
         .unwrap_err();
         assert!(missing_err.contains("staged file missing"), "got: {missing_err}");
         assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_VIDEO");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn is_process_alive(pid: u32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if unsafe { kill(pid as i32, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) {
+                if after.starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn read_pid_line(path: &Path) -> Option<u32> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        if !raw.ends_with('\n') {
+            return None;
+        }
+        raw.trim().parse::<u32>().ok()
+    }
+
+    fn sample_search_item(id: &str, title: &str) -> YouTubeSearchResult {
+        YouTubeSearchResult {
+            video_id: id.into(),
+            title: title.into(),
+            channel: "Ch".into(),
+            duration_secs: 60,
+            url: format!("https://example.invalid/watch?v={id}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_ytdlp_timeout_args_apply_to_metadata_only_not_downloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_meta_args_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist = dir.join("history.json");
+        let cookies = dir.join("secrets/youtube/cookies.txt");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let args_file = dir.join("recorded_args.txt");
+        let fake_bin = dir.join("record_args_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &fake_bin,
+            &format!(
+                "#!/bin/sh\n\
+args_file=\"{}\"\n\
+: > \"$args_file\"\n\
+out=\"\"\n\
+is_flat=0\n\
+for a in \"$@\"; do\n\
+  printf '%s\\n' \"$a\" >> \"$args_file\"\n\
+  if [ \"$a\" = \"--flat-playlist\" ]; then\n\
+    is_flat=1\n\
+  fi\n\
+done\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+if [ -n \"$out\" ]; then\n\
+  printf 'DL_BYTES' > \"$out\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$is_flat\" -eq 1 ]; then\n\
+  printf '{{\"entries\":[{{\"id\":\"vid1\",\"title\":\"MetaHit\",\"uploader\":\"Ch\",\"duration\":10.0}}]}}'\n\
+else\n\
+  printf '{{\"url\":\"https://example.invalid/stream.mp4\",\"http_headers\":{{\"User-Agent\":\"TestUA/1.0\"}}}}'\n\
+fi\n\
+exit 0\n",
+                args_file.display()
+            ),
+        );
+
+        let read_args = || -> Vec<String> {
+            std::fs::read_to_string(&args_file)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let has_pair = |args: &[String], k: &str, v: &str| {
+            args.windows(2).any(|w| w[0] == k && w[1] == v)
+        };
+
+        let mut yt = YouTubeState::with_paths(vids.clone(), hist, cookies);
+        yt.test_ytdlp_bin = Some(fake_bin.to_string_lossy().to_string());
+
+        yt.start_search_async("anatomy").unwrap();
+        assert!(poll_until_done(&mut yt, 2000).is_some());
+        let args = read_args();
+        assert!(has_pair(&args, "--socket-timeout", "12"));
+        assert!(has_pair(&args, "--retries", "1"));
+        assert!(has_pair(&args, "--extractor-retries", "1"));
+
+        let synthetic = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tSYNTH_META_ARGS\n";
+        yt.import_cookies_bytes(synthetic).unwrap();
+        yt.start_fetch_feed_async(YouTubeTab::Home).unwrap();
+        assert!(poll_until_done(&mut yt, 2000).is_some());
+        let args = read_args();
+        assert!(has_pair(&args, "--socket-timeout", "12"));
+        assert!(has_pair(&args, "--retries", "1"));
+        assert!(has_pair(&args, "--extractor-retries", "1"));
+
+        let gate = ProcessCancelGate::new();
+        let resolved = resolve_stream_info_controlled(
+            fake_bin.to_str().unwrap(),
+            "https://example.invalid/watch?v=vid1",
+            false,
+            None,
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(resolved.video_url, "https://example.invalid/stream.mp4");
+        let args = read_args();
+        assert!(has_pair(&args, "--socket-timeout", "12"));
+        assert!(has_pair(&args, "--retries", "1"));
+        assert!(has_pair(&args, "--extractor-retries", "1"));
+        assert!(has_pair(&args, "-f", VIDEO_480P_FMT));
+
+        let published = YouTubeState::download_item_blocking_inner(
+            fake_bin.to_str().unwrap(),
+            &vids,
+            "https://example.invalid/watch?v=vid1",
+            "MetaDlCheck",
+            false,
+            None,
+            &gate,
+        )
+        .unwrap();
+        assert!(published.exists());
+        let args = read_args();
+        assert!(!args.iter().any(|a| a == "--socket-timeout"));
+        assert!(!args.iter().any(|a| a == "--retries"));
+        assert!(!args.iter().any(|a| a == "--extractor-retries"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_deadline_cancels_blocking_process_group_keeps_results_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_meta_timeout_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist = dir.join("history.json");
+        let cookies = dir.join("secrets/youtube/cookies.txt");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let child_pid_file = dir.join("child.pid");
+        let gc_pid_file = dir.join("grandchild.pid");
+        let hang_bin = dir.join("hang_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &hang_bin,
+            &format!(
+                "#!/bin/sh\n\
+sleep 30 &\n\
+gc=$!\n\
+printf '%s\\n' \"$gc\" > \"{}\"\n\
+printf '%s\\n' \"$$\" > \"{}\"\n\
+wait\n",
+                gc_pid_file.display(),
+                child_pid_file.display()
+            ),
+        );
+
+        let fast_bin = dir.join("fast_search_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &fast_bin,
+            "#!/bin/sh\n\
+printf '{\"entries\":[{\"id\":\"retry1\",\"title\":\"RetryHit\",\"uploader\":\"Ch\",\"duration\":42.0}]}'\n\
+exit 0\n",
+        );
+
+        let mut yt = YouTubeState::with_paths(vids, hist, cookies);
+        yt.test_ytdlp_bin = Some(hang_bin.to_string_lossy().to_string());
+        yt.tab = YouTubeTab::Search;
+        yt.search_results = vec![sample_search_item("old1", "ExistingResult")];
+
+        let wait_hang_pids = |yt: &YouTubeState| -> (u32, u32) {
+            assert!(wait_for_cond(2000, || {
+                read_pid_line(&child_pid_file).is_some()
+                    && read_pid_line(&gc_pid_file).is_some()
+                    && yt
+                        .active_job
+                        .as_ref()
+                        .and_then(|j| *j.child_pid.lock().unwrap())
+                        .is_some()
+            }));
+            (
+                read_pid_line(&child_pid_file).unwrap(),
+                read_pid_line(&gc_pid_file).unwrap(),
+            )
+        };
+
+        // 1. Search hangs -> 60s monotonic deadline expiry cancels process group, clears busy, keeps results
+        let before = Instant::now();
+        yt.start_search_async("hang query").unwrap();
+        let after = Instant::now();
+        let deadline = yt.active_job.as_ref().unwrap().deadline;
+        assert_eq!(METADATA_JOB_TIMEOUT, Duration::from_secs(60));
+        assert!(deadline >= before + METADATA_JOB_TIMEOUT && deadline <= after + METADATA_JOB_TIMEOUT);
+        let (child_pid, gc_pid) = wait_hang_pids(&yt);
+
+        assert!(yt.poll_bg_jobs_at(after).is_none());
+        assert!(yt.active_job.is_some() && yt.busy_status.is_some());
+
+        let toast = yt.poll_bg_jobs_at(deadline).expect("expected timeout toast");
+        assert_eq!(toast, yt.status_message);
+        assert!(toast.to_ascii_lowercase().contains("timed out") && toast.to_ascii_lowercase().contains("retry"));
+        assert!(yt.active_job.is_none() && yt.active_job_gate.is_none() && yt.busy_status.is_none());
+        assert_eq!(yt.search_results.len(), 1);
+        assert_eq!(yt.search_results[0].title, "ExistingResult");
+        assert!(
+            wait_for_cond(2000, || !is_process_alive(child_pid) && !is_process_alive(gc_pid)),
+            "timed-out metadata child and grandchild process group must be terminated"
+        );
+
+        // 2. Retry after timeout succeeds cleanly with a fresh job
+        yt.test_ytdlp_bin = Some(fast_bin.to_string_lossy().to_string());
+        yt.start_search_async("retry query").unwrap();
+        assert!(poll_until_done(&mut yt, 2000).is_some());
+        assert_eq!(yt.search_results.len(), 1);
+        assert_eq!(yt.search_results[0].title, "RetryHit");
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+
+        // 3. Separate standalone 60s deadline for Feed preserves existing home_results
+        yt.test_ytdlp_bin = Some(hang_bin.to_string_lossy().to_string());
+        let synthetic = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tSYNTH_FEED_TIMEOUT\n";
+        yt.import_cookies_bytes(synthetic).unwrap();
+        yt.home_results = vec![sample_search_item("home0", "ExistingHome")];
+        let _ = std::fs::remove_file(&child_pid_file);
+        let _ = std::fs::remove_file(&gc_pid_file);
+        yt.start_fetch_feed_async(YouTubeTab::Home).unwrap();
+        let feed_deadline = yt.active_job.as_ref().unwrap().deadline;
+        let (feed_child, feed_gc) = wait_hang_pids(&yt);
+        let feed_toast = yt.poll_bg_jobs_at(feed_deadline).unwrap();
+        assert!(feed_toast.contains("feed timed out") && feed_toast.contains("retry"));
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+        assert_eq!(yt.home_results.len(), 1);
+        assert_eq!(yt.home_results[0].title, "ExistingHome");
+        assert!(wait_for_cond(2000, || {
+            !is_process_alive(feed_child) && !is_process_alive(feed_gc)
+        }));
+
+        // 4. Separate standalone 60s deadline for Resolve preserves existing search_results
+        yt.tab = YouTubeTab::Search;
+        yt.selected_idx = 1;
+        let _ = std::fs::remove_file(&child_pid_file);
+        let _ = std::fs::remove_file(&gc_pid_file);
+        yt.start_play_selected_async(false, AudioOutput::Speaker).unwrap();
+        let resolve_deadline = yt.active_job.as_ref().unwrap().deadline;
+        let (res_child, res_gc) = wait_hang_pids(&yt);
+        let res_toast = yt.poll_bg_jobs_at(resolve_deadline).unwrap();
+        assert!(res_toast.contains("stream lookup timed out") && res_toast.contains("retry"));
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+        assert_eq!(yt.search_results.len(), 1);
+        assert_eq!(yt.search_results[0].title, "RetryHit");
+        assert!(wait_for_cond(2000, || {
+            !is_process_alive(res_child) && !is_process_alive(res_gc)
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_bg_jobs_consumes_ready_first_ignores_late_and_reports_disconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_poll_edge_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut yt = YouTubeState::with_paths(
+            dir.join("Videos"),
+            dir.join("history.json"),
+            dir.join("secrets/cookies.txt"),
+        );
+        yt.search_results = vec![sample_search_item("old", "OldResult")];
+        let base = Instant::now();
+        let deadline = base + METADATA_JOB_TIMEOUT;
+
+        // 1. Already-completed result is consumed first even if now >= deadline
+        let gate = ProcessCancelGate::new();
+        let (tx, rx) = mpsc::channel();
+        tx.send(YouTubeBgOutcome::SearchDone {
+            query: "ready".into(),
+            results: Ok(vec![sample_search_item("r1", "ReadyResult")]),
+        })
+        .unwrap();
+        yt.busy_status = Some("Searching...".into());
+        yt.active_job_gate = Some(gate.clone());
+        yt.active_job = Some(YouTubeBgJob {
+            label: "Searching...".into(),
+            kind: YouTubeMetadataJobKind::Search,
+            deadline,
+            cancel: Arc::clone(&gate.cancel_flag),
+            child_pid: Arc::clone(&gate.legacy_pid_slot),
+            rx,
+        });
+        let ready_toast = yt.poll_bg_jobs_at(deadline + Duration::from_secs(5)).unwrap();
+        assert!(ready_toast.contains("Found 1 results"));
+        assert!(!gate.is_cancelled());
+        assert_eq!(yt.search_results[0].title, "ReadyResult");
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+
+        // 2. Late result arriving after deadline expiry is ignored and existing results stay intact
+        let gate2 = ProcessCancelGate::new();
+        let (tx2, rx2) = mpsc::channel();
+        yt.busy_status = Some("Searching...".into());
+        yt.active_job_gate = Some(gate2.clone());
+        yt.active_job = Some(YouTubeBgJob {
+            label: "Searching...".into(),
+            kind: YouTubeMetadataJobKind::Search,
+            deadline,
+            cancel: Arc::clone(&gate2.cancel_flag),
+            child_pid: Arc::clone(&gate2.legacy_pid_slot),
+            rx: rx2,
+        });
+        let timeout_toast = yt.poll_bg_jobs_at(deadline).unwrap();
+        assert!(timeout_toast.contains("timed out") && timeout_toast.contains("retry"));
+        assert!(gate2.is_cancelled());
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+        assert!(tx2
+            .send(YouTubeBgOutcome::SearchDone {
+                query: "late".into(),
+                results: Ok(vec![sample_search_item("late", "LateOverwrite")]),
+            })
+            .is_err());
+        assert!(yt.poll_bg_jobs_at(deadline + Duration::from_secs(1)).is_none());
+        assert_eq!(yt.search_results[0].title, "ReadyResult");
+        assert_eq!(yt.status_message, timeout_toast);
+
+        // 3. Channel disconnect clears busy, cancels gate, keeps existing results, and reports retryable error
+        let gate3 = ProcessCancelGate::new();
+        let (tx3, rx3) = mpsc::channel();
+        drop(tx3);
+        yt.busy_status = Some("Loading Home...".into());
+        yt.active_job_gate = Some(gate3.clone());
+        yt.active_job = Some(YouTubeBgJob {
+            label: "Loading Home...".into(),
+            kind: YouTubeMetadataJobKind::Feed,
+            deadline,
+            cancel: Arc::clone(&gate3.cancel_flag),
+            child_pid: Arc::clone(&gate3.legacy_pid_slot),
+            rx: rx3,
+        });
+        let disc_toast = yt.poll_bg_jobs_at(base).unwrap();
+        assert!(disc_toast.contains("stopped unexpectedly") && disc_toast.contains("retry"));
+        assert_eq!(yt.status_message, disc_toast);
+        assert!(gate3.is_cancelled());
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+        assert_eq!(yt.search_results[0].title, "ReadyResult");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_timeout_does_not_interfere_with_active_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "gnosis_yt_meta_dl_iso_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vids = dir.join("Videos");
+        let hist = dir.join("history.json");
+        let cookies = dir.join("secrets/cookies.txt");
+        std::fs::create_dir_all(&vids).unwrap();
+
+        let dl_started = dir.join("dl_started");
+        let dl_release = dir.join("dl_release");
+        let dl_bin = dir.join("dl_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &dl_bin,
+            &format!(
+                "#!/bin/sh\n\
+out=\"\"\n\
+while [ \"$#\" -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    shift\n\
+    out=\"$1\"\n\
+  fi\n\
+  shift\n\
+done\n\
+printf '%s\\n' \"$$\" > \"{}\"\n\
+i=0\n\
+while [ ! -f \"{}\" ] && [ \"$i\" -lt 300 ]; do\n\
+  sleep 0.01\n\
+  i=$((i + 1))\n\
+done\n\
+printf 'DL_OK' > \"$out\"\n\
+exit 0\n",
+                dl_started.display(),
+                dl_release.display()
+            ),
+        );
+
+        let search_pid_file = dir.join("search.pid");
+        let block_bin = dir.join("block_meta_ytdlp.sh");
+        write_fake_ytdlp_script(
+            &block_bin,
+            &format!(
+                "#!/bin/sh\n\
+printf '%s\\n' \"$$\" > \"{}\"\n\
+sleep 30\n",
+                search_pid_file.display()
+            ),
+        );
+
+        let mut yt = YouTubeState::with_paths(vids.clone(), hist, cookies);
+        yt.test_ytdlp_bin = Some(dl_bin.to_string_lossy().to_string());
+        yt.tab = YouTubeTab::Search;
+        yt.search_results = vec![sample_search_item("dl1", "ActiveDl")];
+        yt.selected_idx = 1;
+
+        yt.start_download_selected_async(false).unwrap();
+        assert!(wait_for_cond(2000, || {
+            read_pid_line(&dl_started).is_some()
+                && yt.active_download_pid.lock().unwrap().is_some()
+        }));
+        let dl_pid = (*yt.active_download_pid.lock().unwrap()).unwrap();
+
+        yt.test_ytdlp_bin = Some(block_bin.to_string_lossy().to_string());
+        yt.start_search_async("hang during dl").unwrap();
+        let search_deadline = yt.active_job.as_ref().unwrap().deadline;
+        assert!(wait_for_cond(2000, || {
+            read_pid_line(&search_pid_file).is_some()
+                && yt
+                    .active_job
+                    .as_ref()
+                    .and_then(|j| *j.child_pid.lock().unwrap())
+                    .is_some()
+        }));
+        let search_pid = read_pid_line(&search_pid_file).unwrap();
+
+        let toast = yt.poll_bg_jobs_at(search_deadline).unwrap();
+        assert!(toast.contains("timed out") && toast.contains("retry"));
+        assert!(yt.active_job.is_none() && yt.busy_status.is_none());
+        assert!(wait_for_cond(2000, || !is_process_alive(search_pid)));
+        assert!(yt.is_download_in_progress());
+        assert!(yt.active_download_rx.is_some());
+        assert!(is_process_alive(dl_pid));
+
+        std::fs::write(&dl_release, b"go").unwrap();
+        assert!(poll_until_done(&mut yt, 2000).is_some());
+        assert_eq!(std::fs::read(vids.join("ActiveDl.mp4")).unwrap(), b"DL_OK");
+        assert!(yt.downloads.iter().any(|d| d.title == "ActiveDl"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
