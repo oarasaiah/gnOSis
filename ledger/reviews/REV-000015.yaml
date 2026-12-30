@@ -1,0 +1,39 @@
+id: REV-000015
+kind: review
+started_utc: "2026-12-30T02:28:05Z"
+agent: validator
+issue: ISS-061
+requirements: [R02, R05, R06, R08, R10, R18, R19]
+gate: G3
+status: failed
+commit_before: "9cab42792b3fc2042406ed9b87e735c4676040f7"
+branch: ws/ui/iss-061-handheld-recovery
+title: "Bound network player cache and reduce mpv memory pressure"
+environment:
+  hardware: "R36, RAM-only launcher probes, volume zero and no mixer writes"
+  host: "Linux desktop preview, workspace and ARM64 release"
+expected: "HTTP media uses bounded buffering and respects existing allocator settings."
+actual: |
+  A separate probe of available formats timed out after 75 seconds. Two temporary
+  diagnostic runs on a spoken lesson both used split streams despite a preference
+  for combined formats. That format preference was not included in the candidate.
+  With bounded cache, peak sampled PSS was 159216 KiB. With additional child-only
+  allocator defaults it was 139164 KiB but one freeze still lasted at least 21.6s.
+  The launcher sets HTTP(S) cache duration to 25s, forward and backward limits to
+  6 and 2 MiB and network timeout to 12s. The timeout does not bound total stall time.
+  Linux GNU allocator defaults are scoped to the streaming mpv child. Local files
+  keep previous cache settings. Tests cover inherited settings and split sources.
+  Fixed the generic environment lookup lifetime error caught before full builds.
+  192 workspace tests and 136 overlapping preview tests passed.
+  ARM64 release 3a80db1dccc0e0b18fdd060dd1df8ba9e215f4836970f50a7266942bf2d62009
+  passed ABI and the temporary four-grade and backward-clock checks.
+  Separate unprivileged instrumented build, volume zero with mixer writes suppressed.
+  First integrated Search trial confirmed both cache and allocator settings in mpv.
+  Real DRM and ALSA. Split lesson streams. Search 24.8s, playback to 95.53s with speed
+  change and switcher. No repeated timestamp spanning 2s in sampled trace. Two smaller
+  pauses of 1.1s and 1.0s. Back 658ms, peak PSS 135607 KiB across fixture processes.
+  Second run on the same build reached 95.60s, with a repeated clock spanning 8.2s at
+  51.47s despite 25.07s of video cache. Search 16.5s. Back 638ms. Peak PSS 137609 KiB.
+  Both runs released the child on Back. No album or music material used for tests.
+  This change does not establish a cure for the freeze or long-session safety.
+  Full end-to-end playback, user perception, power, data and recovery gates remain open.

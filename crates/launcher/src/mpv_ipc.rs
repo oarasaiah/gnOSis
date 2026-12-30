@@ -108,6 +108,58 @@ const FAST_DRM_SCALE_ARGS: [&str; 3] = [
     "--sws-scaler=fast-bilinear",
     "--sws-fast=yes",
 ];
+const LOCAL_CACHE_ARGS: [&str; 3] = [
+    "--cache=yes",
+    "--demuxer-max-bytes=16MiB",
+    "--demuxer-max-back-bytes=4MiB",
+];
+const NETWORK_CACHE_ARGS: [&str; 5] = [
+    "--cache=yes",
+    "--cache-secs=25",
+    "--demuxer-max-bytes=6MiB",
+    "--demuxer-max-back-bytes=2MiB",
+    "--network-timeout=12",
+];
+const NETWORK_GLIBC_MALLOC_ENVS: [(&str, &str); 2] = [
+    ("MALLOC_ARENA_MAX", "2"),
+    ("MALLOC_TRIM_THRESHOLD_", "262144"),
+];
+
+fn is_http_url(s: &str) -> bool {
+    s.get(..7).map_or(false, |p| p.eq_ignore_ascii_case("http://"))
+        || s.get(..8).map_or(false, |p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn is_http_stream(source: &str, extra_audio: Option<&str>) -> bool {
+    is_http_url(source) || extra_audio.map_or(false, is_http_url)
+}
+
+fn cache_and_demuxer_args(is_http: bool) -> &'static [&'static str] {
+    if is_http {
+        &NETWORK_CACHE_ARGS
+    } else {
+        &LOCAL_CACHE_ARGS
+    }
+}
+
+fn apply_stream_command_defaults(
+    cmd: &mut Command,
+    is_http: bool,
+    is_linux_gnu: bool,
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    cmd.args(cache_and_demuxer_args(is_http));
+    if is_http
+        && is_linux_gnu
+        && !get_env("GLIBC_TUNABLES").map_or(false, |v| !v.is_empty())
+    {
+        for &(key, val) in &NETWORK_GLIBC_MALLOC_ENVS {
+            if get_env(key).is_none() {
+                cmd.env(key, val);
+            }
+        }
+    }
+}
 
 fn is_benign_vt_line(line: &str) -> bool {
     line.contains("vt-switcher")
@@ -816,11 +868,14 @@ impl MpvController {
             .arg("--audio-channels=stereo")
             .arg("--audio-pitch-correction=yes")
             .arg("--hr-seek=yes")
-            .arg("--cache=yes")
-            .arg("--demuxer-max-bytes=16MiB")
-            .arg("--demuxer-max-back-bytes=4MiB")
             .arg(format!("--speed={speed:.2}"))
             .arg(format!("--input-ipc-server={}", sock.display()));
+        apply_stream_command_defaults(
+            &mut cmd,
+            is_http_stream(source, extra_audio),
+            cfg!(all(target_os = "linux", target_env = "gnu")),
+            |key| std::env::var_os(key),
+        );
 
         if let Some(ua) = user_agent {
             let trimmed = ua.trim();
@@ -2522,5 +2577,90 @@ mod tests {
             classify_mpv_stderr_reason(&combined),
             Some(REASON_VIDEO_OUTPUT_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn playback_cache_and_demuxer_args_bound_http_and_keep_local_defaults() {
+        fn cmd_args(cmd: &Command) -> Vec<&str> {
+            cmd.get_args().map(|a| a.to_str().unwrap()).collect()
+        }
+        fn cmd_envs(cmd: &Command) -> Vec<(&str, Option<&str>)> {
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+                .collect()
+        }
+        fn no_env(_: &str) -> Option<std::ffi::OsString> {
+            None
+        }
+        fn no_probe() -> bool {
+            panic!("probe must not run for audio-only or desktop")
+        }
+
+        // Local file: 16MiB/4MiB, no network flags, no glibc allocator env defaults
+        let mut local_cmd = Command::new("mpv");
+        apply_stream_command_defaults(&mut local_cmd, is_http_stream("/data/lecture.mp4", Some("/data/a.m4a")), true, no_env);
+        assert_eq!(cmd_args(&local_cmd), vec!["--cache=yes", "--demuxer-max-bytes=16MiB", "--demuxer-max-back-bytes=4MiB"]);
+        assert!(cmd_envs(&local_cmd).is_empty());
+
+        // HTTP(S) audio-only & split/mixed sources on linux-gnu: bounded args + allocator env defaults
+        let mut net_audio = Command::new("mpv");
+        apply_stream_command_defaults(&mut net_audio, is_http_stream("HTTPS://cdn.example/a.m4a?sig=1", None), true, no_env);
+        net_audio.args(video_output_args(true, None, true, false, no_probe));
+        assert_eq!(
+            cmd_args(&net_audio),
+            vec!["--cache=yes", "--cache-secs=25", "--demuxer-max-bytes=6MiB", "--demuxer-max-back-bytes=2MiB", "--network-timeout=12", "--vid=no", "--vo=null"]
+        );
+        assert_eq!(cmd_envs(&net_audio), vec![("MALLOC_ARENA_MAX", Some("2")), ("MALLOC_TRIM_THRESHOLD_", Some("262144"))]);
+
+        // Mixed source (local video + HTTP(S) audio, HTTP + local) and case-insensitive scheme
+        for (src, extra) in [
+            ("HtTp://cdn.example/v.mp4", Some("https://cdn.example/a.m4a")),
+            ("/data/local.mp4", Some("https://cdn.example/a.m4a")),
+            ("http://cdn.example/v.mp4", Some("/data/local.m4a")),
+        ] {
+            let mut cmd = Command::new("mpv");
+            apply_stream_command_defaults(&mut cmd, is_http_stream(src, extra), true, no_env);
+            assert_eq!(cmd_args(&cmd), &NETWORK_CACHE_ARGS);
+            assert_eq!(cmd_envs(&cmd), vec![("MALLOC_ARENA_MAX", Some("2")), ("MALLOC_TRIM_THRESHOLD_", Some("262144"))]);
+        }
+
+        // Non-linux-gnu keeps network args without glibc env defaults
+        let mut non_gnu = Command::new("mpv");
+        apply_stream_command_defaults(&mut non_gnu, true, false, no_env);
+        assert_eq!(cmd_args(&non_gnu), &NETWORK_CACHE_ARGS);
+        assert!(cmd_envs(&non_gnu).is_empty());
+
+        // Respect inherited MALLOC_* values and non-empty GLIBC_TUNABLES
+        let mut keep_arena = Command::new("mpv");
+        apply_stream_command_defaults(&mut keep_arena, true, true, |k| (k == "MALLOC_ARENA_MAX").then(|| "4".into()));
+        assert_eq!(cmd_envs(&keep_arena), vec![("MALLOC_TRIM_THRESHOLD_", Some("262144"))]);
+
+        let mut keep_trim = Command::new("mpv");
+        apply_stream_command_defaults(&mut keep_trim, true, true, |k| (k == "MALLOC_TRIM_THRESHOLD_").then(|| "131072".into()));
+        assert_eq!(cmd_envs(&keep_trim), vec![("MALLOC_ARENA_MAX", Some("2"))]);
+
+        let mut tunables = Command::new("mpv");
+        apply_stream_command_defaults(&mut tunables, true, true, |k| (k == "GLIBC_TUNABLES").then(|| "glibc.malloc.arena_max=4".into()));
+        assert!(cmd_envs(&tunables).is_empty());
+
+        let mut empty_tunables = Command::new("mpv");
+        apply_stream_command_defaults(&mut empty_tunables, true, true, |k| (k == "GLIBC_TUNABLES").then(|| "".into()));
+        assert_eq!(cmd_envs(&empty_tunables), vec![("MALLOC_ARENA_MAX", Some("2")), ("MALLOC_TRIM_THRESHOLD_", Some("262144"))]);
+
+        // Misleading local names and non-HTTP(S) schemes stay local
+        for local in [
+            "/data/https://fake.mp4",
+            "lectures/http://clip.mp4",
+            "http_lecture.mp4",
+            "https-notes.m4a",
+            "http:/missing-slash.mp4",
+            "file:///tmp/https://a.mp4",
+            "ftp://example.com/v.mp4",
+            " https://leading-space.mp4",
+            "日本語https://a.mp4",
+        ] {
+            assert!(!is_http_stream(local, None), "misclassified: {local}");
+            assert!(!is_http_stream("/data/ok.mp4", Some(local)), "misclassified extra: {local}");
+        }
     }
 }
